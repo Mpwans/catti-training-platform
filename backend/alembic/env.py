@@ -14,6 +14,15 @@ if config.config_file_name:
     fileConfig(config.config_file_name)
 database_url = os.getenv("DATABASE_URL")
 if database_url:
+    # SQLAlchemy's bare PostgreSQL URL defaults to psycopg2, while the service installs psycopg v3.
+    if database_url.startswith("postgresql://"):
+        database_url = "postgresql+psycopg://" + database_url.removeprefix(
+            "postgresql://"
+        )
+    elif database_url.startswith("postgres://"):
+        database_url = "postgresql+psycopg://" + database_url.removeprefix(
+            "postgres://"
+        )
     config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 POSTGRES_MIGRATION_ADVISORY_LOCK_ID = 0x43415454495F494E
