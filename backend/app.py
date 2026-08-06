@@ -1,0 +1,6788 @@
+from __future__ import annotations
+
+import asyncio
+import csv
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+import hashlib
+import io
+import json
+import os
+import re
+import sqlite3
+import statistics
+import socket
+import secrets
+import unicodedata
+import uuid
+import zipfile
+import tempfile
+from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
+from pathlib import Path
+from typing import Any, Callable, Literal
+from urllib.parse import urlparse
+
+import httpx
+import aiohttp
+import fitz
+from bs4 import BeautifulSoup
+from cryptography.fernet import Fernet
+from docx import Document
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse
+from instructor import Mode, from_litellm
+import keyring
+from keyring.errors import KeyringError
+from litellm import acompletion
+from pydantic import BaseModel, Field
+from pypdf import PdfReader
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
+
+try:
+    from psycopg import IntegrityError as PsycopgIntegrityError
+except ImportError:
+    PsycopgIntegrityError = SQLAlchemyIntegrityError
+
+from backend.catti_api.config import SETTINGS
+from backend.catti_api.permissions import (
+    ROLES,
+    can_assign_role,
+    has_permission,
+    permissions_for_role,
+)
+from backend.catti_api.auth import SupabaseJWTAuthProvider
+from backend.catti_api.storage import (
+    LocalStorageProvider,
+    StorageProvider,
+    SupabaseStorageProvider,
+)
+from backend.catti_api.rate_limit import InMemoryRateLimiter
+from backend.catti_api.secrets import SQLiteEncryptedSecretStore
+from backend.catti_api.db_compat import create_database_connection
+from backend.catti_api.migration import (
+    ensure_official_prompt_current_uniqueness,
+    ensure_processing_task_idempotency_uniqueness,
+    secure_business_database,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
+DATA_DIR.mkdir(exist_ok=True)
+ASSET_DIR = DATA_DIR / "material-assets"
+ASSET_DIR.mkdir(exist_ok=True)
+EXPORT_DIR = DATA_DIR / "exports"
+EXPORT_DIR.mkdir(exist_ok=True)
+DB_PATH = DATA_DIR / "catti.db"
+KEY_PATH = DATA_DIR / ".local-secret.key"
+DEFAULT_OWNER_ID = "owner-local"
+POSTGRES_INITIALIZE_ADVISORY_LOCK_ID = 0x43415454495F494E
+CURRENT_OWNER_ID: ContextVar[str | None] = ContextVar("current_owner_id", default=DEFAULT_OWNER_ID)
+CURRENT_PROCESSING_TASK_ID: ContextVar[str | None] = ContextVar(
+    "current_processing_task_id", default=None
+)
+CURRENT_WORKER_ID: ContextVar[str | None] = ContextVar(
+    "current_worker_id", default=None
+)
+CURRENT_LEASE_TOKEN: ContextVar[str | None] = ContextVar(
+    "current_lease_token", default=None
+)
+LEASE_GUARD: ContextVar[Callable[[], bool | None] | None] = ContextVar(
+    "lease_guard", default=None
+)
+
+
+class ProcessingLeaseLost(RuntimeError):
+    pass
+
+
+def assert_processing_lease() -> None:
+    guard = LEASE_GUARD.get()
+    if guard is not None and guard() is False:
+        raise ProcessingLeaseLost("Processing task lease is no longer active")
+
+
+def begin_fenced_business_write(connection: Any) -> None:
+    """Lock the active task lease until the caller commits its business writes."""
+    task_id = CURRENT_PROCESSING_TASK_ID.get()
+    if task_id is None:
+        return
+    worker_id = CURRENT_WORKER_ID.get()
+    lease_token = CURRENT_LEASE_TOKEN.get()
+    if not worker_id or not lease_token:
+        # Direct in-process test and compatibility paths predate persisted
+        # worker identity. They still retain the synchronous lease guard that
+        # each write site checks immediately before calling this helper.
+        if worker_id is None and lease_token is None and LEASE_GUARD.get() is not None:
+            return
+        raise ProcessingLeaseLost("Processing task lease identity is incomplete")
+    dialect = getattr(connection, "dialect", "sqlite")
+    if dialect == "postgresql":
+        query = """SELECT 1 FROM processing_tasks
+            WHERE id = ? AND status = 'running' AND locked_by = ?
+              AND lease_token = ?
+              AND CAST(lease_expires_at AS TIMESTAMPTZ) > CURRENT_TIMESTAMP
+            FOR UPDATE"""
+    else:
+        connection.execute("BEGIN IMMEDIATE")
+        query = """SELECT 1 FROM processing_tasks
+            WHERE id = ? AND status = 'running' AND locked_by = ?
+              AND lease_token = ?
+              AND julianday(lease_expires_at) > julianday('now')"""
+    active = connection.execute(
+        query, (task_id, worker_id, lease_token)
+    ).fetchone()
+    if active is None:
+        connection.rollback()
+        raise ProcessingLeaseLost("Processing task lease is no longer active")
+
+
+class OwnerBinding:
+    """SQLite adapter resolving the authenticated user at query execution."""
+
+
+OWNER_ID = OwnerBinding()
+sqlite3.register_adapter(OwnerBinding, lambda _: CURRENT_OWNER_ID.get() or "")
+PASSWORDS = PasswordHasher()
+KEYRING_SERVICE = "CATTI-JA-ZH-Study"
+RATE_LIMITER = InMemoryRateLimiter()
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def identifier(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def processing_identifier(prefix: str, *parts: str) -> str:
+    task_id = CURRENT_PROCESSING_TASK_ID.get()
+    if task_id is None:
+        return identifier(prefix)
+    value = "|".join((task_id, *parts))
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:20]
+    return f"{prefix}_{digest}"
+
+
+def task_mode() -> str:
+    return os.getenv(
+        "CATTI_TASK_MODE", "worker" if SETTINGS.database_url else "inline"
+    ).strip().lower()
+
+
+def is_unique_integrity_error(error: BaseException) -> bool:
+    original = getattr(error, "orig", error)
+    if isinstance(original, sqlite3.IntegrityError):
+        code = getattr(original, "sqlite_errorcode", None)
+        return code in {
+            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+            sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY,
+        } or str(original).startswith("UNIQUE constraint failed")
+    return getattr(original, "sqlstate", None) == "23505"
+
+
+def enqueue_processing_task(
+    kind: str, payload: dict[str, Any], *, idempotency_key: str | None = None
+) -> dict[str, Any]:
+    owner_id = str(CURRENT_OWNER_ID.get() or "")
+    connection = connect()
+    if idempotency_key:
+        existing = row(
+            connection,
+            """SELECT * FROM processing_tasks
+            WHERE owner_id = ? AND idempotency_key = ? LIMIT 1""",
+            (owner_id, idempotency_key),
+        )
+        if existing:
+            connection.close()
+            return existing
+    task_id = identifier("task")
+    created = now()
+    try:
+        connection.execute(
+            """INSERT INTO processing_tasks
+            (id, owner_id, kind, status, payload_json, result_json, error,
+             created_at, updated_at, attempt_count, max_attempts, idempotency_key,
+             next_attempt_at)
+            VALUES (?, ?, ?, 'queued', ?, NULL, NULL, ?, ?, 0, 3, ?, ?)""",
+            (
+                task_id,
+                owner_id,
+                kind,
+                json.dumps(payload, ensure_ascii=False),
+                created,
+                created,
+                idempotency_key,
+                created,
+            ),
+        )
+        connection.commit()
+    except (
+        sqlite3.IntegrityError,
+        SQLAlchemyIntegrityError,
+        PsycopgIntegrityError,
+    ) as error:
+        connection.rollback()
+        if not is_unique_integrity_error(error):
+            connection.close()
+            raise
+        existing = (
+            row(
+                connection,
+                """SELECT * FROM processing_tasks
+                WHERE owner_id = ? AND idempotency_key = ? LIMIT 1""",
+                (owner_id, idempotency_key),
+            )
+            if idempotency_key
+            else None
+        )
+        if existing:
+            connection.close()
+            return existing
+        connection.close()
+        raise
+    except Exception:
+        connection.close()
+        raise
+    task = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,)) or {}
+    connection.close()
+    return task
+
+
+def get_cipher() -> Fernet:
+    if not KEY_PATH.exists():
+        KEY_PATH.write_bytes(Fernet.generate_key())
+    return Fernet(KEY_PATH.read_bytes())
+
+
+def connect() -> Any:
+    return create_database_connection(
+        SETTINGS.database_url,
+        DB_PATH,
+        value_adapter=lambda value: (
+            CURRENT_OWNER_ID.get() or "" if isinstance(value, OwnerBinding) else value
+        ),
+    )
+
+
+def storage_provider() -> StorageProvider:
+    if SETTINGS.storage_mode == "supabase":
+        if not SETTINGS.supabase_url or not SETTINGS.supabase_service_role_key:
+            raise HTTPException(
+                status_code=503,
+                detail="Supabase Storage 尚未配置服务端地址和 Service Role Key",
+            )
+        return SupabaseStorageProvider(
+            SETTINGS.supabase_url,
+            SETTINGS.supabase_service_role_key,
+            SETTINGS.supabase_storage_bucket,
+        )
+    return LocalStorageProvider(ASSET_DIR)
+
+
+@contextmanager
+def managed_storage_provider():
+    provider = storage_provider()
+    try:
+        yield provider
+    finally:
+        close = getattr(provider, "close", None)
+        if close:
+            close()
+
+
+def store_material_asset(
+    material_id: str,
+    asset_id: str,
+    original_name: str,
+    content: bytes,
+    content_type: str | None,
+) -> tuple[str, str]:
+    suffix = Path(original_name).suffix.lower() or ".bin"
+    key = f"materials/{str(CURRENT_OWNER_ID.get())}/{material_id}/{asset_id}{suffix}"
+    with managed_storage_provider() as provider:
+        provider.put(key, content, content_type or "application/octet-stream")
+        if isinstance(provider, LocalStorageProvider):
+            stored_path = str((provider.base_directory / key).resolve())
+        else:
+            stored_path = key
+    return stored_path, key
+
+
+@contextmanager
+def material_asset_local_path(asset: dict[str, Any]):
+    storage_key = asset.get("storage_key")
+    if not storage_key:
+        yield Path(asset["stored_path"])
+        return
+    with managed_storage_provider() as provider:
+        content = provider.get(storage_key)
+    if content is None:
+        raise FileNotFoundError("材料原始文件在对象存储中不存在")
+    suffix = Path(asset.get("original_name") or storage_key).suffix or ".bin"
+    with tempfile.TemporaryDirectory(prefix="catti-asset-") as directory:
+        path = Path(directory) / f"asset{suffix}"
+        path.write_bytes(content)
+        yield path
+
+
+def rows(connection: sqlite3.Connection, query: str, values: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    return [dict(item) for item in connection.execute(query, values).fetchall()]
+
+
+def row(connection: sqlite3.Connection, query: str, values: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+    item = connection.execute(query, values).fetchone()
+    return dict(item) if item else None
+
+
+def lock_user_role_updates(connection: sqlite3.Connection) -> None:
+    if getattr(connection, "dialect", "sqlite") == "postgresql":
+        connection.execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+    else:
+        connection.execute("BEGIN IMMEDIATE")
+
+
+def transition_pending_submission(
+    connection: sqlite3.Connection,
+    submission_id: str,
+    *,
+    status: str,
+    reviewer_id: str | None,
+    reason: str,
+    updated_at: str,
+) -> bool:
+    cursor = connection.execute(
+        """UPDATE submissions
+        SET status = ?, reviewer_id = ?, decision_reason = ?, updated_at = ?
+        WHERE id = ? AND status = 'pending'""",
+        (status, reviewer_id, reason, updated_at, submission_id),
+    )
+    return cursor.rowcount == 1
+
+
+def ensure_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {item["name"] for item in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def put_api_key(profile_id: str, api_key: str) -> str:
+    if SETTINGS.auth_mode == "supabase":
+        if not SETTINGS.secret_master_key:
+            raise HTTPException(
+                status_code=503,
+                detail="云端模型密钥主密钥尚未配置",
+            )
+        connection = connect()
+        store = SQLiteEncryptedSecretStore(connection, SETTINGS.secret_master_key)
+        store.initialize()
+        reference = store.put(str(CURRENT_OWNER_ID.get()), f"provider:{profile_id}", api_key)
+        connection.close()
+        return reference
+    try:
+        keyring.set_password(KEYRING_SERVICE, profile_id, api_key)
+    except KeyringError as error:
+        raise HTTPException(status_code=503, detail=f"Windows 凭据库不可用，无法保存 API Key：{error}") from error
+    return profile_id
+
+
+def get_api_key(profile: dict[str, Any]) -> str | None:
+    reference = profile.get("secret_ref")
+    if not reference:
+        return None
+    if SETTINGS.auth_mode == "supabase":
+        if not SETTINGS.secret_master_key:
+            return None
+        connection = connect()
+        store = SQLiteEncryptedSecretStore(connection, SETTINGS.secret_master_key)
+        store.initialize()
+        value = store.get(str(CURRENT_OWNER_ID.get()), reference)
+        connection.close()
+        return value
+    try:
+        return keyring.get_password(KEYRING_SERVICE, reference)
+    except KeyringError:
+        return None
+
+
+def delete_api_key(profile: dict[str, Any]) -> None:
+    reference = profile.get("secret_ref") or profile.get("id")
+    if SETTINGS.auth_mode == "supabase":
+        if not SETTINGS.secret_master_key or not reference:
+            return
+        connection = connect()
+        store = SQLiteEncryptedSecretStore(connection, SETTINGS.secret_master_key)
+        store.initialize()
+        store.delete(str(CURRENT_OWNER_ID.get()), str(reference))
+        connection.close()
+        return
+    try:
+        keyring.delete_password(KEYRING_SERVICE, str(profile.get("id")))
+    except (KeyringError, Exception):
+        pass
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY, display_name TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL,
+  email TEXT, password_hash TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+  username TEXT, avatar_key TEXT, status TEXT NOT NULL DEFAULT 'active',
+  email_verified INTEGER NOT NULL DEFAULT 1, last_login_at TEXT, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+  csrf_token TEXT, user_agent TEXT, ip_hash TEXT, last_seen_at TEXT,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS user_identities (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL,
+  email TEXT, created_at TEXT NOT NULL, linked_at TEXT,
+  UNIQUE(provider, subject), FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS sources (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+  base_url TEXT, trust_level TEXT NOT NULL, fetch_mode TEXT NOT NULL, rights_status TEXT NOT NULL,
+  visibility TEXT NOT NULL, status TEXT NOT NULL, notes TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS materials (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, source_id TEXT, title TEXT NOT NULL, topic TEXT,
+  difficulty TEXT NOT NULL, catti_type TEXT NOT NULL, language_pair TEXT NOT NULL,
+  visibility TEXT NOT NULL, status TEXT NOT NULL, source_url TEXT, content_hash TEXT NOT NULL,
+  current_revision_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  FOREIGN KEY(source_id) REFERENCES sources(id)
+);
+CREATE TABLE IF NOT EXISTS material_revisions (
+  id TEXT PRIMARY KEY, material_id TEXT NOT NULL, version INTEGER NOT NULL, text TEXT NOT NULL,
+  extraction_method TEXT NOT NULL, reason TEXT, created_at TEXT NOT NULL,
+  FOREIGN KEY(material_id) REFERENCES materials(id)
+);
+CREATE TABLE IF NOT EXISTS material_assets (
+  id TEXT PRIMARY KEY, material_id TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL,
+  original_name TEXT NOT NULL, stored_path TEXT NOT NULL, mime_type TEXT, content_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL, storage_key TEXT, FOREIGN KEY(material_id) REFERENCES materials(id)
+);
+CREATE TABLE IF NOT EXISTS extraction_drafts (
+  id TEXT PRIMARY KEY, material_id TEXT NOT NULL, asset_id TEXT, owner_id TEXT NOT NULL,
+  status TEXT NOT NULL, extraction_mode TEXT NOT NULL, quality_score REAL NOT NULL DEFAULT 0,
+  note TEXT, created_at TEXT NOT NULL, applied_revision_id TEXT,
+  FOREIGN KEY(material_id) REFERENCES materials(id), FOREIGN KEY(asset_id) REFERENCES material_assets(id)
+);
+CREATE TABLE IF NOT EXISTS extraction_blocks (
+  id TEXT PRIMARY KEY, draft_id TEXT NOT NULL, page_number INTEGER NOT NULL, sort_order INTEGER NOT NULL,
+  x0 REAL, y0 REAL, x1 REAL, y1 REAL, text TEXT NOT NULL, role TEXT NOT NULL, included INTEGER NOT NULL DEFAULT 1,
+  confidence REAL NOT NULL DEFAULT 0.5, created_at TEXT NOT NULL, FOREIGN KEY(draft_id) REFERENCES extraction_drafts(id)
+);
+CREATE TABLE IF NOT EXISTS segments (
+  id TEXT PRIMARY KEY, material_id TEXT NOT NULL, revision_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL, text TEXT NOT NULL, unit TEXT NOT NULL DEFAULT 'paragraph', source_block_ids TEXT,
+  created_at TEXT NOT NULL, FOREIGN KEY(material_id) REFERENCES materials(id), FOREIGN KEY(revision_id) REFERENCES material_revisions(id)
+);
+CREATE TABLE IF NOT EXISTS reference_translations (
+  id TEXT PRIMARY KEY, material_id TEXT NOT NULL, text TEXT NOT NULL, source_label TEXT NOT NULL,
+  source_url TEXT, verification_status TEXT NOT NULL, created_at TEXT NOT NULL,
+  FOREIGN KEY(material_id) REFERENCES materials(id)
+);
+CREATE TABLE IF NOT EXISTS translation_records (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, material_id TEXT, revision_id TEXT, attempt_id TEXT,
+  title TEXT NOT NULL, text TEXT NOT NULL, category TEXT NOT NULL DEFAULT '未分类',
+  tags_json TEXT NOT NULL DEFAULT '[]', source_label TEXT, visibility TEXT NOT NULL DEFAULT 'private',
+  status TEXT NOT NULL DEFAULT 'draft', archived INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  FOREIGN KEY(material_id) REFERENCES materials(id),
+  FOREIGN KEY(revision_id) REFERENCES material_revisions(id),
+  FOREIGN KEY(attempt_id) REFERENCES attempts(id)
+);
+CREATE TABLE IF NOT EXISTS provider_profiles (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, label TEXT NOT NULL, provider_type TEXT NOT NULL,
+  model TEXT NOT NULL, base_url TEXT, encrypted_key TEXT, key_present INTEGER NOT NULL DEFAULT 0,
+  is_demo INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, timeout_seconds INTEGER NOT NULL DEFAULT 45,
+  thinking_mode TEXT NOT NULL DEFAULT 'disabled', reasoning_effort TEXT NOT NULL DEFAULT 'standard', api_style TEXT NOT NULL DEFAULT 'auto',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_templates (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+  body TEXT NOT NULL, is_system INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attempts (
+  id TEXT PRIMARY KEY, material_id TEXT NOT NULL, revision_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  text TEXT NOT NULL, duration_seconds INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+  answer_mode TEXT NOT NULL DEFAULT 'full', segment_translations_json TEXT,
+  FOREIGN KEY(material_id) REFERENCES materials(id), FOREIGN KEY(revision_id) REFERENCES material_revisions(id)
+);
+CREATE TABLE IF NOT EXISTS evaluation_runs (
+  id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, material_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+  preset_id TEXT NOT NULL, selected_provider_ids TEXT NOT NULL, status TEXT NOT NULL, snapshot_json TEXT NOT NULL,
+  created_at TEXT NOT NULL, FOREIGN KEY(attempt_id) REFERENCES attempts(id)
+);
+CREATE TABLE IF NOT EXISTS model_results (
+  id TEXT PRIMARY KEY, evaluation_run_id TEXT NOT NULL, provider_id TEXT NOT NULL, provider_label TEXT NOT NULL,
+  model_name TEXT NOT NULL, status TEXT NOT NULL, total_score REAL, dimensions_json TEXT, issues_json TEXT,
+  strengths_json TEXT, summary TEXT, created_at TEXT NOT NULL,
+  FOREIGN KEY(evaluation_run_id) REFERENCES evaluation_runs(id)
+);
+CREATE TABLE IF NOT EXISTS terms (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, japanese TEXT NOT NULL, chinese TEXT NOT NULL, category TEXT,
+  note TEXT, material_id TEXT, segment_quote TEXT, attempt_id TEXT, issue_json TEXT, status TEXT NOT NULL,
+  next_review_at TEXT, created_at TEXT NOT NULL, term_type TEXT NOT NULL DEFAULT 'word', tags_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT, archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS practice_drafts (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, material_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+  answer_mode TEXT NOT NULL DEFAULT 'full', text TEXT NOT NULL DEFAULT '', segment_translations_json TEXT NOT NULL DEFAULT '[]',
+  selected_provider_ids TEXT NOT NULL DEFAULT '[]', duration_seconds INTEGER NOT NULL DEFAULT 0, timer_seconds INTEGER NOT NULL DEFAULT 3600,
+  context_key TEXT NOT NULL DEFAULT 'material', translation_record_id TEXT, save_sequence INTEGER NOT NULL DEFAULT 0,
+  client_version TEXT, updated_at TEXT NOT NULL, UNIQUE(owner_id, material_id, revision_id, context_key),
+  FOREIGN KEY(material_id) REFERENCES materials(id), FOREIGN KEY(revision_id) REFERENCES material_revisions(id)
+);
+CREATE TABLE IF NOT EXISTS translation_revisions (
+  id TEXT PRIMARY KEY, translation_id TEXT NOT NULL, owner_id TEXT NOT NULL, version INTEGER NOT NULL,
+  text TEXT NOT NULL, answer_mode TEXT NOT NULL DEFAULT 'full', segment_translations_json TEXT NOT NULL DEFAULT '[]',
+  attempt_id TEXT, reason TEXT, created_at TEXT NOT NULL,
+  UNIQUE(translation_id, version), FOREIGN KEY(translation_id) REFERENCES translation_records(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS reference_generation_runs (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, material_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+  prompt_id TEXT NOT NULL, prompt_snapshot TEXT NOT NULL, input_mode TEXT NOT NULL, selected_provider_ids TEXT NOT NULL,
+  user_translation TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reference_generation_results (
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, provider_id TEXT, provider_label TEXT NOT NULL, model_name TEXT NOT NULL,
+  status TEXT NOT NULL, text TEXT, warnings_json TEXT NOT NULL DEFAULT '[]', checks_json TEXT NOT NULL DEFAULT '{}',
+  is_synthesis INTEGER NOT NULL DEFAULT 0, verification_status TEXT NOT NULL DEFAULT 'unverified', error TEXT,
+  created_at TEXT NOT NULL, FOREIGN KEY(run_id) REFERENCES reference_generation_runs(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS reference_translation_revisions (
+  id TEXT PRIMARY KEY, reference_id TEXT NOT NULL, owner_id TEXT NOT NULL, version INTEGER NOT NULL,
+  text TEXT NOT NULL, segments_json TEXT NOT NULL DEFAULT '[]', reason TEXT, created_at TEXT NOT NULL,
+  UNIQUE(reference_id, version), FOREIGN KEY(reference_id) REFERENCES reference_translations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_items (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, material_id TEXT, attempt_id TEXT, title TEXT NOT NULL,
+  body TEXT, severity TEXT NOT NULL, category TEXT, status TEXT NOT NULL, next_review_at TEXT NOT NULL,
+  created_at TEXT NOT NULL, dedupe_key TEXT, provider_labels_json TEXT, occurrence_count INTEGER NOT NULL DEFAULT 1,
+  merged_into TEXT
+);
+CREATE TABLE IF NOT EXISTS review_events (
+  id TEXT PRIMARY KEY, review_item_id TEXT NOT NULL, owner_id TEXT NOT NULL, action TEXT NOT NULL,
+  previous_status TEXT, next_review_at TEXT, note TEXT, created_at TEXT NOT NULL,
+  FOREIGN KEY(review_item_id) REFERENCES review_items(id)
+);
+CREATE TABLE IF NOT EXISTS ui_preferences (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, preference_key TEXT NOT NULL, value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL, UNIQUE(owner_id, preference_key)
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, source_id TEXT, name TEXT NOT NULL, feed_url TEXT NOT NULL,
+  interval_hours INTEGER NOT NULL DEFAULT 24, enabled INTEGER NOT NULL DEFAULT 1, last_checked_at TEXT,
+  created_at TEXT NOT NULL, FOREIGN KEY(source_id) REFERENCES sources(id)
+);
+CREATE TABLE IF NOT EXISTS subscription_items (
+  id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, owner_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+  published_at TEXT, summary TEXT, status TEXT NOT NULL DEFAULT 'pending_review', created_at TEXT NOT NULL,
+  UNIQUE(subscription_id, url), FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)
+);
+CREATE TABLE IF NOT EXISTS processing_tasks (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL,
+  result_json TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+  idempotency_key TEXT, locked_by TEXT, lease_token TEXT, lease_expires_at TEXT, next_attempt_at TEXT
+);
+CREATE TABLE IF NOT EXISTS submissions (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', reviewer_id TEXT,
+  decision_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  FOREIGN KEY(owner_id) REFERENCES users(id), FOREIGN KEY(reviewer_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, action TEXT NOT NULL, target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL, reason TEXT NOT NULL, before_json TEXT, after_json TEXT,
+  request_id TEXT, created_at TEXT NOT NULL, FOREIGN KEY(actor_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS anki_exports (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, filename TEXT NOT NULL UNIQUE,
+  storage_key TEXT NOT NULL, stored_path TEXT NOT NULL, created_at TEXT NOT NULL,
+  FOREIGN KEY(owner_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS platform_settings (
+  setting_key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_by TEXT NOT NULL,
+  updated_at TEXT NOT NULL, FOREIGN KEY(updated_by) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_materials_owner_status ON materials(owner_id, status);
+CREATE INDEX IF NOT EXISTS idx_materials_source_id ON materials(source_id);
+CREATE INDEX IF NOT EXISTS idx_revisions_material_id ON material_revisions(material_id, version);
+CREATE INDEX IF NOT EXISTS idx_assets_material_id ON material_assets(material_id);
+CREATE INDEX IF NOT EXISTS idx_terms_owner_review ON terms(owner_id, next_review_at);
+CREATE INDEX IF NOT EXISTS idx_review_items_owner_due ON review_items(owner_id, next_review_at);
+CREATE INDEX IF NOT EXISTS idx_results_run ON model_results(evaluation_run_id);
+CREATE INDEX IF NOT EXISTS idx_segments_revision ON segments(revision_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_drafts_material ON extraction_drafts(material_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_review_events_item ON review_events(review_item_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_subscription_items_status ON subscription_items(owner_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_expiry ON sessions(user_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_practice_drafts_owner_material ON practice_drafts(owner_id, material_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_translation_records_owner_updated ON translation_records(owner_id, archived, updated_at);
+CREATE INDEX IF NOT EXISTS idx_translation_revisions_record ON translation_revisions(translation_id, version);
+CREATE INDEX IF NOT EXISTS idx_reference_generation_material ON reference_generation_runs(owner_id, material_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reference_revisions_record ON reference_translation_revisions(reference_id, version);
+CREATE INDEX IF NOT EXISTS idx_submissions_status_created ON submissions(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+"""
+
+
+DEFAULT_PROMPT = """你是日语 CATTI 二级笔译（日译中）练习的审校教师。以原文意义为准，以参考译文为辅助，不按字面相同与否扣分。必须识别多种合理译法。
+
+请按 JSON 返回：total_score（0-100）、dimensions（accuracy、completeness、expression、style、terminology，各 0-100）、issues（severity: critical/major/minor/uncertain，category，source_quote，target_quote，reason，suggestion，confidence）、strengths（字符串数组）、summary（中文简洁总结）。
+
+critical 用于错译、反义、关键漏译/增译或严重术语错误；major 用于明显影响意义、逻辑、文体或一致性的错误；minor 用于不影响核心正确率的表达问题；uncertain 用于合理异译或证据不足的情况，默认不扣分。"""
+
+REVIEW_PROMPT_V2 = """你是 CATTI 日语二级笔译（日译中）训练的资深审校教师。以原文意义和语境为最高依据，参考译文只作证据，不把合理异译当作错误。
+请只返回 JSON：total_score、dimensions（accuracy、completeness、expression、style、terminology）、issues、strengths、summary。
+issues 中 severity 只能为 critical/major/minor/uncertain；category 只能使用：准确性、完整性、术语、专名、语法、自然度、文体、衔接、一致性、其他。每条问题必须提供原文和译文中的最短可定位引用、原因、建议、置信度；证据不足时用 uncertain 且不扣分。"""
+
+REFERENCE_PROMPT_V1 = """你是专业日译中译者。生成忠实、完整、自然、符合中文书面语习惯的参考译文。不得擅自增删事实；数字、专名、否定、引号和逻辑关系必须逐项核对。translation 必须严格保留原文段落数量和顺序，段落之间使用两个换行符；不得把多段合并成一段。
+只返回 JSON：translation（完整译文）、warnings（仍需人工确认之处的数组）、checks（对象，包含 paragraph_coverage、numbers、proper_nouns、negation、quotes）。"""
+
+REVIEW_PROMPT_ZH_JA_V1 = """你是 CATTI 日语二级笔译（中译日）训练的资深审校教师。以中文原文意义和语境为最高依据，参考译文只作证据，不把合理异译当作错误。
+请只返回 JSON：total_score、dimensions（accuracy、completeness、expression、style、terminology）、issues、strengths、summary。
+issues 中 severity 只能为 critical/major/minor/uncertain；category 只能使用：准确性、完整性、术语、专名、语法、自然度、文体、衔接、一致性、其他。重点核对日语译文的助词、时态、敬体/简体统一、搭配、汉字词误用和母语自然度。每条问题必须提供中文原文和日语译文中的最短可定位引用、中文原因与建议；证据不足时用 uncertain 且不扣分。"""
+
+REFERENCE_PROMPT_ZH_JA_V1 = """你是专业中译日译者。生成忠实、完整、自然、符合日语书面语习惯的参考译文。不得擅自增删事实；数字、专名、否定、引号、主语省略和逻辑关系必须逐项核对。translation 必须严格保留原文段落数量和顺序，段落之间使用两个换行符；不得把多段合并成一段。
+只返回 JSON：translation（完整日语译文）、warnings（仍需人工确认之处的数组）、checks（对象，包含 paragraph_coverage、numbers、proper_nouns、negation、quotes）。"""
+
+SUMMARY_PROMPT_V1 = """你是翻译训练综述教师。仅根据给出的结构化模型结果整理共识、分歧和下一步行动，不修改或掩盖任何模型原始结论。只返回 JSON。"""
+
+PDF_CLEANUP_PROMPT_V1 = """你是日语训练材料版面清洗助手。区分标题、正文、页眉、页脚、页码、来源和推广信息；不得改写正文，只能给出保留、排除、排序和分段建议。"""
+
+REVIEW_OUTPUT_CONTRACT = """每条 issues 必须严格包含这些字段：
+{"severity":"minor","category":"准确性","source_quote":"原文中的原样连续子串","target_quote":"考生译文中的原样连续子串","reason":"中文原因","suggestion":"中文修改建议","confidence":0.85,"segment_id":null}
+source_quote 和 target_quote 禁止用概括、改写或参考译文代替，必须能在本次原文和考生译文中逐字找到。除确属漏译或增译而不存在对应文本外，两项均不得为空；无法提供可定位证据时不要创建该问题。"""
+
+
+def table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {item["name"] for item in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def infer_language_pair(text: str) -> str:
+    return "ja-zh" if re.search(r"[\u3040-\u30ff]", str(text or "")) else "zh-ja"
+
+
+USERNAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{2,14}$")
+
+
+def username_candidate(email: str | None, display_name: str | None, user_id: str) -> str:
+    if user_id == DEFAULT_OWNER_ID:
+        return "mpw"
+    source = (email or "").split("@", 1)[0] or (display_name or "") or "user"
+    normalized = unicodedata.normalize("NFKD", source).encode("ascii", "ignore").decode().lower()
+    normalized = re.sub(r"[^a-z0-9_]+", "_", normalized).strip("_")
+    if not normalized or not normalized[0].isalpha():
+        normalized = f"user_{normalized}".strip("_")
+    normalized = normalized[:15]
+    if len(normalized) < 3:
+        normalized = f"{normalized or 'user'}_user"[:15]
+    return normalized
+
+
+def unique_username(connection: sqlite3.Connection, candidate: str, user_id: str | None = None) -> str:
+    base = candidate if USERNAME_PATTERN.fullmatch(candidate) else "user"
+    value = base
+    suffix = 2
+    while row(
+        connection,
+        "SELECT id FROM users WHERE username = ? AND (? IS NULL OR id != ?)",
+        (value, user_id, user_id),
+    ):
+        marker = f"_{suffix}"
+        value = f"{base[:15 - len(marker)]}{marker}"
+        suffix += 1
+    return value
+
+
+def apply_schema_migrations(connection: sqlite3.Connection) -> None:
+    """Apply data-preserving migrations inside the caller's transaction."""
+    applied = {item["version"] for item in rows(connection, "SELECT version FROM schema_migrations")}
+    if 1 not in applied:
+        old_columns = table_columns(connection, "practice_drafts")
+        connection.execute("ALTER TABLE practice_drafts RENAME TO practice_drafts_legacy")
+        connection.execute(
+            """CREATE TABLE practice_drafts (
+              id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, material_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+              answer_mode TEXT NOT NULL DEFAULT 'full', text TEXT NOT NULL DEFAULT '', segment_translations_json TEXT NOT NULL DEFAULT '[]',
+              selected_provider_ids TEXT NOT NULL DEFAULT '[]', duration_seconds INTEGER NOT NULL DEFAULT 0, timer_seconds INTEGER NOT NULL DEFAULT 3600,
+              context_key TEXT NOT NULL DEFAULT 'material', translation_record_id TEXT, save_sequence INTEGER NOT NULL DEFAULT 0,
+              client_version TEXT, updated_at TEXT NOT NULL, UNIQUE(owner_id, material_id, revision_id, context_key),
+              FOREIGN KEY(material_id) REFERENCES materials(id), FOREIGN KEY(revision_id) REFERENCES material_revisions(id)
+            )"""
+        )
+        context_expr = "context_key" if "context_key" in old_columns else "'material'"
+        translation_expr = "translation_record_id" if "translation_record_id" in old_columns else "NULL"
+        sequence_expr = "save_sequence" if "save_sequence" in old_columns else "0"
+        client_expr = "client_version" if "client_version" in old_columns else "NULL"
+        connection.execute(
+            f"""INSERT INTO practice_drafts
+            (id, owner_id, material_id, revision_id, answer_mode, text, segment_translations_json, selected_provider_ids,
+             duration_seconds, timer_seconds, context_key, translation_record_id, save_sequence, client_version, updated_at)
+            SELECT id, owner_id, material_id, revision_id, answer_mode, text, segment_translations_json, selected_provider_ids,
+             duration_seconds, timer_seconds, {context_expr}, {translation_expr}, {sequence_expr}, {client_expr}, updated_at
+            FROM practice_drafts_legacy"""
+        )
+        connection.execute("DROP TABLE practice_drafts_legacy")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_practice_drafts_owner_material ON practice_drafts(owner_id, material_id, updated_at)")
+        connection.execute("INSERT INTO schema_migrations VALUES (1, 'contextual practice drafts', ?)", (now(),))
+    if 2 not in applied:
+        ensure_column(connection, "prompt_templates", "purpose", "TEXT NOT NULL DEFAULT 'review'")
+        ensure_column(connection, "prompt_templates", "parent_id", "TEXT")
+        ensure_column(connection, "prompt_templates", "is_default", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "prompt_templates", "updated_at", "TEXT")
+        ensure_column(connection, "review_items", "issue_json", "TEXT")
+        ensure_column(connection, "review_items", "source_snapshot", "TEXT")
+        ensure_column(connection, "review_items", "target_snapshot", "TEXT")
+        ensure_column(connection, "reference_translations", "owner_id", "TEXT")
+        ensure_column(connection, "reference_translations", "kind", "TEXT NOT NULL DEFAULT 'manual'")
+        ensure_column(connection, "reference_translations", "generation_result_id", "TEXT")
+        ensure_column(connection, "evaluation_runs", "prompt_snapshot", "TEXT")
+        ensure_column(connection, "translation_records", "current_translation_revision_id", "TEXT")
+        ensure_column(connection, "translation_records", "answer_mode", "TEXT NOT NULL DEFAULT 'full'")
+        connection.execute("UPDATE prompt_templates SET updated_at = COALESCE(updated_at, created_at)")
+        connection.execute("UPDATE reference_translations SET owner_id = COALESCE(owner_id, (SELECT owner_id FROM materials WHERE materials.id = reference_translations.material_id))")
+        connection.execute("INSERT INTO schema_migrations VALUES (2, 'versioned translations and prompts', ?)", (now(),))
+    if 3 not in applied:
+        for record in rows(connection, "SELECT * FROM translation_records"):
+            current = row(connection, "SELECT id FROM translation_revisions WHERE translation_id = ? ORDER BY version DESC LIMIT 1", (record["id"],))
+            if current:
+                connection.execute("UPDATE translation_records SET current_translation_revision_id = ? WHERE id = ?", (current["id"], record["id"]))
+                continue
+            revision_id = identifier("translation_revision")
+            connection.execute(
+                """INSERT INTO translation_revisions
+                (id, translation_id, owner_id, version, text, answer_mode, segment_translations_json, attempt_id, reason, created_at)
+                VALUES (?, ?, ?, 1, ?, ?, '[]', ?, '迁移现有译文', ?)""",
+                (revision_id, record["id"], record["owner_id"], record.get("text") or "", record.get("answer_mode") or "full", record.get("attempt_id"), record.get("created_at") or now()),
+            )
+            connection.execute("UPDATE translation_records SET current_translation_revision_id = ? WHERE id = ?", (revision_id, record["id"]))
+        connection.execute("INSERT INTO schema_migrations VALUES (3, 'backfill translation revisions', ?)", (now(),))
+    if 4 not in applied:
+        for result in rows(connection, "SELECT id, evaluation_run_id, issues_json FROM model_results WHERE status = 'completed'"):
+            try:
+                issues = json.loads(result.get("issues_json") or "[]")
+                run = row(connection, "SELECT snapshot_json FROM evaluation_runs WHERE id = ?", (result["evaluation_run_id"],))
+                snapshot = json.loads((run or {}).get("snapshot_json") or "{}")
+                normalized = []
+                for issue in issues:
+                    if not isinstance(issue, dict):
+                        continue
+                    category, raw_category = normalize_category(issue.get("raw_category") or issue.get("category"))
+                    normalized.append({**issue, "category": category, "raw_category": raw_category})
+                normalized = enrich_issue_locations(normalized, snapshot.get("source", ""), snapshot.get("target", ""))
+                connection.execute("UPDATE model_results SET issues_json = ? WHERE id = ?", (json.dumps(normalized, ensure_ascii=False), result["id"]))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+        for review in rows(connection, "SELECT id, category, title FROM review_items"):
+            category, _ = normalize_category(review.get("category"))
+            connection.execute("UPDATE review_items SET category = ? WHERE id = ?", (category, review["id"]))
+        connection.execute("INSERT INTO schema_migrations VALUES (4, 'canonical issue categories', ?)", (now(),))
+    if 5 not in applied:
+        ensure_column(connection, "provider_profiles", "api_style", "TEXT NOT NULL DEFAULT 'auto'")
+        connection.execute("INSERT INTO schema_migrations VALUES (5, 'provider api style', ?)", (now(),))
+    if 6 not in applied:
+        ensure_column(connection, "prompt_templates", "scope", "TEXT NOT NULL DEFAULT 'custom'")
+        ensure_column(connection, "prompt_templates", "language_pair", "TEXT NOT NULL DEFAULT 'any'")
+        ensure_column(connection, "prompt_templates", "status", "TEXT NOT NULL DEFAULT 'current'")
+        ensure_column(connection, "prompt_templates", "supersedes_id", "TEXT")
+        connection.execute("UPDATE prompt_templates SET scope = CASE WHEN is_system = 1 THEN 'official' ELSE 'custom' END")
+        connection.execute("UPDATE prompt_templates SET language_pair = 'ja-zh' WHERE purpose IN ('review', 'reference_translation') AND is_system = 1")
+        connection.execute("DELETE FROM prompt_templates WHERE is_system = 1 AND owner_id != ?", (DEFAULT_OWNER_ID,))
+        connection.execute("UPDATE prompt_templates SET status = 'history', is_default = 0 WHERE id IN ('preset_catti_ja_zh_v1', 'preset_reference_v1')")
+        connection.execute("INSERT INTO schema_migrations VALUES (6, 'global direction-aware official prompts', ?)", (now(),))
+    if 7 not in applied:
+        ensure_column(connection, "reference_translations", "revision_id", "TEXT")
+        ensure_column(connection, "reference_translations", "current_reference_revision_id", "TEXT")
+        ensure_column(connection, "reference_translations", "visibility", "TEXT NOT NULL DEFAULT 'private'")
+        ensure_column(connection, "reference_translations", "status", "TEXT NOT NULL DEFAULT 'draft'")
+        ensure_column(connection, "reference_translations", "archived", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "reference_translations", "updated_at", "TEXT")
+        for reference in rows(connection, "SELECT * FROM reference_translations"):
+            material = row(connection, "SELECT current_revision_id FROM materials WHERE id = ?", (reference["material_id"],))
+            revision_id = reference.get("revision_id") or (material or {}).get("current_revision_id")
+            current = row(connection, "SELECT id FROM reference_translation_revisions WHERE reference_id = ? ORDER BY version DESC LIMIT 1", (reference["id"],))
+            if not current:
+                current_id = identifier("reference_revision")
+                connection.execute(
+                    "INSERT INTO reference_translation_revisions VALUES (?, ?, ?, 1, ?, '[]', '迁移现有参考译文', ?)",
+                    (current_id, reference["id"], reference.get("owner_id") or DEFAULT_OWNER_ID, reference["text"], reference.get("created_at") or now()),
+                )
+            else:
+                current_id = current["id"]
+            connection.execute(
+                "UPDATE reference_translations SET revision_id = ?, current_reference_revision_id = ?, updated_at = COALESCE(updated_at, created_at) WHERE id = ?",
+                (revision_id, current_id, reference["id"]),
+            )
+        connection.execute("INSERT INTO schema_migrations VALUES (7, 'versioned reference translations', ?)", (now(),))
+    if 8 not in applied:
+        ensure_column(connection, "review_items", "archived", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "review_items", "updated_at", "TEXT")
+        connection.execute("UPDATE review_items SET updated_at = COALESCE(updated_at, created_at)")
+        connection.execute("INSERT INTO schema_migrations VALUES (8, 'review archive lifecycle', ?)", (now(),))
+    if 9 not in applied:
+        candidates = rows(connection, """SELECT materials.id, material_revisions.text
+            FROM materials JOIN material_revisions ON material_revisions.id = materials.current_revision_id
+            WHERE materials.language_pair = 'ja-zh' AND materials.catti_type = '日译中'""")
+        for material in candidates:
+            text = str(material.get("text") or "")
+            if len(text) >= 80 and infer_language_pair(text) == "zh-ja":
+                connection.execute("UPDATE materials SET language_pair = 'zh-ja', catti_type = '中译日', updated_at = ? WHERE id = ?", (now(), material["id"]))
+        connection.execute("INSERT INTO schema_migrations VALUES (9, 'repair legacy hardcoded language directions', ?)", (now(),))
+    if 10 not in applied:
+        created = now()
+        for template_id, name, body, language_pair, supersedes_id in [
+            ("preset_reference_ja_zh_v1_1", "AI 日译中参考译文", REFERENCE_PROMPT_V1, "ja-zh", "preset_reference_ja_zh_v1"),
+            ("preset_reference_zh_ja_v1_1", "AI 中译日参考译文", REFERENCE_PROMPT_ZH_JA_V1, "zh-ja", "preset_reference_zh_ja_v1"),
+        ]:
+            connection.execute("UPDATE prompt_templates SET status = 'history', is_default = 0, updated_at = ? WHERE scope = 'official' AND purpose = 'reference_translation' AND language_pair = ? AND status = 'current'", (created, language_pair))
+            connection.execute(
+                """INSERT OR IGNORE INTO prompt_templates
+                (id, owner_id, name, version, body, is_system, created_at, purpose, parent_id, is_default, updated_at,
+                 scope, language_pair, status, supersedes_id)
+                VALUES (?, ?, ?, 'v1.1', ?, 1, ?, 'reference_translation', ?, 1, ?, 'official', ?, 'current', ?)""",
+                (template_id, DEFAULT_OWNER_ID, name, body, created, supersedes_id, created, language_pair, supersedes_id),
+            )
+        connection.execute("INSERT INTO schema_migrations VALUES (10, 'paragraph-preserving reference prompts', ?)", (now(),))
+    if 11 not in applied:
+        for result in rows(connection, "SELECT id, evaluation_run_id, issues_json FROM model_results WHERE status = 'completed'"):
+            try:
+                issues = json.loads(result.get("issues_json") or "[]")
+                run = row(connection, "SELECT snapshot_json FROM evaluation_runs WHERE id = ?", (result["evaluation_run_id"],))
+                snapshot = json.loads((run or {}).get("snapshot_json") or "{}")
+                repaired = enrich_issue_locations(
+                    [issue for issue in issues if isinstance(issue, dict)],
+                    snapshot.get("source", ""),
+                    snapshot.get("target", ""),
+                )
+                connection.execute(
+                    "UPDATE model_results SET issues_json = ? WHERE id = ?",
+                    (json.dumps(repaired, ensure_ascii=False), result["id"]),
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+        for review in rows(connection, "SELECT id, issue_json, source_snapshot, target_snapshot FROM review_items WHERE issue_json IS NOT NULL"):
+            try:
+                issue = json.loads(review.get("issue_json") or "{}")
+                source_snapshot = review.get("source_snapshot") or ""
+                target_snapshot = review.get("target_snapshot") or ""
+                repaired_issue = enrich_issue_locations([issue], source_snapshot, target_snapshot)[0]
+                for evidence in repaired_issue.get("provider_evidence", []):
+                    if isinstance(evidence, dict) and isinstance(evidence.get("issue"), dict):
+                        evidence["issue"] = enrich_issue_locations(
+                            [evidence["issue"]], source_snapshot, target_snapshot
+                        )[0]
+                connection.execute(
+                    "UPDATE review_items SET issue_json = ? WHERE id = ?",
+                    (json.dumps(repaired_issue, ensure_ascii=False), review["id"]),
+                )
+            except (TypeError, ValueError, json.JSONDecodeError, IndexError):
+                continue
+        connection.execute("INSERT INTO schema_migrations VALUES (11, 'recover model issue locations', ?)", (now(),))
+    if 12 not in applied:
+        ensure_column(connection, "users", "username", "TEXT")
+        ensure_column(connection, "users", "avatar_key", "TEXT")
+        ensure_column(connection, "users", "status", "TEXT NOT NULL DEFAULT 'active'")
+        ensure_column(connection, "users", "email_verified", "INTEGER NOT NULL DEFAULT 1")
+        ensure_column(connection, "users", "last_login_at", "TEXT")
+        ensure_column(connection, "users", "updated_at", "TEXT")
+        ensure_column(connection, "sessions", "csrf_token", "TEXT")
+        ensure_column(connection, "sessions", "user_agent", "TEXT")
+        ensure_column(connection, "sessions", "ip_hash", "TEXT")
+        ensure_column(connection, "sessions", "last_seen_at", "TEXT")
+        ensure_column(connection, "processing_tasks", "attempt_count", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "processing_tasks", "max_attempts", "INTEGER NOT NULL DEFAULT 3")
+        ensure_column(connection, "processing_tasks", "idempotency_key", "TEXT")
+        ensure_column(connection, "processing_tasks", "locked_by", "TEXT")
+        ensure_column(connection, "processing_tasks", "lease_expires_at", "TEXT")
+        ensure_column(connection, "processing_tasks", "next_attempt_at", "TEXT")
+        connection.execute(
+            "UPDATE users SET role = 'owner' WHERE id = ? AND role IN ('admin', 'owner')",
+            (DEFAULT_OWNER_ID,),
+        )
+        connection.execute(
+            """UPDATE users SET status = CASE WHEN is_active = 1 THEN 'active' ELSE 'suspended' END,
+               email_verified = CASE WHEN password_hash IS NOT NULL THEN 1 ELSE email_verified END,
+               updated_at = COALESCE(updated_at, created_at)"""
+        )
+        for user in rows(connection, "SELECT id, email, display_name, username FROM users ORDER BY created_at"):
+            if user.get("username") and USERNAME_PATTERN.fullmatch(user["username"]):
+                continue
+            candidate = username_candidate(user.get("email"), user.get("display_name"), user["id"])
+            connection.execute(
+                "UPDATE users SET username = ? WHERE id = ?",
+                (unique_username(connection, candidate, user["id"]), user["id"]),
+            )
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username IS NOT NULL")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_users_role_status ON users(role, status, created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_submissions_status_created ON submissions(status, created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_processing_tasks_queue ON processing_tasks(status, next_attempt_at, created_at)")
+        connection.execute("INSERT INTO schema_migrations VALUES (12, 'public accounts roles and operations', ?)", (now(),))
+    if 13 not in applied:
+        ensure_column(connection, "material_assets", "storage_key", "TEXT")
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (13, 'storage provider object keys', ?)",
+            (now(),),
+        )
+    if 14 not in applied:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS anki_exports (
+            id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+            filename TEXT NOT NULL UNIQUE, storage_key TEXT NOT NULL,
+            stored_path TEXT NOT NULL, created_at TEXT NOT NULL,
+            FOREIGN KEY(owner_id) REFERENCES users(id))"""
+        )
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (14, 'owner-scoped Anki exports', ?)",
+            (now(),),
+        )
+    if 15 not in applied:
+        ensure_official_prompt_current_uniqueness(connection)
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (15, 'unique official current prompts', ?)",
+            (now(),),
+        )
+    if 16 not in applied:
+        # The duplicate-task cleanup also clears active lease state. Older
+        # databases reach migration 16 before the lease fencing migration.
+        ensure_column(connection, "processing_tasks", "lease_token", "TEXT")
+        ensure_processing_task_idempotency_uniqueness(connection)
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (16, 'unique processing task idempotency keys', ?)",
+            (now(),),
+        )
+    if 17 not in applied:
+        ensure_column(connection, "processing_tasks", "lease_token", "TEXT")
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (17, 'processing task lease fencing tokens', ?)",
+            (now(),),
+        )
+    if 18 not in applied:
+        connection.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_normalized
+            ON users(lower(email)) WHERE email IS NOT NULL"""
+        )
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (18, 'case insensitive unique user emails', ?)",
+            (now(),),
+        )
+
+
+def seed_prompt_templates(connection: sqlite3.Connection) -> None:
+    templates = [
+        ("preset_catti_ja_zh_v1", "CATTI 日译中评阅", "v1.0", DEFAULT_PROMPT, "review", "ja-zh", "history", 0),
+        ("preset_catti_ja_zh_v2", "CATTI 日译中评阅", "v2.0", REVIEW_PROMPT_V2, "review", "ja-zh", "current", 1),
+        ("preset_catti_zh_ja_v1", "CATTI 中译日评阅", "v1.0", REVIEW_PROMPT_ZH_JA_V1, "review", "zh-ja", "current", 1),
+        ("preset_reference_ja_zh_v1", "AI 日译中参考译文", "v1.0", REFERENCE_PROMPT_V1, "reference_translation", "ja-zh", "current", 1),
+        ("preset_reference_zh_ja_v1", "AI 中译日参考译文", "v1.0", REFERENCE_PROMPT_ZH_JA_V1, "reference_translation", "zh-ja", "current", 1),
+        ("preset_summary_v1", "多模型评阅综述", "v1.0", SUMMARY_PROMPT_V1, "report_summary", "any", "current", 1),
+        ("preset_pdf_cleanup_v1", "PDF 清洗与分段", "v1.0", PDF_CLEANUP_PROMPT_V1, "document_cleanup", "any", "current", 1),
+    ]
+    for template_id, name, version, body, purpose, language_pair, status, is_default in templates:
+        connection.execute(
+            """INSERT OR IGNORE INTO prompt_templates
+            (id, owner_id, name, version, body, is_system, created_at, purpose, parent_id, is_default, updated_at,
+             scope, language_pair, status, supersedes_id)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, ?, ?, 'official', ?, ?, NULL)""",
+            (template_id, DEFAULT_OWNER_ID, name, version, body, now(), purpose, is_default, now(), language_pair, status),
+        )
+
+
+def remove_untouched_demo_data(connection: sqlite3.Connection) -> None:
+    source_text = "中日両国は、地域経済の安定と持続可能な発展に向け、実務レベルでの対話をさらに深めることで一致した。"
+    demo = row(connection, "SELECT * FROM materials WHERE id = 'material_trade_dialogue'")
+    if not demo or demo.get("content_hash") != hashlib.sha256(source_text.encode()).hexdigest():
+        return
+    attempt_ids = [item["id"] for item in rows(connection, "SELECT id FROM attempts WHERE material_id = ?", (demo["id"],))]
+    if attempt_ids:
+        placeholders = ",".join("?" for _ in attempt_ids)
+        run_ids = [item["id"] for item in rows(connection, f"SELECT id FROM evaluation_runs WHERE attempt_id IN ({placeholders})", tuple(attempt_ids))]
+        if run_ids:
+            run_placeholders = ",".join("?" for _ in run_ids)
+            connection.execute(f"DELETE FROM model_results WHERE evaluation_run_id IN ({run_placeholders})", tuple(run_ids))
+            connection.execute(f"DELETE FROM evaluation_runs WHERE id IN ({run_placeholders})", tuple(run_ids))
+        connection.execute(f"DELETE FROM review_events WHERE review_item_id IN (SELECT id FROM review_items WHERE attempt_id IN ({placeholders}))", tuple(attempt_ids))
+        connection.execute(f"DELETE FROM review_items WHERE attempt_id IN ({placeholders})", tuple(attempt_ids))
+        connection.execute(f"UPDATE terms SET attempt_id = NULL, material_id = NULL WHERE attempt_id IN ({placeholders})", tuple(attempt_ids))
+        connection.execute(f"UPDATE translation_records SET attempt_id = NULL, material_id = NULL, revision_id = NULL WHERE attempt_id IN ({placeholders})", tuple(attempt_ids))
+        connection.execute(f"DELETE FROM attempts WHERE id IN ({placeholders})", tuple(attempt_ids))
+    connection.execute("DELETE FROM practice_drafts WHERE material_id = ?", (demo["id"],))
+    connection.execute("UPDATE terms SET material_id = NULL WHERE material_id = ? AND id != 'term_jitsumu'", (demo["id"],))
+    connection.execute("DELETE FROM terms WHERE id = 'term_jitsumu'")
+    connection.execute("UPDATE translation_records SET material_id = NULL, revision_id = NULL WHERE material_id = ?", (demo["id"],))
+    connection.execute("DELETE FROM reference_translations WHERE material_id = ?", (demo["id"],))
+    connection.execute("DELETE FROM segments WHERE material_id = ?", (demo["id"],))
+    connection.execute("DELETE FROM material_revisions WHERE material_id = ?", (demo["id"],))
+    connection.execute("DELETE FROM materials WHERE id = ?", (demo["id"],))
+
+
+def backfill_review_details(connection: sqlite3.Connection) -> None:
+    """Recover traceable context for review cards created before issue snapshots existed."""
+    pending = rows(connection, "SELECT * FROM review_items WHERE issue_json IS NULL OR source_snapshot IS NULL OR target_snapshot IS NULL")
+    for review in pending:
+        attempt = row(connection, "SELECT attempts.*, material_revisions.text AS source_text FROM attempts JOIN material_revisions ON material_revisions.id = attempts.revision_id WHERE attempts.id = ?", (review.get("attempt_id"),))
+        if not attempt:
+            continue
+        suffix = str(review.get("title") or "").split("：", 1)[-1].strip()
+        matched_issue = None
+        provider_labels: list[str] = []
+        results = rows(connection, "SELECT model_results.* FROM model_results JOIN evaluation_runs ON evaluation_runs.id = model_results.evaluation_run_id WHERE evaluation_runs.attempt_id = ?", (attempt["id"],))
+        for result in results:
+            for issue in json.loads(result.get("issues_json") or "[]"):
+                category, _ = normalize_category(issue.get("raw_category") or issue.get("category"))
+                quote = str(issue.get("target_quote") or issue.get("source_quote") or "").strip()
+                if (category == review.get("category") and (not suffix or suffix == quote or suffix in quote or quote in suffix)):
+                    matched_issue = issue
+                    provider_labels.append(result.get("provider_label") or result.get("model_name") or "模型")
+        connection.execute(
+            "UPDATE review_items SET issue_json = COALESCE(issue_json, ?), source_snapshot = COALESCE(source_snapshot, ?), target_snapshot = COALESCE(target_snapshot, ?), provider_labels_json = COALESCE(provider_labels_json, ?) WHERE id = ?",
+            (json.dumps(matched_issue, ensure_ascii=False) if matched_issue else None, attempt.get("source_text"), attempt.get("text"), json.dumps(sorted(set(provider_labels)), ensure_ascii=False), review["id"]),
+        )
+
+
+def _run_custom_initialization(connection: Any) -> None:
+    connection.executescript(SCHEMA)
+    ensure_column(connection, "users", "email", "TEXT")
+    ensure_column(connection, "users", "password_hash", "TEXT")
+    ensure_column(connection, "users", "is_active", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "attempts", "answer_mode", "TEXT NOT NULL DEFAULT 'full'")
+    ensure_column(connection, "attempts", "segment_translations_json", "TEXT")
+    ensure_column(connection, "provider_profiles", "secret_ref", "TEXT")
+    ensure_column(connection, "provider_profiles", "connection_status", "TEXT NOT NULL DEFAULT 'unverified'")
+    ensure_column(connection, "provider_profiles", "last_test_at", "TEXT")
+    ensure_column(connection, "provider_profiles", "last_error", "TEXT")
+    ensure_column(connection, "provider_profiles", "thinking_mode", "TEXT NOT NULL DEFAULT 'disabled'")
+    ensure_column(connection, "provider_profiles", "reasoning_effort", "TEXT NOT NULL DEFAULT 'standard'")
+    ensure_column(connection, "provider_profiles", "api_style", "TEXT NOT NULL DEFAULT 'auto'")
+    # DeepSeek's OpenAI-compatible API expects the root base URL. Older local
+    # profiles may have stored the common, but incorrect for this client, /v1
+    # suffix. Keep the profile and credential, only normalize the endpoint.
+    connection.execute("UPDATE provider_profiles SET base_url = 'https://api.deepseek.com', connection_status = 'unverified', last_test_at = NULL, last_error = NULL WHERE provider_type = 'deepseek' AND rtrim(base_url, '/') = 'https://api.deepseek.com/v1'")
+    ensure_column(connection, "terms", "term_type", "TEXT NOT NULL DEFAULT 'word'")
+    ensure_column(connection, "terms", "tags_json", "TEXT NOT NULL DEFAULT '[]'")
+    ensure_column(connection, "terms", "updated_at", "TEXT")
+    ensure_column(connection, "terms", "archived", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(connection, "review_items", "dedupe_key", "TEXT")
+    ensure_column(connection, "review_items", "provider_labels_json", "TEXT")
+    ensure_column(connection, "review_items", "occurrence_count", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "review_items", "merged_into", "TEXT")
+    if SETTINGS.auth_mode == "local":
+        connection.execute(
+            """INSERT OR IGNORE INTO users
+            (id, display_name, role, created_at, is_active)
+            VALUES (?, ?, ?, ?, 1)""",
+            (DEFAULT_OWNER_ID, "本地所有者", "owner", now()),
+        )
+    apply_schema_migrations(connection)
+    seed_prompt_templates(connection)
+    remove_untouched_demo_data(connection)
+    backfill_review_details(connection)
+    # Earlier builds had fixed-output demo profiles. Preserve historical rows but
+    # make them impossible to select for new evaluations.
+    connection.execute("UPDATE provider_profiles SET enabled = 0, connection_status = 'disabled', last_error = '演示模型已停用；请配置并测试真实 API。' WHERE is_demo = 1")
+    # Legacy demo builds created a card for every model result. Retain those
+    # historical rows but merge duplicate active cards into the earliest one.
+    duplicates = rows(connection, """
+        SELECT attempt_id, category, title, GROUP_CONCAT(id) AS ids
+        FROM review_items
+        WHERE merged_into IS NULL
+        GROUP BY attempt_id, category, title
+        HAVING COUNT(*) > 1
+    """)
+    for duplicate in duplicates:
+        review_ids = [item for item in str(duplicate["ids"]).split(",") if item]
+        if len(review_ids) < 2:
+            continue
+        winner, extras = review_ids[0], review_ids[1:]
+        placeholders = ",".join("?" for _ in extras)
+        connection.execute(f"UPDATE review_items SET merged_into = ?, status = 'merged' WHERE id IN ({placeholders})", (winner, *extras))
+        connection.execute("UPDATE review_items SET occurrence_count = occurrence_count + ? WHERE id = ?", (len(extras), winner))
+    for material in rows(connection, "SELECT id, owner_id, current_revision_id FROM materials"):
+        segment_count = connection.execute("SELECT COUNT(*) FROM segments WHERE revision_id = ?", (material["current_revision_id"],)).fetchone()[0]
+        if segment_count == 0:
+            current = row(connection, "SELECT text FROM material_revisions WHERE id = ?", (material["current_revision_id"],))
+            if current:
+                replace_segments(connection, material["id"], material["current_revision_id"], material["owner_id"], current["text"])
+def initialize() -> None:
+    connection = connect()
+    if getattr(connection, "dialect", "sqlite") != "postgresql":
+        _run_custom_initialization(connection)
+        try:
+            secure_business_database(connection)
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+        return
+
+    lock_acquired = False
+    try:
+        connection.acquire_session_advisory_lock(
+            POSTGRES_INITIALIZE_ADVISORY_LOCK_ID
+        )
+        lock_acquired = True
+        _run_custom_initialization(connection)
+        secure_business_database(connection)
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        try:
+            if lock_acquired:
+                connection.release_session_advisory_lock(
+                    POSTGRES_INITIALIZE_ADVISORY_LOCK_ID
+                )
+        finally:
+            connection.close()
+
+
+class SourceInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    kind: str = "website"
+    base_url: str | None = None
+    trust_level: str = "B"
+    fetch_mode: str = "manual_url"
+    rights_status: str = "review_required"
+    visibility: Literal["private", "public"] = "private"
+    notes: str | None = None
+
+
+class MaterialInput(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    text: str = Field(min_length=1)
+    source_id: str | None = None
+    source_url: str | None = None
+    topic: str = "未分类"
+    difficulty: str = "二级"
+    catti_type: str = "日译中"
+    language_pair: Literal["ja-zh", "zh-ja"] = "ja-zh"
+    reference_text: str | None = None
+    reference_label: str = "用户录入参考译文"
+    reference_source_url: str | None = None
+
+
+class MaterialMetadataInput(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    source_id: str | None = None
+    source_url: str | None = None
+    topic: str = "未分类"
+    difficulty: str = "二级"
+    catti_type: str = "日译中"
+    language_pair: Literal["ja-zh", "zh-ja"] = "ja-zh"
+
+
+class TranslationInput(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    text: str = Field(min_length=1)
+    category: str = "未分类"
+    tags: list[str] = []
+    material_id: str | None = None
+    revision_id: str | None = None
+    attempt_id: str | None = None
+    source_label: str = "手动保存译文"
+    answer_mode: Literal["full", "segment"] = "full"
+    segment_translations: list[dict[str, str]] = []
+    reason: str = "手动保存译文"
+
+
+class TranslationUpdateInput(TranslationInput):
+    pass
+
+
+class BilingualPairInput(BaseModel):
+    id: str | None = None
+    source_text: str = Field(min_length=1)
+    reference_text: str = ""
+    source_language: Literal["ja", "zh"] | None = None
+    target_language: Literal["ja", "zh"] | None = None
+    included: bool = True
+
+
+class UrlImportInput(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    url: str = Field(min_length=8, max_length=2048)
+    source_id: str | None = None
+    topic: str = "未分类"
+    language_pair: Literal["ja-zh", "zh-ja"] = "ja-zh"
+    catti_type: str = "日译中"
+    reference_text: str | None = None
+    reference_label: str = "用户录入参考译文"
+    confirmed_pairs: list[BilingualPairInput] | None = None
+    adapter: str | None = Field(default=None, max_length=80)
+    captured_content: str | None = Field(default=None, max_length=2_000_000)
+
+
+class RevisionInput(BaseModel):
+    text: str = Field(min_length=1)
+    reason: str = "人工校正原文"
+
+
+class ExtractionBlockInput(BaseModel):
+    id: str | None = None
+    page_number: int = 1
+    sort_order: int = 0
+    text: str = Field(min_length=1)
+    role: Literal["title", "body", "header", "footer", "metadata"] = "body"
+    included: bool = True
+
+
+class ApplyExtractionInput(BaseModel):
+    blocks: list[ExtractionBlockInput] = Field(min_length=1)
+    unit: Literal["paragraph", "sentence"] = "paragraph"
+    reason: str = "导入校准后保存"
+
+
+class ProviderInput(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    provider_type: Literal["openai", "deepseek", "openai_compatible"] = "openai_compatible"
+    model: str = Field(min_length=1)
+    base_url: str | None = None
+    api_key: str | None = None
+    timeout_seconds: int = Field(default=45, ge=10, le=180)
+    thinking_mode: Literal["disabled", "enabled", "auto"] = "disabled"
+    reasoning_effort: Literal["standard", "low", "high", "max"] = "standard"
+    api_style: Literal["auto", "responses", "chat_completions"] = "auto"
+
+
+class ProviderUpdateInput(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    provider_type: Literal["openai", "deepseek", "openai_compatible"] = "openai_compatible"
+    model: str = Field(min_length=1)
+    base_url: str | None = None
+    api_key: str | None = None
+    timeout_seconds: int = Field(default=45, ge=10, le=180)
+    thinking_mode: Literal["disabled", "enabled", "auto"] = "disabled"
+    reasoning_effort: Literal["standard", "low", "high", "max"] = "standard"
+    api_style: Literal["auto", "responses", "chat_completions"] = "auto"
+
+
+class SegmentTranslationInput(BaseModel):
+    segment_id: str
+    text: str = Field(min_length=1)
+
+
+class DraftSegmentTranslationInput(BaseModel):
+    segment_id: str
+    text: str = ""
+
+
+class EvaluationInput(BaseModel):
+    material_id: str
+    text: str = Field(min_length=1)
+    duration_seconds: int = Field(default=0, ge=0)
+    provider_ids: list[str] = Field(min_length=1)
+    preset_id: str | None = None
+    answer_mode: Literal["full", "segment"] = "full"
+    segment_translations: list[SegmentTranslationInput] = []
+    translation_record_id: str | None = None
+    base_run_id: str | None = None
+
+
+class TermInput(BaseModel):
+    japanese: str = Field(min_length=1)
+    chinese: str = Field(min_length=1)
+    category: str = "未分类"
+    note: str = ""
+    material_id: str | None = None
+    segment_quote: str | None = None
+    attempt_id: str | None = None
+    issue_json: dict[str, Any] | None = None
+    term_type: Literal["word", "phrase", "grammar", "proverb", "usage", "note"] = "word"
+    tags: list[str] = []
+    status: Literal["new", "learning", "mastered"] = "learning"
+
+
+class TermUpdateInput(TermInput):
+    pass
+
+
+class PracticeDraftInput(BaseModel):
+    answer_mode: Literal["full", "segment"] = "full"
+    text: str = ""
+    segment_translations: list[DraftSegmentTranslationInput] = []
+    provider_ids: list[str] = []
+    duration_seconds: int = Field(default=0, ge=0)
+    timer_seconds: int = Field(default=3600, ge=0)
+    context_key: str = Field(default="material", min_length=1, max_length=180)
+    translation_record_id: str | None = None
+    save_sequence: int = Field(default=0, ge=0)
+    client_version: str | None = Field(default=None, max_length=80)
+
+
+class ReviewGradeInput(BaseModel):
+    action: Literal["again", "hard", "mastered"]
+
+
+class AnkiExportInput(BaseModel):
+    term_ids: list[str] = Field(default_factory=list, max_length=500)
+    review_item_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+class SubscriptionInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    feed_url: str = Field(min_length=8, max_length=2048)
+    source_id: str | None = None
+    interval_hours: int = Field(default=24, ge=1, le=720)
+
+
+class RegisterInput(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=256)
+    display_name: str = Field(min_length=1, max_length=80)
+
+
+class LoginInput(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class ProfileUpdateInput(BaseModel):
+    username: str = Field(min_length=3, max_length=15, pattern=r"^[a-z][a-z0-9_]{2,14}$")
+    display_name: str = Field(min_length=1, max_length=80)
+
+
+class PasswordUpdateInput(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+
+class AdminUserUpdateInput(BaseModel):
+    role: Literal["learner", "contributor", "reviewer", "admin", "owner"]
+    status: Literal["active", "suspended"]
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class SubmissionInput(BaseModel):
+    resource_type: Literal["material", "translation", "reference", "source"]
+    resource_id: str = Field(min_length=1, max_length=100)
+
+
+class SubmissionDecisionInput(BaseModel):
+    decision: Literal["approved", "rejected"]
+    reason: str = Field(min_length=2, max_length=1000)
+
+
+class AdminReasonInput(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class MigrationDryRunInput(BaseModel):
+    target_manifest: dict[str, Any] | None = None
+
+
+class PlatformSettingsInput(BaseModel):
+    registration_enabled: bool = True
+    submissions_enabled: bool = True
+    anonymous_library_enabled: bool = True
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class AdminPublicationInput(BaseModel):
+    visibility: Literal["private", "public"] = "public"
+    status: Literal["draft", "verified", "published", "rejected"] = "published"
+
+
+class PromptInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    version: str = Field(min_length=1, max_length=30)
+    body: str = Field(min_length=20)
+    purpose: Literal["review", "reference_translation", "report_summary", "document_cleanup"] = "review"
+    language_pair: Literal["ja-zh", "zh-ja", "any"] = "any"
+    is_default: bool = False
+    parent_id: str | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class ReferenceGenerationInput(BaseModel):
+    material_id: str
+    provider_ids: list[str] = Field(min_length=1)
+    prompt_id: str | None = None
+    input_mode: Literal["blind", "use_current_translation"] = "blind"
+    user_translation: str = ""
+    synthesize: bool = False
+
+
+class ReferenceUpdateInput(BaseModel):
+    text: str = Field(min_length=1)
+    source_label: str = Field(min_length=1, max_length=160)
+    reason: str = "人工修订参考译文"
+
+
+class TrashDeleteInput(BaseModel):
+    delete_attempts: bool = False
+    delete_translations: bool = False
+    delete_terms: bool = False
+    delete_reviews: bool = False
+
+
+class EmptyTrashInput(BaseModel):
+    kinds: list[Literal["material", "translation", "term", "source", "reference", "review"]] = []
+    delete_dependencies: bool = False
+
+
+class IssueOutput(BaseModel):
+    severity: Literal["critical", "major", "minor", "uncertain"] = "uncertain"
+    category: str = "表达"
+    source_quote: str = ""
+    target_quote: str = ""
+    reason: str = ""
+    suggestion: str = ""
+    confidence: float = Field(default=0.5, ge=0, le=1)
+    segment_id: str | None = None
+    raw_category: str | None = None
+    source_start: int | None = None
+    source_end: int | None = None
+    target_start: int | None = None
+    target_end: int | None = None
+    location_status: Literal["located", "partial", "unlocated"] = "unlocated"
+
+
+class EvaluationOutput(BaseModel):
+    total_score: float = Field(ge=0, le=100)
+    dimensions: dict[str, float]
+    issues: list[IssueOutput] = []
+    strengths: list[str] = []
+    summary: str = ""
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize()
+    yield
+
+
+app = FastAPI(
+    title="CATTI 日语二笔训练平台 API",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(SETTINGS.allowed_origins),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SESSION_COOKIE = "catti_local_session"
+SESSION_DAYS = 30
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def request_id_for(request: Request) -> str:
+    return getattr(request.state, "request_id", None) or identifier("request")
+
+
+def api_error_payload(request: Request, code: str, message: str, field_errors: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {
+        "error": {
+            "code": code,
+            "message": message,
+            "field_errors": field_errors or [],
+        },
+        "request_id": request_id_for(request),
+    }
+
+
+@app.exception_handler(HTTPException)
+async def structured_http_error(request: Request, error: HTTPException) -> JSONResponse:
+    if request.url.path.startswith("/api/v1/"):
+        detail = error.detail
+        if isinstance(detail, dict):
+            code = str(detail.get("code") or "request_failed")
+            message = str(detail.get("message") or "请求失败")
+        else:
+            code = {
+                401: "authentication_required",
+                403: "permission_denied",
+                404: "not_found",
+                409: "conflict",
+                422: "validation_error",
+            }.get(error.status_code, "request_failed")
+            message = str(detail)
+        return JSONResponse(
+            status_code=error.status_code,
+            content=api_error_payload(request, code, message),
+        )
+    return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+
+
+@app.exception_handler(RequestValidationError)
+async def structured_validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
+    if request.url.path.startswith("/api/v1/"):
+        fields = [
+            {
+                "field": ".".join(str(part) for part in item.get("loc", [])[1:]),
+                "message": item.get("msg", "数据格式不正确"),
+            }
+            for item in error.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            content=api_error_payload(
+                request,
+                "validation_error",
+                "提交的数据不符合要求",
+                fields,
+            ),
+        )
+    return JSONResponse(status_code=422, content={"detail": error.errors()})
+
+
+def public_user(user: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": user["id"],
+        "username": user.get("username"),
+        "display_name": user["display_name"],
+        "email": user.get("email"),
+        "role": user["role"],
+        "status": user.get("status") or ("active" if user.get("is_active") else "suspended"),
+        "email_verified": bool(user.get("email_verified", 1)),
+        "avatar_key": user.get("avatar_key"),
+        "last_login_at": user.get("last_login_at"),
+        "created_at": user.get("created_at"),
+    }
+
+
+def create_session(connection: sqlite3.Connection, user_id: str, request: Request | None = None) -> tuple[str, str]:
+    session_id = secrets.token_urlsafe(32)
+    csrf_token = secrets.token_urlsafe(32)
+    created = now()
+    user_agent = request.headers.get("user-agent", "")[:300] if request else ""
+    client_host = request.client.host if request and request.client else ""
+    ip_hash = hashlib.sha256(client_host.encode()).hexdigest() if client_host else None
+    connection.execute(
+        """INSERT INTO sessions
+        (id, user_id, expires_at, created_at, csrf_token, user_agent, ip_hash, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            session_id,
+            user_id,
+            (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).isoformat(),
+            created,
+            csrf_token,
+            user_agent,
+            ip_hash,
+            created,
+        ),
+    )
+    return session_id, csrf_token
+
+
+def set_session_cookie(response: Response, session_id: str) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_id,
+        max_age=SESSION_DAYS * 86400,
+        httponly=True,
+        samesite="lax",
+        secure=SETTINGS.cookie_secure,
+    )
+
+
+def audit_log(
+    connection: sqlite3.Connection,
+    action: str,
+    target_type: str,
+    target_id: str,
+    reason: str,
+    before: dict[str, Any] | None = None,
+    after: dict[str, Any] | None = None,
+    request_id: str | None = None,
+) -> None:
+    connection.execute(
+        """INSERT INTO audit_logs
+        (id, actor_id, action, target_type, target_id, reason, before_json,
+         after_json, request_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            identifier("audit"),
+            OWNER_ID,
+            action,
+            target_type,
+            target_id,
+            reason,
+            json.dumps(before, ensure_ascii=False) if before is not None else None,
+            json.dumps(after, ensure_ascii=False) if after is not None else None,
+            request_id,
+            now(),
+        ),
+    )
+
+
+def platform_settings(connection: sqlite3.Connection) -> dict[str, bool]:
+    saved = row(
+        connection,
+        "SELECT value_json FROM platform_settings WHERE setting_key = 'general'",
+    )
+    defaults = {
+        "registration_enabled": True,
+        "submissions_enabled": True,
+        "anonymous_library_enabled": True,
+    }
+    if not saved:
+        return defaults
+    try:
+        return {**defaults, **json.loads(saved["value_json"])}
+    except (TypeError, json.JSONDecodeError):
+        return defaults
+
+
+def authenticate_cloud_bearer(credential: str) -> dict[str, Any] | None:
+    if not SETTINGS.supabase_url:
+        return None
+    return SupabaseJWTAuthProvider(
+        SETTINGS.supabase_url, SETTINGS.supabase_jwt_audience
+    ).authenticate(credential)
+
+
+def resolve_cloud_user(
+    connection: sqlite3.Connection, identity: dict[str, Any]
+) -> dict[str, Any] | None:
+    subject = str(identity.get("subject") or "").strip()
+    email = str(identity.get("email") or "").strip().lower() or None
+    if not subject:
+        return None
+    verified = identity.get("email_verified") is True
+    linked = row(
+        connection,
+        """SELECT users.* FROM user_identities
+        JOIN users ON users.id = user_identities.user_id
+        WHERE user_identities.provider = 'supabase' AND user_identities.subject = ?""",
+        (subject,),
+    )
+    user = linked or (
+        row(connection, "SELECT * FROM users WHERE lower(email) = ?", (email,))
+        if verified and email
+        else None
+    )
+    timestamp = now()
+    candidate_id: str | None = None
+    if not user:
+        user_id = identifier("user")
+        username = unique_username(
+            connection, username_candidate(email, email.split("@", 1)[0] if email else None, user_id)
+        )
+        email_conflict = (
+            row(connection, "SELECT id FROM users WHERE lower(email) = ?", (email,))
+            if email
+            else None
+        )
+        stored_email = email if verified or not email_conflict else None
+        connection.execute(
+            """INSERT INTO users
+            (id, display_name, role, created_at, email, password_hash, is_active,
+             username, status, email_verified, last_login_at, updated_at)
+            VALUES (?, ?, 'learner', ?, ?, NULL, 1, ?, 'active', ?, ?, ?)""",
+            (
+                user_id,
+                email.split("@", 1)[0] if email else username,
+                timestamp,
+                stored_email,
+                username,
+                1 if verified else 0,
+                timestamp,
+                timestamp,
+            ),
+        )
+        candidate_id = user_id
+        user = row(connection, "SELECT * FROM users WHERE id = ?", (user_id,))
+    if not user or not user.get("is_active") or user.get("status") != "active":
+        connection.commit()
+        return None
+    identity_error: Exception | None = None
+    try:
+        connection.execute(
+            """INSERT INTO user_identities
+            (id, user_id, provider, subject, email, created_at, linked_at)
+            VALUES (?, ?, 'supabase', ?, ?, ?, ?)
+            ON CONFLICT(provider, subject) DO NOTHING""",
+            (identifier("identity"), user["id"], subject, email, timestamp, timestamp),
+        )
+    except (sqlite3.IntegrityError, SQLAlchemyIntegrityError) as error:
+        identity_error = error
+        connection.rollback()
+    user = row(
+        connection,
+        """SELECT users.* FROM user_identities
+        JOIN users ON users.id = user_identities.user_id
+        WHERE user_identities.provider = 'supabase'
+          AND user_identities.subject = ?""",
+        (subject,),
+    )
+    if not user:
+        if identity_error:
+            raise identity_error
+        raise RuntimeError("Cloud identity insert did not resolve a user")
+    if candidate_id and candidate_id != user["id"]:
+        connection.execute(
+            """DELETE FROM users WHERE id = ? AND password_hash IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM user_identities WHERE user_id = ?
+            )""",
+            (candidate_id, candidate_id),
+        )
+    if not user.get("is_active") or user.get("status") != "active":
+        connection.commit()
+        return None
+    connection.execute(
+        """UPDATE users SET email = COALESCE(?, email),
+        email_verified = CASE WHEN ? = 1 THEN 1 ELSE email_verified END,
+        last_login_at = ?, updated_at = ? WHERE id = ?""",
+        (
+            email if verified else None,
+            1 if verified else 0,
+            timestamp,
+            timestamp,
+            user["id"],
+        ),
+    )
+    connection.commit()
+    resolved = row(connection, "SELECT * FROM users WHERE id = ?", (user["id"],))
+    if resolved:
+        resolved["email_verified"] = 1 if verified else 0
+    return resolved
+
+
+@app.middleware("http")
+async def bind_local_account(request: Request, call_next: Any) -> Response:
+    request.state.request_id = request.headers.get("x-request-id") or identifier("request")
+    if request.method in UNSAFE_METHODS and re.fullmatch(
+        r"/api/admin/(?:sources|materials|references|translations)/[^/]+/(?:approve|publish|unpublish)",
+        request.url.path,
+    ):
+        return JSONResponse(
+            status_code=410,
+            content={
+                "detail": "旧发布接口已停用，请使用 /api/v1/admin/content 并提交操作原因",
+                "request_id": request.state.request_id,
+            },
+        )
+    client_host = request.client.host if request.client else "unknown"
+    route_group: tuple[str, int, int] | None = None
+    if request.url.path == "/api/auth/register":
+        route_group = ("register", 12, 600)
+    elif request.url.path == "/api/auth/login":
+        route_group = ("login", 30, 300)
+    elif request.url.path in {"/api/evaluations", "/api/reference-generations"}:
+        route_group = ("model", 30, 60)
+    elif request.url.path.startswith("/api/v1/admin/") and request.method in UNSAFE_METHODS:
+        route_group = ("admin", 120, 60)
+    if route_group and not RATE_LIMITER.allow(
+        f"{DB_PATH}:{route_group[0]}:{client_host}",
+        limit=route_group[1],
+        window_seconds=route_group[2],
+    ):
+        if request.url.path.startswith("/api/v1/"):
+            return JSONResponse(
+                status_code=429,
+                content=api_error_payload(
+                    request, "rate_limited", "请求过于频繁，请稍后再试"
+                ),
+            )
+        return JSONResponse(status_code=429, content={"detail": "请求过于频繁，请稍后再试"})
+    if request.method == "OPTIONS" or request.url.path.startswith("/api/auth/"):
+        return await call_next(request)
+    user: dict[str, Any] | None = None
+    active_session: dict[str, Any] | None = None
+    if SETTINGS.auth_mode == "supabase":
+        identity = authenticate_cloud_bearer(request.headers.get("authorization", ""))
+        if identity:
+            connection = connect()
+            try:
+                user = resolve_cloud_user(connection, identity)
+            finally:
+                connection.close()
+    else:
+        session_id = request.cookies.get(SESSION_COOKIE)
+    if SETTINGS.auth_mode != "supabase" and session_id:
+        connection = connect()
+        connection.execute("DELETE FROM sessions WHERE expires_at <= ?", (now(),))
+        active_session = row(connection, "SELECT * FROM sessions WHERE id = ? AND expires_at > ?", (session_id, now()))
+        if active_session:
+            user = row(
+                connection,
+                """SELECT * FROM users WHERE id = ? AND is_active = 1
+                AND COALESCE(status, 'active') = 'active'""",
+                (active_session["user_id"],),
+            )
+            connection.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now(), session_id))
+        connection.commit()
+        connection.close()
+    request.state.user = user
+    request.state.session = active_session
+    if not user:
+        is_public_v1 = request.method == "GET" and (
+            request.url.path == "/api/v1/session"
+            or request.url.path == "/api/v1/auth/config"
+            or request.url.path == "/api/v1/health"
+            or request.url.path.startswith("/api/v1/public/")
+        )
+        if is_public_v1:
+            token = CURRENT_OWNER_ID.set(None)
+            try:
+                return await call_next(request)
+            finally:
+                CURRENT_OWNER_ID.reset(token)
+        connection = connect()
+        account_exists = SETTINGS.auth_mode == "supabase" or connection.execute("SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL AND is_active = 1").fetchone()[0] > 0
+        connection.close()
+        if account_exists and request.url.path.startswith("/api/"):
+            if request.url.path.startswith("/api/v1/"):
+                return JSONResponse(
+                    status_code=401,
+                    content=api_error_payload(request, "authentication_required", "请先登录账号"),
+                )
+            return JSONResponse(status_code=401, content={"detail": "请先登录本地账号"})
+        token = CURRENT_OWNER_ID.set(DEFAULT_OWNER_ID)
+    else:
+        if (
+            request.method in UNSAFE_METHODS
+            and not bool(user.get("email_verified", 1))
+            and not request.url.path.startswith("/api/v1/me")
+        ):
+            if request.url.path.startswith("/api/v1/"):
+                return JSONResponse(
+                    status_code=403,
+                    content=api_error_payload(
+                        request,
+                        "email_verification_required",
+                        "请先验证邮箱后再保存训练、上传资料、投稿或调用模型",
+                    ),
+                )
+            return JSONResponse(status_code=403, content={"detail": "请先验证邮箱后再执行此操作"})
+        if SETTINGS.auth_mode == "local" and request.method in UNSAFE_METHODS:
+            supplied = request.headers.get("x-csrf-token")
+            expected = (active_session or {}).get("csrf_token")
+            if not expected or not secrets.compare_digest(supplied or "", expected):
+                if request.url.path.startswith("/api/v1/"):
+                    return JSONResponse(
+                        status_code=403,
+                        content=api_error_payload(request, "csrf_failed", "安全令牌已失效，请刷新后重试"),
+                    )
+                return JSONResponse(status_code=403, content={"detail": "安全令牌已失效，请刷新后重试"})
+        token = CURRENT_OWNER_ID.set(user["id"])
+    try:
+        return await call_next(request)
+    finally:
+        CURRENT_OWNER_ID.reset(token)
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> dict[str, Any]:
+    session_id = request.cookies.get(SESSION_COOKIE)
+    connection = connect()
+    configured = connection.execute("SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL AND is_active = 1").fetchone()[0] > 0
+    session = row(connection, """SELECT sessions.*, users.id AS active_user_id FROM sessions
+        JOIN users ON users.id = sessions.user_id
+        WHERE sessions.id = ? AND sessions.expires_at > ? AND users.is_active = 1
+          AND COALESCE(users.status, 'active') = 'active'
+    """, (session_id or "", now())) if session_id else None
+    user = row(connection, "SELECT * FROM users WHERE id = ?", (session["user_id"],)) if session else None
+    connection.close()
+    return {
+        "configured": configured,
+        "authenticated": bool(user),
+        "user": public_user(user) if user else None,
+        "csrf_token": session.get("csrf_token") if session else None,
+    }
+
+
+@app.post("/api/auth/register")
+def register_local_account(payload: RegisterInput, request: Request, response: Response) -> dict[str, Any]:
+    if SETTINGS.auth_mode != "local":
+        raise HTTPException(status_code=409, detail="云端模式请使用 Supabase Auth 注册")
+    email = payload.email.strip().lower()
+    connection = connect()
+    lock_user_role_updates(connection)
+    configured_accounts = connection.execute(
+        "SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL"
+    ).fetchone()[0]
+    if configured_accounts and not platform_settings(connection)["registration_enabled"]:
+        connection.close()
+        raise HTTPException(status_code=403, detail="平台当前已暂停新账号注册")
+    existing = row(connection, "SELECT * FROM users WHERE lower(email) = ?", (email,))
+    initial = row(connection, "SELECT * FROM users WHERE id = ?", (DEFAULT_OWNER_ID,))
+    if existing:
+        connection.close()
+        raise HTTPException(status_code=409, detail="该邮箱已经注册，请直接登录")
+    password_hash = PASSWORDS.hash(payload.password)
+    created = now()
+    if initial and not initial.get("password_hash"):
+        user_id = DEFAULT_OWNER_ID
+        username = unique_username(connection, "mpw", user_id)
+        connection.execute(
+            """UPDATE users SET email = ?, password_hash = ?, display_name = ?, username = ?,
+               role = 'owner', status = 'active', email_verified = 1, is_active = 1,
+               last_login_at = ?, updated_at = ? WHERE id = ?""",
+            (email, password_hash, payload.display_name.strip(), username, created, created, user_id),
+        )
+    else:
+        user_id = identifier("user")
+        username = unique_username(connection, username_candidate(email, payload.display_name, user_id))
+        connection.execute(
+            """INSERT INTO users
+            (id, display_name, role, created_at, email, password_hash, is_active,
+             username, status, email_verified, last_login_at, updated_at)
+            VALUES (?, ?, 'learner', ?, ?, ?, 1, ?, 'active', 1, ?, ?)""",
+            (user_id, payload.display_name.strip(), created, email, password_hash, username, created, created),
+        )
+    seed_prompt_templates(connection)
+    session_id, csrf_token = create_session(connection, user_id, request)
+    user = row(connection, "SELECT * FROM users WHERE id = ?", (user_id,))
+    connection.commit()
+    connection.close()
+    set_session_cookie(response, session_id)
+    return {"user": public_user(user or {}), "csrf_token": csrf_token}
+
+
+@app.post("/api/auth/login")
+def login_local_account(payload: LoginInput, request: Request, response: Response) -> dict[str, Any]:
+    if SETTINGS.auth_mode != "local":
+        raise HTTPException(status_code=409, detail="云端模式请使用 Supabase Auth 登录")
+    connection = connect()
+    user = row(connection, "SELECT * FROM users WHERE lower(email) = ? AND is_active = 1", (payload.email.strip().lower(),))
+    if not user or not user.get("password_hash"):
+        connection.close()
+        raise HTTPException(status_code=401, detail="邮箱或密码不正确")
+    try:
+        PASSWORDS.verify(user["password_hash"], payload.password)
+    except VerifyMismatchError as error:
+        connection.close()
+        raise HTTPException(status_code=401, detail="邮箱或密码不正确") from error
+    previous_session_id = request.cookies.get(SESSION_COOKIE)
+    if previous_session_id:
+        connection.execute("DELETE FROM sessions WHERE id = ?", (previous_session_id,))
+    logged_in_at = now()
+    connection.execute("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?", (logged_in_at, logged_in_at, user["id"]))
+    session_id, csrf_token = create_session(connection, user["id"], request)
+    user = row(connection, "SELECT * FROM users WHERE id = ?", (user["id"],)) or user
+    connection.commit()
+    connection.close()
+    set_session_cookie(response, session_id)
+    return {"user": public_user(user), "csrf_token": csrf_token}
+
+
+@app.post("/api/auth/logout")
+def logout_local_account(request: Request, response: Response) -> dict[str, bool]:
+    session_id = request.cookies.get(SESSION_COOKIE)
+    if session_id:
+        connection = connect()
+        connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        connection.commit()
+        connection.close()
+    response.delete_cookie(SESSION_COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/v1/session")
+def v1_session(request: Request) -> dict[str, Any]:
+    user = getattr(request.state, "user", None)
+    session = getattr(request.state, "session", None)
+    if not user:
+        return {
+            "authenticated": False,
+            "auth_mode": SETTINGS.auth_mode,
+            "user": None,
+            "permissions": ["public.read"],
+            "csrf_token": None,
+            "session": None,
+        }
+    return {
+        "authenticated": True,
+        "auth_mode": SETTINGS.auth_mode,
+        "user": public_user(user),
+        "permissions": permissions_for_role(user["role"]),
+        "csrf_token": (session or {}).get("csrf_token"),
+        "session": {
+            "created_at": (session or {}).get("created_at"),
+            "last_seen_at": (session or {}).get("last_seen_at"),
+            "expires_at": (session or {}).get("expires_at"),
+            "user_agent": (session or {}).get("user_agent"),
+        },
+    }
+
+
+@app.get("/api/v1/auth/config")
+def v1_auth_config() -> dict[str, Any]:
+    return {
+        "auth_mode": SETTINGS.auth_mode,
+        "supabase_url": SETTINGS.supabase_url if SETTINGS.auth_mode == "supabase" else None,
+        "supabase_anon_key": SETTINGS.supabase_anon_key if SETTINGS.auth_mode == "supabase" else None,
+    }
+
+
+@app.get("/api/v1/health")
+def health() -> dict[str, Any]:
+    connection = connect()
+    connection.execute("SELECT 1").fetchone()
+    database = getattr(connection, "dialect", "sqlite")
+    connection.close()
+    return {
+        "status": "ok",
+        "auth_mode": SETTINGS.auth_mode,
+        "database": database,
+        "storage": SETTINGS.storage_mode,
+        "tasks": task_mode(),
+    }
+
+
+@app.get("/api/v1/tasks/{task_id}")
+def get_my_processing_task(task_id: str) -> dict[str, Any]:
+    connection = connect()
+    task = row(
+        connection,
+        "SELECT * FROM processing_tasks WHERE id = ? AND owner_id = ?",
+        (task_id, OWNER_ID),
+    )
+    connection.close()
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到任务")
+    try:
+        task["result"] = json.loads(task.get("result_json") or "null")
+    except (TypeError, json.JSONDecodeError):
+        task["result"] = None
+    task.pop("payload_json", None)
+    task.pop("result_json", None)
+    return task
+
+
+@app.get("/api/v1/me")
+def get_my_profile() -> dict[str, Any]:
+    connection = connect()
+    user = current_user(connection)
+    connection.close()
+    if not user:
+        raise HTTPException(status_code=404, detail="未找到当前账号")
+    return public_user(user)
+
+
+@app.patch("/api/v1/me")
+def update_my_profile(payload: ProfileUpdateInput, request: Request) -> dict[str, Any]:
+    connection = connect()
+    existing = row(connection, "SELECT id FROM users WHERE username = ? AND id != ?", (payload.username, OWNER_ID))
+    if existing:
+        connection.close()
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "username_taken", "message": "该用户名已被使用"},
+        )
+    before = current_user(connection)
+    if not before:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到当前账号")
+    connection.execute(
+        "UPDATE users SET username = ?, display_name = ?, updated_at = ? WHERE id = ?",
+        (payload.username, payload.display_name.strip(), now(), OWNER_ID),
+    )
+    after = current_user(connection)
+    audit_log(
+        connection,
+        "user.profile_updated",
+        "user",
+        str(CURRENT_OWNER_ID.get() or ""),
+        "用户更新账号资料",
+        before={"username": before.get("username"), "display_name": before.get("display_name")},
+        after={"username": after.get("username"), "display_name": after.get("display_name")} if after else None,
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    connection.close()
+    return public_user(after or before)
+
+
+@app.post("/api/v1/me/avatar")
+async def upload_my_avatar(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(status_code=422, detail="头像仅支持 PNG、JPEG 或 WebP")
+    content = await file.read()
+    if not content or len(content) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="头像文件必须小于 2 MB")
+    extension = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[file.content_type]
+    key = f"avatars/{str(CURRENT_OWNER_ID.get() or '')}-{hashlib.sha256(content).hexdigest()[:16]}{extension}"
+    with managed_storage_provider() as storage:
+        storage.put(key, content, file.content_type)
+        connection = connect()
+        try:
+            user = current_user(connection)
+            old_key = user.get("avatar_key") if user else None
+            connection.execute("UPDATE users SET avatar_key = ?, updated_at = ? WHERE id = ?", (key, now(), OWNER_ID))
+            audit_log(connection, "user.avatar_updated", "user", str(CURRENT_OWNER_ID.get() or ""), "用户更新头像", request_id=request_id_for(request))
+            connection.commit()
+        finally:
+            connection.close()
+        if old_key and old_key != key:
+            storage.delete(old_key)
+    return {"avatar_key": key, "avatar_url": f"/api/v1/me/avatar"}
+
+
+@app.get("/api/v1/me/avatar")
+def get_my_avatar() -> Response:
+    connection = connect()
+    user = current_user(connection)
+    connection.close()
+    key = user.get("avatar_key") if user else None
+    with managed_storage_provider() as provider:
+        content = provider.get(key) if key else None
+    if content is None:
+        raise HTTPException(status_code=404, detail="未设置头像")
+    suffix = Path(key).suffix.lower()
+    media_type = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(suffix, "application/octet-stream")
+    return Response(content=content, media_type=media_type)
+
+
+@app.delete("/api/v1/me/avatar")
+def delete_my_avatar(request: Request) -> dict[str, bool]:
+    connection = connect()
+    user = current_user(connection)
+    key = user.get("avatar_key") if user else None
+    connection.execute("UPDATE users SET avatar_key = NULL, updated_at = ? WHERE id = ?", (now(), OWNER_ID))
+    audit_log(connection, "user.avatar_removed", "user", str(CURRENT_OWNER_ID.get() or ""), "用户删除头像", request_id=request_id_for(request))
+    connection.commit()
+    connection.close()
+    if key:
+        with managed_storage_provider() as provider:
+            provider.delete(key)
+    return {"ok": True}
+
+
+@app.post("/api/v1/me/sign-out-all")
+def sign_out_all(request: Request, response: Response) -> dict[str, bool]:
+    connection = connect()
+    connection.execute("DELETE FROM sessions WHERE user_id = ?", (OWNER_ID,))
+    audit_log(connection, "user.sessions_revoked", "user", str(CURRENT_OWNER_ID.get() or ""), "用户退出全部设备", request_id=request_id_for(request))
+    connection.commit()
+    connection.close()
+    response.delete_cookie(SESSION_COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/v1/me/sessions")
+def list_my_sessions(request: Request) -> dict[str, Any]:
+    if SETTINGS.auth_mode != "local":
+        return {"items": [], "managed_by": "supabase"}
+    current_session_id = request.cookies.get(SESSION_COOKIE)
+    connection = connect()
+    items = rows(
+        connection,
+        """SELECT id, created_at, last_seen_at, expires_at, user_agent
+        FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC""",
+        (OWNER_ID, now()),
+    )
+    connection.close()
+    for item in items:
+        item["current"] = item["id"] == current_session_id
+    return {"items": items, "managed_by": "local"}
+
+
+@app.delete("/api/v1/me/sessions/{session_id}")
+def revoke_my_session(session_id: str, request: Request, response: Response) -> dict[str, bool]:
+    if SETTINGS.auth_mode != "local":
+        raise HTTPException(status_code=409, detail="云端会话请通过 Supabase Auth 管理")
+    connection = connect()
+    cursor = connection.execute(
+        "DELETE FROM sessions WHERE id = ? AND user_id = ?", (session_id, OWNER_ID)
+    )
+    if cursor.rowcount == 0:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到该会话")
+    audit_log(
+        connection,
+        "user.session_revoked",
+        "session",
+        session_id,
+        "用户撤销指定设备会话",
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    connection.close()
+    if request.cookies.get(SESSION_COOKIE) == session_id:
+        response.delete_cookie(SESSION_COOKIE)
+    return {"ok": True}
+
+
+@app.post("/api/v1/me/password")
+def change_my_password(payload: PasswordUpdateInput, request: Request) -> dict[str, bool]:
+    if SETTINGS.auth_mode != "local":
+        raise HTTPException(status_code=409, detail="云端密码请通过 Supabase 验证邮件重置")
+    connection = connect()
+    user = current_user(connection)
+    if not user or not user.get("password_hash"):
+        connection.close()
+        raise HTTPException(status_code=404, detail="当前账号没有本地密码")
+    try:
+        PASSWORDS.verify(user["password_hash"], payload.current_password)
+    except VerifyMismatchError as error:
+        connection.close()
+        raise HTTPException(status_code=403, detail="当前密码不正确") from error
+    connection.execute(
+        "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+        (PASSWORDS.hash(payload.new_password), now(), OWNER_ID),
+    )
+    current_session_id = request.cookies.get(SESSION_COOKIE)
+    connection.execute(
+        "DELETE FROM sessions WHERE user_id = ? AND id != ?",
+        (OWNER_ID, current_session_id or ""),
+    )
+    audit_log(
+        connection,
+        "user.password_changed",
+        "user",
+        str(CURRENT_OWNER_ID.get() or ""),
+        "用户修改本地密码并撤销其他会话",
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+def require_admin() -> None:
+    connection = connect()
+    user = row(connection, "SELECT role, is_active FROM users WHERE id = ?", (OWNER_ID,))
+    connection.close()
+    if not user or not user["is_active"] or user["role"] not in {"admin", "owner"}:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+
+
+def current_user(connection: sqlite3.Connection) -> dict[str, Any] | None:
+    return row(connection, "SELECT * FROM users WHERE id = ?", (OWNER_ID,))
+
+
+def require_permission(permission: str) -> dict[str, Any]:
+    connection = connect()
+    user = current_user(connection)
+    connection.close()
+    if not user or not user.get("is_active") or user.get("status") != "active":
+        raise HTTPException(status_code=403, detail="账号当前不可用")
+    if not has_permission(user["role"], permission):
+        raise HTTPException(status_code=403, detail="当前账号没有执行此操作的权限")
+    return user
+
+
+def prompt_for_operation(
+    connection: sqlite3.Connection,
+    purpose: str,
+    language_pair: str,
+    prompt_id: str | None = None,
+) -> dict[str, Any] | None:
+    if prompt_id:
+        return row(connection, """
+            SELECT * FROM prompt_templates
+            WHERE id = ? AND purpose = ? AND language_pair IN (?, 'any')
+              AND ((scope = 'official' AND status = 'current') OR owner_id = ?)
+        """, (prompt_id, purpose, language_pair, OWNER_ID))
+    custom = row(connection, """
+        SELECT * FROM prompt_templates
+        WHERE owner_id = ? AND scope = 'custom' AND purpose = ? AND language_pair IN (?, 'any') AND is_default = 1
+        ORDER BY CASE WHEN language_pair = ? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1
+    """, (OWNER_ID, purpose, language_pair, language_pair))
+    if custom:
+        return custom
+    return row(connection, """
+        SELECT * FROM prompt_templates
+        WHERE scope = 'official' AND status = 'current' AND purpose = ? AND language_pair IN (?, 'any')
+        ORDER BY CASE WHEN language_pair = ? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1
+    """, (purpose, language_pair, language_pair))
+
+
+def can_read_material(material: dict[str, Any]) -> bool:
+    return material.get("owner_id") == str(CURRENT_OWNER_ID.get()) or (
+        material.get("visibility") == "public" and material.get("status") == "published"
+    )
+
+
+def accessible_material(connection: sqlite3.Connection, material_id: str) -> dict[str, Any] | None:
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND status != 'archived'", (material_id,))
+    return material if material and can_read_material(material) else None
+
+
+def term_payload(term: dict[str, Any]) -> dict[str, Any]:
+    value = term.get("issue_json")
+    if isinstance(value, str):
+        try:
+            term["issue_json"] = json.loads(value)
+        except json.JSONDecodeError:
+            term["issue_json"] = None
+    return term
+
+
+def align_reference_segments(connection: sqlite3.Connection, revision_id: str, text: str) -> list[dict[str, Any]]:
+    sources = rows(connection, "SELECT id, sort_order FROM segments WHERE revision_id = ? ORDER BY sort_order", (revision_id,))
+    translated = split_into_segments(text, "paragraph")
+    aligned = len(sources) == len(translated)
+    return [
+        {
+            "sort_order": index + 1,
+            "source_segment_id": sources[index]["id"] if aligned else None,
+            "text": paragraph,
+            "alignment_status": "aligned" if aligned else "unmatched",
+        }
+        for index, paragraph in enumerate(translated)
+    ]
+
+
+def reference_payload(connection: sqlite3.Connection, reference: dict[str, Any]) -> dict[str, Any]:
+    current = None
+    if reference.get("current_reference_revision_id"):
+        current = row(connection, "SELECT * FROM reference_translation_revisions WHERE id = ?", (reference["current_reference_revision_id"],))
+    if not current:
+        current = row(connection, "SELECT * FROM reference_translation_revisions WHERE reference_id = ? ORDER BY version DESC LIMIT 1", (reference["id"],))
+    if current:
+        reference["text"] = current["text"]
+        reference["version"] = current["version"]
+        segments = json.loads(current.get("segments_json") or "[]")
+        if not segments:
+            segments = align_reference_segments(connection, reference.get("revision_id") or "", current["text"])
+        reference["segments"] = segments
+    else:
+        reference["version"] = 1
+        reference["segments"] = align_reference_segments(connection, reference.get("revision_id") or "", reference.get("text") or "")
+    reference["version_count"] = connection.execute("SELECT COUNT(*) FROM reference_translation_revisions WHERE reference_id = ?", (reference["id"],)).fetchone()[0]
+    return reference
+
+
+def material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -> dict[str, Any]:
+    revision = row(connection, "SELECT * FROM material_revisions WHERE id = ?", (material["current_revision_id"],))
+    is_owner = material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+    if is_owner:
+        references = rows(connection, "SELECT * FROM reference_translations WHERE material_id = ? AND archived = 0 AND (revision_id = ? OR revision_id IS NULL) ORDER BY created_at", (material["id"], material["current_revision_id"]))
+    else:
+        references = rows(connection, """SELECT * FROM reference_translations
+            WHERE material_id = ? AND archived = 0 AND revision_id = ? AND verification_status = 'verified'
+              AND visibility = 'public' AND status = 'published' ORDER BY created_at""", (material["id"], material["current_revision_id"]))
+    source = row(connection, "SELECT name FROM sources WHERE id = ?", (material.get("source_id"),)) if material.get("source_id") else None
+    material["current_text"] = revision["text"] if revision else ""
+    material["revision"] = revision
+    material["references"] = [reference_payload(connection, item) for item in references]
+    material["is_owner"] = is_owner
+    material["can_edit"] = is_owner
+    material["ai_references"] = rows(connection, """
+        SELECT reference_generation_results.*, reference_generation_runs.input_mode
+        FROM reference_generation_results JOIN reference_generation_runs ON reference_generation_runs.id = reference_generation_results.run_id
+        WHERE reference_generation_runs.material_id = ? AND reference_generation_runs.owner_id = ? AND reference_generation_results.status = 'completed'
+        ORDER BY reference_generation_results.created_at DESC
+    """, (material["id"], OWNER_ID))
+    material["source_name"] = source["name"] if source else None
+    material["segments"] = rows(connection, "SELECT id, sort_order, text, unit FROM segments WHERE revision_id = ? ORDER BY sort_order", (material["current_revision_id"],))
+    latest_draft = row(connection, "SELECT id, status, extraction_mode, quality_score, note, created_at FROM extraction_drafts WHERE material_id = ? AND applied_revision_id IS NULL ORDER BY created_at DESC LIMIT 1", (material["id"],))
+    material["pending_extraction"] = latest_draft
+    return material
+
+
+def translation_payload(connection: sqlite3.Connection, translation: dict[str, Any]) -> dict[str, Any]:
+    material = row(connection, "SELECT title FROM materials WHERE id = ?", (translation.get("material_id"),)) if translation.get("material_id") else None
+    translation["material_title"] = material["title"] if material else None
+    current = None
+    if translation.get("current_translation_revision_id"):
+        current = row(connection, "SELECT * FROM translation_revisions WHERE id = ?", (translation["current_translation_revision_id"],))
+    if not current:
+        current = row(connection, "SELECT * FROM translation_revisions WHERE translation_id = ? ORDER BY version DESC LIMIT 1", (translation["id"],))
+    if current:
+        translation["text"] = current["text"]
+        translation["answer_mode"] = current.get("answer_mode") or translation.get("answer_mode") or "full"
+        translation["segment_translations_json"] = current.get("segment_translations_json") or "[]"
+        translation["attempt_id"] = current.get("attempt_id") or translation.get("attempt_id")
+        translation["translation_revision"] = current
+    translation["version_count"] = connection.execute("SELECT COUNT(*) FROM translation_revisions WHERE translation_id = ?", (translation["id"],)).fetchone()[0]
+    return translation
+
+
+def create_translation_revision(connection: sqlite3.Connection, translation_id: str, owner_id: str, payload: TranslationInput) -> str:
+    latest = row(connection, "SELECT MAX(version) AS version FROM translation_revisions WHERE translation_id = ?", (translation_id,))
+    revision_id = identifier("translation_revision")
+    connection.execute(
+        """INSERT INTO translation_revisions
+        (id, translation_id, owner_id, version, text, answer_mode, segment_translations_json, attempt_id, reason, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (revision_id, translation_id, owner_id, int((latest or {}).get("version") or 0) + 1, payload.text.strip(), payload.answer_mode,
+         json.dumps(payload.segment_translations, ensure_ascii=False), payload.attempt_id or None, payload.reason.strip() or "更新译文", now()),
+    )
+    return revision_id
+
+
+def split_into_segments(text: str, unit: str = "paragraph") -> list[str]:
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", text.replace("\r\n", "\n")) if part.strip()]
+    if len(paragraphs) <= 1:
+        sentences = [part.strip() for part in re.split(r"(?<=[。！？])\s*", text) if part.strip()]
+        chunks: list[str] = []
+        current = ""
+        for sentence in sentences:
+            if unit == "sentence":
+                chunks.append(sentence)
+                continue
+            if current and len(current) + len(sentence) > 260:
+                chunks.append(current)
+                current = sentence
+            else:
+                current += sentence
+        if current:
+            chunks.append(current)
+        return chunks or [text.strip()]
+    if unit == "sentence":
+        return [sentence.strip() for paragraph in paragraphs for sentence in re.split(r"(?<=[。！？])\s*", paragraph) if sentence.strip()]
+    return paragraphs
+
+
+def replace_segments(connection: sqlite3.Connection, material_id: str, revision_id: str, owner_id: str, text: str, unit: str = "paragraph", source_block_ids: list[str] | None = None) -> None:
+    connection.execute("DELETE FROM segments WHERE revision_id = ?", (revision_id,))
+    for sort_order, segment_text in enumerate(split_into_segments(text, unit), 1):
+        connection.execute(
+            "INSERT INTO segments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (identifier("segment"), material_id, revision_id, owner_id, sort_order, segment_text, unit, json.dumps(source_block_ids or [], ensure_ascii=False), now()),
+        )
+
+
+def normalised_block(text: str) -> str:
+    return re.sub(r"\s+|\d+", "", text).lower()
+
+
+def classify_blocks(pdf_path: Path) -> tuple[list[dict[str, Any]], float, str]:
+    document = fitz.open(pdf_path)
+    raw_candidates: list[dict[str, Any]] = []
+    for page_index, page in enumerate(document, 1):
+        page_height = float(page.rect.height)
+        for block_index, block in enumerate(page.get_text("blocks")):
+            x0, y0, x1, y1, block_text, *_ = block
+            text = re.sub(r"[ \t]+\n", "\n", block_text).strip()
+            if not text:
+                continue
+            raw_candidates.append({"page_number": page_index, "sort_order": block_index, "x0": x0, "y0": y0, "x1": x1, "y1": y1, "page_height": page_height, "text": text, "role": "body", "included": True, "confidence": 0.85})
+    # Many exercise PDFs store every visual line as a separate PDF block. Join
+    # indented first-lines with their continuations into true translation paragraphs.
+    candidates: list[dict[str, Any]] = []
+    current_body: dict[str, Any] | None = None
+    for block in sorted(raw_candidates, key=lambda item: (item["page_number"], item["y0"], item["x0"])):
+        # The first page often contains an exercise cover block above the text,
+        # while a continuation on page two may legitimately start near the top.
+        header_area = (block["page_number"] == 1 and block["y0"] < 255) or (block["page_number"] > 1 and block["y0"] < 60) or block["y1"] > block["page_height"] * 0.94
+        if header_area:
+            candidates.append(block)
+            continue
+        starts_paragraph = block["x0"] >= 98
+        previous_page = current_body["page_number"] if current_body else None
+        previous_y = current_body["y1"] if current_body else 0
+        close_to_previous = current_body is not None and block["page_number"] == previous_page and block["y0"] - previous_y < 38
+        cross_page_continuation = current_body is not None and block["page_number"] == previous_page + 1 and not re.search(r"[。！？!?]$", current_body["text"])
+        if current_body and (cross_page_continuation or (close_to_previous and not starts_paragraph)):
+            current_body["text"] += block["text"]
+            current_body["x1"] = max(current_body["x1"], block["x1"])
+            current_body["y1"] = block["y1"]
+            continue
+        current_body = block
+        candidates.append(current_body)
+    occurrences: dict[str, int] = {}
+    for block in candidates:
+        key = normalised_block(block["text"])
+        if key:
+            occurrences[key] = occurrences.get(key, 0) + 1
+    unwanted_markers = ("官方微博", "如需获取点评", "提交译文", "全文字数", "本文选自", "本文作者", "本文标题", "作业原文", "瑞译学苑")
+    metadata_prefixes = ("字数", "作者", "来源", "出处", "原文标题", "日文标题", "中文标题")
+    for block in candidates:
+        text = block["text"]
+        label_text = unicodedata.normalize("NFKC", text)
+        is_edge = block["y0"] < block["page_height"] * 0.14 or block["y1"] > block["page_height"] * 0.88
+        repeated = occurrences.get(normalised_block(text), 0) >= 2
+        if re.fullmatch(r"[\d\s]+", label_text):
+            block.update(role="footer", included=False, confidence=0.99)
+        elif any(label_text.strip().startswith(prefix) for prefix in metadata_prefixes):
+            cleaned = re.split(r"[:：]", label_text, maxsplit=1)[-1].strip()
+            is_title = "标题" in label_text
+            block.update(
+                text=cleaned or label_text,
+                role="title" if is_title else "metadata",
+                included=is_title,
+                confidence=0.97,
+            )
+        elif block["y0"] < 255 and ("Vol." in label_text or "本文" in label_text or "作业原文" in label_text or re.search(r"[（(]作业原文[）)]", label_text)):
+            block.update(role="metadata", included=False, confidence=0.94)
+        elif any(marker in label_text for marker in unwanted_markers):
+            block.update(role="metadata", included=False, confidence=0.94)
+        elif repeated and is_edge:
+            block.update(role="header" if block["y0"] < block["page_height"] / 2 else "footer", included=False, confidence=0.92)
+    body_chars = sum(len(item["text"]) for item in candidates if item["included"] and item["role"] in {"body", "title"})
+    useful = sum(sum(char.isalnum() or "\u3040" <= char <= "\u30ff" or "\u3400" <= char <= "\u9fff" for char in item["text"]) for item in candidates)
+    total = sum(len(item["text"]) for item in candidates) or 1
+    quality = round(min(1, (useful / total) * min(1, body_chars / 400)), 2)
+    return candidates, quality, "native_layout"
+
+
+MAX_IMPORT_BYTES = 20 * 1024 * 1024
+DNS_RESOLUTION_TIMEOUT_SECONDS = 5.0
+IMPORT_SUFFIXES = {".txt", ".md", ".markdown", ".docx", ".pdf"}
+
+
+def extract_document(filename: str, content: bytes) -> tuple[str, str]:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in IMPORT_SUFFIXES:
+        raise HTTPException(status_code=415, detail="仅支持 TXT、Markdown、DOCX 和文本型 PDF")
+    if suffix in {".txt", ".md", ".markdown"}:
+        return content.decode("utf-8-sig", errors="replace").strip(), "file_text"
+    if suffix == ".docx":
+        document = Document(io.BytesIO(content))
+        blocks = [paragraph.text.strip() for paragraph in document.paragraphs if paragraph.text.strip()]
+        for table in document.tables:
+            for table_row in table.rows:
+                cells = [cell.text.strip() for cell in table_row.cells if cell.text.strip()]
+                if cells:
+                    blocks.append(" | ".join(cells))
+        return "\n\n".join(blocks), "file_docx"
+    try:
+        reader = PdfReader(io.BytesIO(content))
+        if reader.is_encrypted:
+            raise HTTPException(status_code=422, detail="加密 PDF 暂不能导入")
+        return "\n\n".join((page.extract_text() or "").strip() for page in reader.pages).strip(), "file_pdf"
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f"无法读取 PDF：{error}") from error
+
+
+def extract_html(content: bytes) -> str:
+    soup = BeautifulSoup(content, "html.parser")
+    for element in soup.select("script, style, noscript, svg, nav, footer, header, aside, form"):
+        element.decompose()
+    candidates = soup.select(
+        "article, main, [role='main'], .article-content, .j-d2txt, "
+        ".rm_txt_con, .show_text, #content, #js_content, .rich_media_content, "
+        ".article, .content"
+    )
+    if candidates:
+        root = max(
+            candidates,
+            key=lambda item: len(item.get_text("", strip=True))
+            - 2 * sum(len(link.get_text("", strip=True)) for link in item.select("a")),
+        )
+    else:
+        root = soup.body or soup
+    blocks = [
+        element.get_text(" ", strip=True)
+        for element in root.select("h1, h2, h3, p, li")
+        if element.get_text("", strip=True)
+    ]
+    if blocks:
+        return "\n\n".join(dict.fromkeys(blocks))
+    text = root.get_text("\n", strip=True)
+    return "\n".join(line for line in (part.strip() for part in text.splitlines()) if line)
+
+
+def detect_web_language(text: str) -> Literal["ja", "zh"]:
+    kana = sum("\u3040" <= character <= "\u30ff" for character in text)
+    return "ja" if kana >= 1 else "zh"
+
+
+WECHAT_BLOCK_TAGS = ("p", "section", "div", "blockquote", "li")
+WECHAT_NOISE_PATTERN = re.compile(
+    r"^(?:注[：:]|免责声明|本文仅供|原文和翻译内容不代表|感谢.*(?:供稿|提供)|"
+    r"(?:欢迎|请).*(?:关注|扫码)|公众号|微信号|编辑[：:]|校对[：:]|词汇[：:])"
+)
+
+
+def clean_web_block_text(value: str) -> str:
+    return re.sub(r"[\t\f\v\u00a0 ]+", " ", value).strip()
+
+
+def is_wechat_noise(text: str) -> bool:
+    normalized = re.sub(r"^[▲△■●◆◇▶▷▼▽※*#\-\s]+", "", text)
+    return len(normalized) < 160 and bool(WECHAT_NOISE_PATTERN.search(normalized))
+
+
+def element_text_lines(element: Any) -> list[str]:
+    clone = BeautifulSoup(str(element), "html.parser")
+    for line_break in clone.select("br"):
+        line_break.replace_with("\n")
+    raw = clone.get_text("", strip=False)
+    return [
+        clean_web_block_text(line)
+        for line in raw.splitlines()
+        if clean_web_block_text(line)
+    ]
+
+
+def wechat_html_blocks(root: Any) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for element in root.select(", ".join(WECHAT_BLOCK_TAGS)):
+        has_block_child = any(
+            len(re.sub(r"\s+", "", child.get_text("", strip=True))) >= 20
+            for child in element.find_all(WECHAT_BLOCK_TAGS)
+        )
+        if has_block_child:
+            continue
+        for text in element_text_lines(element):
+            normalized = re.sub(r"\s+", "", text)
+            if len(normalized) < 20 or normalized in seen or is_wechat_noise(text):
+                continue
+            seen.add(normalized)
+            blocks.append(
+                {
+                    "order": len(blocks),
+                    "text": text,
+                    "language": detect_web_language(text),
+                }
+            )
+    return blocks
+
+
+def wechat_text_blocks(content: str) -> tuple[str, list[dict[str, Any]]]:
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    chunks = [clean_web_block_text(item) for item in re.split(r"\n\s*\n+", normalized)]
+    if len(chunks) < 3:
+        chunks = [clean_web_block_text(item) for item in normalized.splitlines()]
+    chunks = [item for item in chunks if item]
+    detected_title = chunks[0] if chunks and len(chunks[0]) <= 120 else ""
+    blocks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for text in chunks:
+        compact = re.sub(r"\s+", "", text)
+        if len(compact) < 20 or compact in seen or is_wechat_noise(text):
+            continue
+        seen.add(compact)
+        blocks.append(
+            {
+                "order": len(blocks),
+                "text": text,
+                "language": detect_web_language(text),
+            }
+        )
+    return detected_title, blocks
+
+
+def best_alternating_bilingual_run(
+    blocks: list[dict[str, Any]], source_language: Literal["ja", "zh"]
+) -> list[dict[str, Any]]:
+    target_language: Literal["ja", "zh"] = "zh" if source_language == "ja" else "ja"
+    candidates: list[dict[str, Any]] = []
+    for index, paragraph in enumerate(blocks):
+        if paragraph["language"] != source_language:
+            continue
+        for reference in blocks[index + 1 :]:
+            if reference["order"] - paragraph["order"] > 3:
+                break
+            if reference["language"] != target_language:
+                continue
+            ratio = len(reference["text"]) / max(len(paragraph["text"]), 1)
+            if 0.25 <= ratio <= 4:
+                candidates.append(
+                    {
+                        "source_order": paragraph["order"],
+                        "reference_order": reference["order"],
+                        "source_text": paragraph["text"],
+                        "reference_text": reference["text"],
+                    }
+                )
+            break
+
+    runs: list[list[dict[str, Any]]] = []
+    for candidate in candidates:
+        if (
+            not runs
+            or candidate["source_order"] - runs[-1][-1]["source_order"] > 4
+            or candidate["source_order"] <= runs[-1][-1]["reference_order"]
+        ):
+            runs.append([candidate])
+        else:
+            runs[-1].append(candidate)
+    return max(
+        runs,
+        key=lambda run: (
+            len(run),
+            sum(len(item["source_text"]) + len(item["reference_text"]) for item in run),
+        ),
+        default=[],
+    )
+
+
+def best_grouped_bilingual_run(
+    blocks: list[dict[str, Any]], source_language: Literal["ja", "zh"]
+) -> list[dict[str, Any]]:
+    groups: list[list[dict[str, Any]]] = []
+    for block in blocks:
+        if not groups or groups[-1][-1]["language"] != block["language"]:
+            groups.append([block])
+        else:
+            groups[-1].append(block)
+
+    candidates: list[list[dict[str, Any]]] = []
+    target_language = "zh" if source_language == "ja" else "ja"
+    for source_group, target_group in zip(groups, groups[1:]):
+        if (
+            source_group[0]["language"] != source_language
+            or target_group[0]["language"] != target_language
+            or min(len(source_group), len(target_group)) < 2
+            or abs(len(source_group) - len(target_group)) > 1
+        ):
+            continue
+        paired: list[dict[str, Any]] = []
+        for source, reference in zip(source_group, target_group):
+            ratio = len(reference["text"]) / max(len(source["text"]), 1)
+            if not 0.25 <= ratio <= 4:
+                continue
+            paired.append(
+                {
+                    "source_order": source["order"],
+                    "reference_order": reference["order"],
+                    "source_text": source["text"],
+                    "reference_text": reference["text"],
+                }
+            )
+        if len(paired) >= min(len(source_group), len(target_group)) - 1:
+            candidates.append(paired)
+    return max(
+        candidates,
+        key=lambda run: (
+            len(run),
+            sum(len(item["source_text"]) + len(item["reference_text"]) for item in run),
+        ),
+        default=[],
+    )
+
+
+def build_wechat_bilingual_result(
+    blocks: list[dict[str, Any]],
+    detected_title: str,
+    *,
+    adapter: str = "wechat_bilingual",
+    minimum_pairs: int = 2,
+) -> dict[str, Any] | None:
+    options = []
+    for language in ("ja", "zh"):
+        alternating = best_alternating_bilingual_run(blocks, language)
+        grouped = best_grouped_bilingual_run(blocks, language)
+        options.append(
+            (
+                language,
+                max(
+                    (alternating, grouped),
+                    key=lambda run: (
+                        len(run),
+                        sum(
+                            len(item["source_text"]) + len(item["reference_text"])
+                            for item in run
+                        ),
+                    ),
+                ),
+            )
+        )
+    source_language, best_run = max(
+        options,
+        key=lambda option: (
+            len(option[1]),
+            sum(
+                len(item["source_text"]) + len(item["reference_text"])
+                for item in option[1]
+            ),
+            option[0] == detect_web_language(detected_title) if detected_title else False,
+        ),
+    )
+    if len(best_run) < minimum_pairs:
+        return None
+    target_language: Literal["ja", "zh"] = "zh" if source_language == "ja" else "ja"
+    pairs = [
+        {
+            "id": f"pair-{index}",
+            "source_text": candidate["source_text"],
+            "reference_text": candidate["reference_text"],
+            "source_language": source_language,
+            "target_language": target_language,
+            "included": True,
+        }
+        for index, candidate in enumerate(best_run, 1)
+    ]
+    return {
+        "adapter": adapter,
+        "language_pair": "ja-zh" if source_language == "ja" else "zh-ja",
+        "detected_title": detected_title,
+        "source_text": "\n\n".join(pair["source_text"] for pair in pairs),
+        "reference_text": "\n\n".join(pair["reference_text"] for pair in pairs),
+        "reference_label": "微信公众号双语译文（自动识别）",
+        "pairs": pairs,
+        "warnings": ["已识别公众号中的连续双语正文，请在保存前核对段落配对。"],
+    }
+
+
+def extract_wechat_bilingual(soup: BeautifulSoup) -> dict[str, Any] | None:
+    root = soup.select_one("#js_content, .rich_media_content")
+    if root is None:
+        return None
+    title_node = soup.select_one("#activity-name")
+    detected_title = title_node.get_text(" ", strip=True) if title_node else ""
+    if not detected_title:
+        meta_title = soup.select_one("meta[property='og:title']")
+        detected_title = str(meta_title.get("content", "")).strip() if meta_title else ""
+    return build_wechat_bilingual_result(
+        wechat_html_blocks(root), detected_title, adapter="wechat_bilingual"
+    )
+
+
+def extract_wechat_captured_bilingual(content: str) -> dict[str, Any] | None:
+    if "<" in content and ">" in content:
+        soup = BeautifulSoup(content, "html.parser")
+        root = soup.select_one("#js_content, .rich_media_content") or soup.body or soup
+        detected_title_node = soup.select_one("#activity-name, h1")
+        detected_title = (
+            detected_title_node.get_text(" ", strip=True) if detected_title_node else ""
+        )
+        blocks = wechat_html_blocks(root)
+    else:
+        detected_title, blocks = wechat_text_blocks(content)
+    return build_wechat_bilingual_result(
+        blocks,
+        detected_title,
+        adapter="wechat_captured_bilingual",
+        minimum_pairs=1,
+    )
+
+
+def extract_web_content(content: bytes, url: str) -> dict[str, Any]:
+    soup = BeautifulSoup(content, "html.parser")
+    hostname = (urlparse(url).hostname or "").lower()
+    if hostname == "mp.weixin.qq.com" or hostname.endswith(".weixin.qq.com"):
+        wechat_result = extract_wechat_bilingual(soup)
+        if wechat_result is not None:
+            return wechat_result
+    if hostname == "j.people.com.cn":
+        root = soup.select_one(".j-d2txt.j-d2txt-fanyi, .j-d2txt-fanyi")
+        paragraphs = (
+            [item.get_text(" ", strip=True) for item in root.find_all("p", recursive=False)]
+            if root
+            else []
+        )
+        paragraphs = [text for text in paragraphs if len(re.sub(r"\s+", "", text)) >= 8]
+        pairs: list[dict[str, Any]] = []
+        pending: tuple[str, Literal["ja", "zh"]] | None = None
+        for text in paragraphs:
+            language = detect_web_language(text)
+            if pending is None:
+                pending = (text, language)
+                continue
+            if pending[1] != language:
+                pairs.append(
+                    {
+                        "id": f"pair-{len(pairs) + 1}",
+                        "source_text": pending[0],
+                        "reference_text": text,
+                        "source_language": pending[1],
+                        "target_language": language,
+                        "included": True,
+                    }
+                )
+                pending = None
+            else:
+                pairs.append(
+                    {
+                        "id": f"pair-{len(pairs) + 1}",
+                        "source_text": pending[0],
+                        "reference_text": "",
+                        "source_language": pending[1],
+                        "target_language": "ja" if pending[1] == "zh" else "zh",
+                        "included": True,
+                    }
+                )
+                pending = (text, language)
+        warnings: list[str] = []
+        if pending:
+            warnings.append("检测到一个没有对应译文的末尾段落，请人工确认。")
+            pairs.append(
+                {
+                    "id": f"pair-{len(pairs) + 1}",
+                    "source_text": pending[0],
+                    "reference_text": "",
+                    "source_language": pending[1],
+                    "target_language": "ja" if pending[1] == "zh" else "zh",
+                    "included": True,
+                }
+            )
+        if pairs:
+            source_language = pairs[0]["source_language"]
+            title_candidates = [
+                item.get_text(" ", strip=True)
+                for item in [soup.select_one("h1"), soup.select_one("h2.sub")]
+                if item and item.get_text("", strip=True)
+            ]
+            if len(title_candidates) >= 2:
+                source_title = next(
+                    (text for text in title_candidates if detect_web_language(text) == source_language),
+                    "",
+                )
+                reference_title = next(
+                    (text for text in title_candidates if detect_web_language(text) != source_language),
+                    "",
+                )
+                if source_title and reference_title:
+                    pairs.insert(
+                        0,
+                        {
+                            "id": "pair-title",
+                            "source_text": source_title,
+                            "reference_text": reference_title,
+                            "source_language": source_language,
+                            "target_language": "ja" if source_language == "zh" else "zh",
+                            "included": True,
+                        },
+                    )
+            for index, pair in enumerate(pairs, 1):
+                if pair["id"] != "pair-title":
+                    pair["id"] = f"pair-{index}"
+            included = [pair for pair in pairs if pair["included"]]
+            language_pair = "zh-ja" if source_language == "zh" else "ja-zh"
+            return {
+                "adapter": "people_japanese_bilingual",
+                "language_pair": language_pair,
+                "detected_title": next(
+                    (pair["source_text"] for pair in pairs if pair["id"] == "pair-title"),
+                    "",
+                ),
+                "source_text": "\n\n".join(pair["source_text"] for pair in included),
+                "reference_text": "\n\n".join(
+                    pair["reference_text"] for pair in included if pair["reference_text"]
+                ),
+                "reference_label": "人民网日文版·中日对译（自动识别）",
+                "pairs": pairs,
+                "warnings": warnings,
+            }
+    text = extract_html(content)
+    language_pair = "ja-zh" if detect_web_language(text) == "ja" else "zh-ja"
+    return {
+        "adapter": "generic_article",
+        "language_pair": language_pair,
+        "detected_title": "",
+        "source_text": text,
+        "reference_text": "",
+        "reference_label": "网页正文（未检测到对译）",
+        "pairs": [
+            {
+                "id": "pair-1",
+                "source_text": text,
+                "reference_text": "",
+                "source_language": "ja" if language_pair == "ja-zh" else "zh",
+                "target_language": "zh" if language_pair == "ja-zh" else "ja",
+                "included": True,
+            }
+        ],
+        "warnings": ["未检测到成对译文，请在导入前人工校准正文。"],
+    }
+
+
+def validate_remote_url(value: str) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(status_code=422, detail="请输入以 http:// 或 https:// 开头的网页地址")
+    hostname = parsed.hostname.lower().rstrip(".")
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        raise HTTPException(status_code=422, detail="不允许导入本机或内网地址")
+    try:
+        literal_ip = ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and not literal_ip.is_global:
+        raise HTTPException(status_code=422, detail="不允许导入本机或内网地址")
+    return value
+
+
+def resolve_public_addresses(hostname: str, port: int) -> list[tuple[int, str]]:
+    try:
+        resolved = socket.getaddrinfo(
+            hostname, port, type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as error:
+        raise HTTPException(status_code=422, detail="无法解析该网页地址") from error
+    addresses: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for family, _type, _proto, _canonical, socket_address in resolved:
+        if family not in {socket.AF_INET, socket.AF_INET6}:
+            continue
+        address = str(socket_address[0])
+        ip = ip_address(address)
+        if not ip.is_global:
+            raise HTTPException(status_code=422, detail="不允许导入本机或内网地址")
+        candidate = (family, address)
+        if candidate not in seen:
+            seen.add(candidate)
+            addresses.append(candidate)
+    if not addresses:
+        raise HTTPException(status_code=422, detail="无法解析该网页地址")
+    return addresses
+
+
+class PinnedResolver(aiohttp.abc.AbstractResolver):
+    """Resolve one request hostname only to addresses validated by the API."""
+
+    def __init__(self, hostname: str, addresses: list[tuple[int, str]]) -> None:
+        self.hostname = hostname.lower().rstrip(".")
+        self.addresses = list(addresses)
+
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_UNSPEC
+    ) -> list[dict[str, Any]]:
+        if host.lower().rstrip(".") != self.hostname:
+            raise OSError("Pinned resolver refused an unexpected hostname")
+        return [
+            {
+                "hostname": host,
+                "host": address,
+                "port": port,
+                "family": address_family,
+                "proto": 0,
+                "flags": 0,
+            }
+            for address_family, address in self.addresses
+            if family in {socket.AF_UNSPEC, address_family}
+        ]
+
+    async def close(self) -> None:
+        return None
+
+
+def persist_material(
+    payload: MaterialInput,
+    extraction_method: str = "manual_import",
+    original_name: str | None = None,
+    original_bytes: bytes | None = None,
+    mime_type: str | None = None,
+    asset_kind: str = "upload",
+) -> dict[str, Any]:
+    material_id = identifier("material")
+    revision_id = identifier("revision")
+    created = now()
+    connection = connect()
+    try:
+        connection.execute(
+            "INSERT INTO materials VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (material_id, OWNER_ID, payload.source_id or None, payload.title, payload.topic, payload.difficulty, payload.catti_type, payload.language_pair, "private", "draft", payload.source_url or None, hashlib.sha256(payload.text.encode()).hexdigest(), revision_id, created, created),
+        )
+        connection.execute(
+            "INSERT INTO material_revisions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (revision_id, material_id, 1, payload.text, extraction_method, "首次导入", created),
+        )
+        replace_segments(connection, material_id, revision_id, OWNER_ID, payload.text)
+        if original_name and original_bytes is not None:
+            asset_id = identifier("asset")
+            safe_name = Path(original_name).name or "material"
+            stored_path, storage_key = store_material_asset(
+                material_id, asset_id, safe_name, original_bytes, mime_type
+            )
+            connection.execute(
+                """INSERT INTO material_assets
+                (id, material_id, owner_id, kind, original_name, stored_path,
+                 mime_type, content_hash, created_at, storage_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (asset_id, material_id, OWNER_ID, asset_kind, safe_name, stored_path, mime_type, hashlib.sha256(original_bytes).hexdigest(), created, storage_key),
+            )
+        if payload.reference_text:
+            reference_id = identifier("reference")
+            reference_revision_id = identifier("reference_revision")
+            connection.execute(
+                """INSERT INTO reference_translations
+                (id, material_id, text, source_label, source_url, verification_status, created_at, owner_id, kind, generation_result_id,
+                 revision_id, current_reference_revision_id, visibility, status, archived, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 'unverified', ?, ?, 'manual', NULL, ?, ?, 'private', 'draft', 0, ?)""",
+                (reference_id, material_id, payload.reference_text, payload.reference_label, payload.reference_source_url, created, OWNER_ID, revision_id, reference_revision_id, created),
+            )
+            connection.execute(
+                """INSERT INTO reference_translation_revisions
+                (id, reference_id, owner_id, version, text, segments_json, reason, created_at)
+                VALUES (?, ?, ?, 1, ?, ?, '首次录入参考译文', ?)""",
+                (reference_revision_id, reference_id, OWNER_ID, payload.reference_text, json.dumps(align_reference_segments(connection, revision_id, payload.reference_text), ensure_ascii=False), created),
+            )
+        connection.commit()
+        return material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.get("/api/bootstrap")
+def bootstrap() -> dict[str, Any]:
+    connection = connect()
+    owner = current_user(connection)
+    materials = [material_payload(connection, item) for item in rows(connection, """
+        SELECT * FROM materials
+        WHERE status != 'archived' AND (owner_id = ? OR (visibility = 'public' AND status = 'published'))
+        ORDER BY CASE WHEN owner_id = ? THEN 0 ELSE 1 END, updated_at DESC
+    """, (OWNER_ID, OWNER_ID))]
+    source_rows = rows(connection, "SELECT * FROM sources WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC", (OWNER_ID,))
+    providers = rows(connection, "SELECT id, owner_id, label, provider_type, model, base_url, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, connection_status, last_test_at, last_error FROM provider_profiles WHERE owner_id = ? AND is_demo = 0 ORDER BY created_at", (OWNER_ID,))
+    terms = [term_payload(item) for item in rows(connection, "SELECT * FROM terms WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
+    translations = [translation_payload(connection, item) for item in rows(connection, "SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
+    reviews = rows(connection, "SELECT * FROM review_items WHERE owner_id = ? AND merged_into IS NULL AND archived = 0 ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'learning' THEN 1 WHEN 'mastered' THEN 2 ELSE 3 END, next_review_at", (OWNER_ID,))
+    for review in reviews:
+        review["events"] = rows(connection, "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC", (review["id"],))
+    if owner and owner.get("role") in {"admin", "owner"}:
+        prompts = rows(connection, """
+            SELECT id, owner_id, name, version, body, is_system, purpose, parent_id, is_default,
+                   created_at, updated_at, scope, language_pair, status, supersedes_id
+            FROM prompt_templates WHERE scope = 'official' OR owner_id = ?
+            ORDER BY purpose, language_pair, scope DESC, status DESC, created_at DESC
+        """, (OWNER_ID,))
+    else:
+        prompts = rows(connection, """
+            SELECT id, owner_id, name, version, body, is_system, purpose, parent_id, is_default,
+                   created_at, updated_at, scope, language_pair, status, supersedes_id
+            FROM prompt_templates
+            WHERE (scope = 'official' AND status = 'current') OR (scope = 'custom' AND owner_id = ?)
+            ORDER BY purpose, language_pair, scope DESC, created_at DESC
+        """, (OWNER_ID,))
+    subscriptions = rows(connection, "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC", (OWNER_ID,))
+    for subscription in subscriptions:
+        subscription["pending_count"] = connection.execute("SELECT COUNT(*) FROM subscription_items WHERE subscription_id = ? AND status = 'pending_review'", (subscription["id"],)).fetchone()[0]
+    subscription_items = rows(connection, "SELECT * FROM subscription_items WHERE owner_id = ? AND status = 'pending_review' ORDER BY created_at DESC LIMIT 30", (OWNER_ID,))
+    recent_runs = rows(connection, """
+        SELECT evaluation_runs.* FROM evaluation_runs
+        JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+        WHERE attempts.owner_id = ? ORDER BY evaluation_runs.created_at DESC LIMIT 8
+    """, (OWNER_ID,))
+    for run in recent_runs:
+        run["results"] = rows(connection, "SELECT * FROM model_results WHERE evaluation_run_id = ?", (run["id"],))
+    connection.close()
+    return {"owner": owner or {"id": CURRENT_OWNER_ID.get(), "display_name": "本地用户", "role": "learner"}, "materials": materials, "sources": source_rows, "providers": providers, "terms": terms, "translations": translations, "reviewItems": reviews, "prompts": prompts, "subscriptions": subscriptions, "subscriptionItems": subscription_items, "recentRuns": recent_runs}
+
+
+def public_material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -> dict[str, Any]:
+    revision = row(connection, "SELECT id, version, text, created_at FROM material_revisions WHERE id = ?", (material.get("current_revision_id"),))
+    references = rows(
+        connection,
+        """SELECT id, source_label, text, verification_status, updated_at
+        FROM reference_translations WHERE material_id = ? AND archived = 0
+          AND visibility = 'public' AND status = 'published'
+          AND verification_status = 'verified' ORDER BY updated_at DESC""",
+        (material["id"],),
+    )
+    return {
+        "id": material["id"],
+        "title": material["title"],
+        "topic": material.get("topic"),
+        "difficulty": material.get("difficulty"),
+        "catti_type": material.get("catti_type"),
+        "language_pair": material.get("language_pair"),
+        "source_url": material.get("source_url"),
+        "updated_at": material.get("updated_at"),
+        "revision": revision,
+        "references": references,
+    }
+
+
+def public_material_summary(material: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": material["id"],
+        "title": material["title"],
+        "topic": material.get("topic"),
+        "difficulty": material.get("difficulty"),
+        "catti_type": material.get("catti_type"),
+        "language_pair": material.get("language_pair"),
+        "source_url": material.get("source_url"),
+        "updated_at": material.get("updated_at"),
+    }
+
+
+@app.get("/api/v1/public/materials")
+def list_public_materials() -> dict[str, Any]:
+    connection = connect()
+    if not platform_settings(connection)["anonymous_library_enabled"]:
+        connection.close()
+        raise HTTPException(status_code=403, detail="公共资料浏览当前已暂停")
+    materials = rows(
+        connection,
+        """SELECT * FROM materials WHERE visibility = 'public' AND status = 'published'
+        ORDER BY updated_at DESC""",
+    )
+    result = [public_material_summary(material) for material in materials]
+    connection.close()
+    return {"items": result, "total": len(result)}
+
+
+@app.get("/api/v1/public/materials/{material_id}")
+def get_public_material(material_id: str) -> dict[str, Any]:
+    connection = connect()
+    if not platform_settings(connection)["anonymous_library_enabled"]:
+        connection.close()
+        raise HTTPException(status_code=403, detail="公共资料浏览当前已暂停")
+    material = row(
+        connection,
+        "SELECT * FROM materials WHERE id = ? AND visibility = 'public' AND status = 'published'",
+        (material_id,),
+    )
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到公共材料")
+    result = public_material_payload(connection, material)
+    connection.close()
+    return result
+
+
+def admin_user_metadata(connection: sqlite3.Connection, user: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **public_user(user),
+        "updated_at": user.get("updated_at"),
+        "private_material_count": connection.execute(
+            "SELECT COUNT(*) FROM materials WHERE owner_id = ? AND visibility = 'private' AND status != 'archived'",
+            (user["id"],),
+        ).fetchone()[0],
+        "submission_count": connection.execute(
+            "SELECT COUNT(*) FROM submissions WHERE owner_id = ?",
+            (user["id"],),
+        ).fetchone()[0],
+        "published_content_count": connection.execute(
+            "SELECT COUNT(*) FROM materials WHERE owner_id = ? AND visibility = 'public' AND status = 'published'",
+            (user["id"],),
+        ).fetchone()[0],
+        "translation_count": connection.execute(
+            "SELECT COUNT(*) FROM translation_records WHERE owner_id = ? AND archived = 0",
+            (user["id"],),
+        ).fetchone()[0],
+        "evaluation_count": connection.execute(
+            "SELECT COUNT(*) FROM attempts WHERE owner_id = ?",
+            (user["id"],),
+        ).fetchone()[0],
+    }
+
+
+@app.get("/api/v1/admin/users")
+def list_admin_users(query: str = "", role: str = "", status: str = "") -> dict[str, Any]:
+    require_permission("users.read_metadata")
+    connection = connect()
+    users = rows(connection, "SELECT * FROM users ORDER BY created_at DESC")
+    normalized = query.strip().lower()
+    filtered = [
+        user
+        for user in users
+        if (not normalized or normalized in str(user.get("email") or "").lower() or normalized in str(user.get("username") or "").lower() or normalized in str(user.get("display_name") or "").lower())
+        and (not role or user.get("role") == role)
+        and (not status or user.get("status") == status)
+    ]
+    result = [admin_user_metadata(connection, user) for user in filtered]
+    connection.close()
+    return {"items": result, "total": len(result)}
+
+
+@app.get("/api/v1/admin/users/{user_id}")
+def get_admin_user(user_id: str) -> dict[str, Any]:
+    require_permission("users.read_metadata")
+    connection = connect()
+    user = row(connection, "SELECT * FROM users WHERE id = ?", (user_id,))
+    if not user:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到用户")
+    result = admin_user_metadata(connection, user)
+    connection.close()
+    return result
+
+
+@app.patch("/api/v1/admin/users/{user_id}")
+def update_admin_user(user_id: str, payload: AdminUserUpdateInput, request: Request) -> dict[str, Any]:
+    actor = require_permission("users.manage_roles")
+    connection = connect()
+    lock_user_role_updates(connection)
+    target = row(connection, "SELECT * FROM users WHERE id = ?", (user_id,))
+    if not target:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到用户")
+    if not can_assign_role(actor["role"], payload.role):
+        connection.close()
+        raise HTTPException(status_code=403, detail="只有 Owner 可以授予或撤销管理员权限")
+    if target["role"] in {"admin", "owner"} and actor["role"] != "owner":
+        connection.close()
+        raise HTTPException(status_code=403, detail="只有 Owner 可以管理管理员账号")
+    removes_owner = target["role"] == "owner" and (payload.role != "owner" or payload.status != "active")
+    if removes_owner:
+        owner_count = connection.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'owner' AND status = 'active' AND is_active = 1"
+        ).fetchone()[0]
+        if owner_count <= 1:
+            connection.close()
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "last_owner_protected", "message": "系统必须保留至少一个可用的 Owner"},
+            )
+    before = public_user(target)
+    changed_at = now()
+    connection.execute(
+        "UPDATE users SET role = ?, status = ?, is_active = ?, updated_at = ? WHERE id = ?",
+        (payload.role, payload.status, 1 if payload.status == "active" else 0, changed_at, user_id),
+    )
+    if payload.status != "active":
+        connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    updated = row(connection, "SELECT * FROM users WHERE id = ?", (user_id,)) or target
+    audit_log(
+        connection,
+        "user.role_or_status_changed",
+        "user",
+        user_id,
+        payload.reason,
+        before=before,
+        after=public_user(updated),
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    result = admin_user_metadata(connection, updated)
+    connection.close()
+    return result
+
+
+@app.get("/api/v1/admin/audit")
+def list_audit_logs(action: str = "", target_type: str = "", limit: int = 200) -> dict[str, Any]:
+    require_permission("audit.read")
+    connection = connect()
+    logs = rows(connection, "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?", (min(max(limit, 1), 500),))
+    connection.close()
+    filtered = [
+        item for item in logs
+        if (not action or item["action"] == action)
+        and (not target_type or item["target_type"] == target_type)
+    ]
+    return {"items": filtered, "total": len(filtered)}
+
+
+@app.patch("/api/v1/admin/audit/{audit_id}")
+@app.delete("/api/v1/admin/audit/{audit_id}")
+def reject_audit_log_mutation(audit_id: str) -> None:
+    require_permission("audit.read")
+    raise HTTPException(status_code=405, detail="Audit logs are immutable")
+
+
+def submission_snapshot(connection: sqlite3.Connection, resource_type: str, resource_id: str) -> dict[str, Any] | None:
+    if resource_type == "material":
+        material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (resource_id, OWNER_ID))
+        if not material:
+            return None
+        revision = row(connection, "SELECT text, version FROM material_revisions WHERE id = ?", (material.get("current_revision_id"),)) or {}
+        return {
+            "id": material["id"],
+            "title": material["title"],
+            "text": revision.get("text", ""),
+            "revision_version": revision.get("version"),
+            "topic": material.get("topic"),
+            "language_pair": material.get("language_pair"),
+            "source_url": material.get("source_url"),
+        }
+    table_map = {
+        "translation": ("translation_records", "archived = 0"),
+        "reference": ("reference_translations", "archived = 0"),
+        "source": ("sources", "status != 'archived'"),
+    }
+    table, predicate = table_map[resource_type]
+    item = row(connection, f"SELECT * FROM {table} WHERE id = ? AND owner_id = ? AND {predicate}", (resource_id, OWNER_ID))
+    if not item:
+        return None
+    excluded = {"password_hash", "encrypted_key", "secret_ref"}
+    return {key: value for key, value in item.items() if key not in excluded}
+
+
+def publication_snapshot(
+    connection: Any, resource_type: str, resource_id: str
+) -> dict[str, Any] | None:
+    if resource_type == "material":
+        material = row(
+            connection,
+            "SELECT * FROM materials WHERE id = ? AND status != 'archived'",
+            (resource_id,),
+        )
+        if not material:
+            return None
+        revision = row(
+            connection,
+            "SELECT text, version FROM material_revisions WHERE id = ?",
+            (material.get("current_revision_id"),),
+        ) or {}
+        return {
+            "id": material["id"],
+            "title": material["title"],
+            "text": revision.get("text", ""),
+            "revision_version": revision.get("version"),
+            "topic": material.get("topic"),
+            "language_pair": material.get("language_pair"),
+            "source_url": material.get("source_url"),
+        }
+    table_map = {
+        "translation": ("translation_records", "archived = 0"),
+        "reference": ("reference_translations", "archived = 0"),
+        "source": ("sources", "status != 'archived'"),
+    }
+    config = table_map.get(resource_type)
+    if not config:
+        return None
+    table, predicate = config
+    item = row(
+        connection,
+        f"SELECT * FROM {table} WHERE id = ? AND {predicate}",
+        (resource_id,),
+    )
+    excluded = {"password_hash", "encrypted_key", "secret_ref"}
+    return (
+        {key: value for key, value in item.items() if key not in excluded}
+        if item
+        else None
+    )
+
+
+def require_approved_current_snapshot(
+    connection: Any, resource_type: str, resource_id: str
+) -> dict[str, Any]:
+    approved = row(
+        connection,
+        """SELECT * FROM submissions WHERE resource_type = ? AND resource_id = ?
+        AND status = 'approved' ORDER BY updated_at DESC LIMIT 1""",
+        (resource_type, resource_id),
+    )
+    if not approved:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "approved_submission_required",
+                "message": "公共发布前必须先通过投稿快照审核",
+            },
+        )
+    try:
+        approved_snapshot = json.loads(approved.get("snapshot_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        approved_snapshot = {}
+    current_snapshot = publication_snapshot(connection, resource_type, resource_id)
+    if not current_snapshot or approved_snapshot != current_snapshot:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "approved_snapshot_changed",
+                "message": "内容在审核后发生变化，请重新投稿并审核当前版本",
+            },
+        )
+    return approved
+
+
+def begin_content_publication_write(
+    connection: Any, resource_type: str, resource_id: str
+) -> None:
+    """Serialize snapshot validation, publication, and concurrent edits."""
+    table = {
+        "material": "materials",
+        "translation": "translation_records",
+        "reference": "reference_translations",
+        "source": "sources",
+    }.get(resource_type)
+    if table is None:
+        raise ValueError("Unsupported publication resource type")
+    if getattr(connection, "dialect", "sqlite") == "postgresql":
+        connection.execute(
+            f"SELECT id FROM {table} WHERE id = ? FOR UPDATE", (resource_id,)
+        ).fetchone()
+    else:
+        connection.execute("BEGIN IMMEDIATE")
+
+
+def submission_payload(item: dict[str, Any]) -> dict[str, Any]:
+    result = dict(item)
+    try:
+        result["snapshot"] = json.loads(result.pop("snapshot_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        result["snapshot"] = {}
+    return result
+
+
+@app.post("/api/v1/submissions")
+def create_submission(payload: SubmissionInput) -> dict[str, Any]:
+    require_permission("submissions.create")
+    connection = connect()
+    if not platform_settings(connection)["submissions_enabled"]:
+        connection.close()
+        raise HTTPException(status_code=403, detail="平台当前已暂停内容投稿")
+    existing = row(connection, "SELECT * FROM submissions WHERE owner_id = ? AND resource_type = ? AND resource_id = ? AND status = 'pending'", (OWNER_ID, payload.resource_type, payload.resource_id))
+    if existing:
+        connection.close()
+        return submission_payload(existing)
+    snapshot = submission_snapshot(connection, payload.resource_type, payload.resource_id)
+    if not snapshot:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可投稿的内容")
+    submission_id = identifier("submission")
+    created = now()
+    connection.execute(
+        """INSERT INTO submissions
+        (id, owner_id, resource_type, resource_id, snapshot_json, status,
+         reviewer_id, decision_reason, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)""",
+        (submission_id, OWNER_ID, payload.resource_type, payload.resource_id, json.dumps(snapshot, ensure_ascii=False), created, created),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM submissions WHERE id = ?", (submission_id,)) or {}
+    connection.close()
+    return submission_payload(result)
+
+
+@app.get("/api/v1/submissions/mine")
+def list_my_submissions(status: str = "") -> dict[str, Any]:
+    require_permission("submissions.create")
+    connection = connect()
+    items = rows(
+        connection,
+        "SELECT * FROM submissions WHERE owner_id = ? ORDER BY created_at DESC",
+        (OWNER_ID,),
+    )
+    connection.close()
+    result = [
+        submission_payload(item)
+        for item in items
+        if not status or item["status"] == status
+    ]
+    return {"items": result, "total": len(result)}
+
+
+@app.post("/api/v1/submissions/{submission_id}/withdraw")
+def withdraw_my_submission(
+    submission_id: str, payload: AdminReasonInput, request: Request
+) -> dict[str, Any]:
+    require_permission("submissions.withdraw_own")
+    connection = connect()
+    submission = row(
+        connection,
+        "SELECT * FROM submissions WHERE id = ? AND owner_id = ?",
+        (submission_id, OWNER_ID),
+    )
+    if not submission:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到自己的投稿")
+    if submission["status"] != "pending":
+        connection.close()
+        raise HTTPException(status_code=409, detail="只有待审核投稿可以撤回")
+    if not transition_pending_submission(
+        connection,
+        submission_id,
+        status="withdrawn",
+        reviewer_id=None,
+        reason=payload.reason,
+        updated_at=now(),
+    ):
+        connection.rollback()
+        connection.close()
+        raise HTTPException(status_code=409, detail="Submission is no longer pending")
+    audit_log(
+        connection,
+        "submission.withdrawn",
+        "submission",
+        submission_id,
+        payload.reason,
+        before={"status": "pending"},
+        after={"status": "withdrawn"},
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM submissions WHERE id = ?", (submission_id,)) or submission
+    connection.close()
+    return submission_payload(result)
+
+
+@app.get("/api/v1/admin/submissions")
+def list_admin_submissions(status: str = "pending", resource_type: str = "") -> dict[str, Any]:
+    require_permission("moderation.review")
+    connection = connect()
+    items = rows(connection, "SELECT * FROM submissions ORDER BY created_at DESC")
+    connection.close()
+    result = [
+        submission_payload(item) for item in items
+        if (not status or item["status"] == status)
+        and (not resource_type or item["resource_type"] == resource_type)
+    ]
+    return {"items": result, "total": len(result)}
+
+
+@app.post("/api/v1/admin/submissions/{submission_id}/decision")
+def decide_submission(submission_id: str, payload: SubmissionDecisionInput, request: Request) -> dict[str, Any]:
+    require_permission("moderation.review")
+    connection = connect()
+    submission = row(connection, "SELECT * FROM submissions WHERE id = ?", (submission_id,))
+    if not submission:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到投稿")
+    if submission["status"] != "pending":
+        connection.close()
+        raise HTTPException(status_code=409, detail="该投稿已经处理")
+    updated_at = now()
+    if not transition_pending_submission(
+        connection,
+        submission_id,
+        status=payload.decision,
+        reviewer_id=OWNER_ID,
+        reason=payload.reason,
+        updated_at=updated_at,
+    ):
+        connection.rollback()
+        connection.close()
+        raise HTTPException(status_code=409, detail="Submission is no longer pending")
+    audit_log(
+        connection,
+        f"submission.{payload.decision}",
+        "submission",
+        submission_id,
+        payload.reason,
+        before={"status": submission["status"]},
+        after={"status": payload.decision},
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM submissions WHERE id = ?", (submission_id,)) or submission
+    connection.close()
+    return submission_payload(result)
+
+
+@app.get("/api/v1/admin/dashboard")
+def admin_dashboard() -> dict[str, Any]:
+    require_permission("users.read_metadata")
+    connection = connect()
+    users = {item["role"]: item["count"] for item in rows(connection, "SELECT role, COUNT(*) AS count FROM users GROUP BY role")}
+    submissions = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM submissions GROUP BY status")}
+    jobs = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM processing_tasks GROUP BY status")}
+    public_content = connection.execute("SELECT COUNT(*) FROM materials WHERE visibility = 'public' AND status = 'published'").fetchone()[0]
+    connection.close()
+    return {"users": users, "submissions": submissions, "jobs": jobs, "public_content": public_content}
+
+
+def admin_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
+    result = dict(task)
+    result.pop("payload_json", None)
+    result.pop("result_json", None)
+    return result
+
+
+@app.get("/api/v1/admin/jobs")
+def list_admin_jobs(status: str = "", kind: str = "", limit: int = 100) -> dict[str, Any]:
+    require_permission("jobs.manage")
+    connection = connect()
+    jobs = rows(connection, "SELECT * FROM processing_tasks ORDER BY created_at DESC LIMIT ?", (min(max(limit, 1), 300),))
+    connection.close()
+    filtered = [
+        admin_task_metadata(item)
+        for item in jobs
+        if (not status or item["status"] == status)
+        and (not kind or item["kind"] == kind)
+    ]
+    return {"items": filtered, "total": len(filtered)}
+
+
+@app.post("/api/v1/admin/jobs/{task_id}/retry")
+def retry_admin_job(task_id: str, payload: AdminReasonInput, request: Request) -> dict[str, Any]:
+    require_permission("jobs.manage")
+    connection = connect()
+    task = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,))
+    if not task:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到任务")
+    if task["status"] != "failed":
+        connection.close()
+        raise HTTPException(status_code=409, detail="只有失败任务可以重试")
+    cursor = connection.execute(
+        """UPDATE processing_tasks SET status = 'queued', error = NULL,
+           attempt_count = 0, locked_by = NULL,
+           lease_token = NULL, lease_expires_at = NULL,
+           next_attempt_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'failed'""",
+        (now(), now(), task_id),
+    )
+    if cursor.rowcount != 1:
+        connection.rollback()
+        connection.close()
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
+    audit_log(connection, "job.retried", "processing_task", task_id, payload.reason, before={"status": task["status"]}, after={"status": "queued"}, request_id=request_id_for(request))
+    connection.commit()
+    result = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,)) or task
+    connection.close()
+    return admin_task_metadata(result)
+
+
+@app.post("/api/v1/admin/jobs/{task_id}/cancel")
+def cancel_admin_job(task_id: str, payload: AdminReasonInput, request: Request) -> dict[str, Any]:
+    require_permission("jobs.manage")
+    connection = connect()
+    task = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,))
+    if not task:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到任务")
+    if task["status"] not in {"queued", "running"}:
+        connection.close()
+        raise HTTPException(status_code=409, detail="只有排队中或运行中的任务可以取消")
+    connection.execute(
+        """UPDATE processing_tasks SET status = 'cancelled', locked_by = NULL,
+        lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?""",
+        (now(), task_id),
+    )
+    audit_log(
+        connection,
+        "job.cancelled",
+        "processing_task",
+        task_id,
+        payload.reason,
+        before={"status": task["status"]},
+        after={"status": "cancelled"},
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,)) or task
+    connection.close()
+    return admin_task_metadata(result)
+
+
+@app.get("/api/v1/admin/settings")
+def get_admin_settings() -> dict[str, Any]:
+    require_permission("settings.manage")
+    connection = connect()
+    saved = row(connection, "SELECT value_json FROM platform_settings WHERE setting_key = 'general'")
+    connection.close()
+    return json.loads(saved["value_json"]) if saved else {"registration_enabled": True, "submissions_enabled": True, "anonymous_library_enabled": True}
+
+
+@app.patch("/api/v1/admin/settings")
+def update_admin_settings(payload: PlatformSettingsInput, request: Request) -> dict[str, Any]:
+    require_permission("settings.manage")
+    value = {"registration_enabled": payload.registration_enabled, "submissions_enabled": payload.submissions_enabled, "anonymous_library_enabled": payload.anonymous_library_enabled}
+    connection = connect()
+    previous = row(connection, "SELECT value_json FROM platform_settings WHERE setting_key = 'general'")
+    connection.execute(
+        """INSERT INTO platform_settings (setting_key, value_json, updated_by, updated_at)
+        VALUES ('general', ?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET
+        value_json = excluded.value_json, updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at""",
+        (json.dumps(value), OWNER_ID, now()),
+    )
+    audit_log(connection, "settings.updated", "platform_settings", "general", payload.reason, before=json.loads(previous["value_json"]) if previous else None, after=value, request_id=request_id_for(request))
+    connection.commit()
+    connection.close()
+    return value
+
+
+@app.post("/api/v1/admin/migration/dry-run")
+def migration_dry_run(payload: MigrationDryRunInput) -> dict[str, Any]:
+    require_permission("settings.manage")
+    from backend.catti_api.migration import (
+        build_sqlite_manifest,
+        build_target_manifest,
+        compare_manifests,
+    )
+
+    source = build_sqlite_manifest(DB_PATH, ASSET_DIR)
+    unavailable = {
+        "ready": False,
+        "differences": [],
+        "unavailable": "cloud_target_unavailable",
+    }
+    if not SETTINGS.database_url or not SETTINGS.database_url.startswith(
+        ("postgresql://", "postgres://")
+    ):
+        return {
+            "available": False,
+            "source_manifest": source,
+            "target_manifest": None,
+            "comparison": unavailable,
+        }
+    target_connection = None
+    try:
+        target_connection = connect()
+        with managed_storage_provider() as provider:
+            target = build_target_manifest(target_connection, provider)
+    except (HTTPException, OSError, ValueError):
+        return {
+            "available": False,
+            "source_manifest": source,
+            "target_manifest": None,
+            "comparison": unavailable,
+        }
+    finally:
+        if target_connection is not None and hasattr(target_connection, "close"):
+            target_connection.close()
+    return {
+        "available": True,
+        "source_manifest": source,
+        "target_manifest": target,
+        "comparison": compare_manifests(source, target),
+    }
+
+
+@app.get("/api/v1/admin/content")
+def list_admin_content(status: str = "") -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    resource_queries = {
+        "materials": """SELECT id, owner_id, title, topic, language_pair,
+            visibility, status, updated_at FROM materials WHERE status != 'archived'""",
+        "translations": """SELECT id, owner_id, title, category AS topic, NULL AS language_pair,
+            visibility, status, updated_at FROM translation_records WHERE archived = 0""",
+        "references": """SELECT id, owner_id, source_label AS title, material_id AS topic,
+            NULL AS language_pair, visibility, status, updated_at
+            FROM reference_translations WHERE archived = 0""",
+        "sources": """SELECT id, owner_id, name AS title, kind AS topic, NULL AS language_pair,
+            visibility, status, created_at AS updated_at FROM sources WHERE status != 'archived'""",
+    }
+    singular = {
+        "materials": "material",
+        "translations": "translation",
+        "references": "reference",
+        "sources": "source",
+    }
+    items: list[dict[str, Any]] = []
+    for resource_type, query in resource_queries.items():
+        for item in rows(connection, query):
+            approved = row(
+                connection,
+                """SELECT id, snapshot_json FROM submissions WHERE resource_type = ? AND resource_id = ?
+                AND status = 'approved' ORDER BY updated_at DESC LIMIT 1""",
+                (singular[resource_type], item["id"]),
+            )
+            item["resource_type"] = resource_type
+            item["approved_submission"] = approved is not None
+            try:
+                approved_snapshot = json.loads((approved or {}).get("snapshot_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                approved_snapshot = {}
+            item["approved_snapshot_current"] = bool(
+                approved
+                and approved_snapshot
+                == publication_snapshot(
+                    connection, singular[resource_type], item["id"]
+                )
+            )
+            items.append(item)
+    connection.close()
+    filtered = [item for item in items if not status or item["status"] == status]
+    filtered.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    grouped = {
+        resource_type: [
+            item for item in filtered if item["resource_type"] == resource_type
+        ]
+        for resource_type in resource_queries
+    }
+    return {**grouped, "items": filtered, "total": len(filtered)}
+
+
+def set_material_publication(
+    material_id: str,
+    *,
+    published: bool,
+    reason: str,
+    request: Request,
+) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    begin_content_publication_write(connection, "material", material_id)
+    material = row(
+        connection,
+        "SELECT * FROM materials WHERE id = ? AND status != 'archived'",
+        (material_id,),
+    )
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    if published:
+        try:
+            require_approved_current_snapshot(connection, "material", material_id)
+        except HTTPException:
+            connection.close()
+            raise
+    visibility = "public" if published else "private"
+    status = "published" if published else "draft"
+    connection.execute(
+        "UPDATE materials SET visibility = ?, status = ?, updated_at = ? WHERE id = ?",
+        (visibility, status, now(), material_id),
+    )
+    audit_log(
+        connection,
+        "content.published" if published else "content.unpublished",
+        "material",
+        material_id,
+        reason,
+        before={"visibility": material["visibility"], "status": material["status"]},
+        after={"visibility": visibility, "status": status},
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    result = material_payload(
+        connection,
+        row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {},
+    )
+    connection.close()
+    return result
+
+
+@app.post("/api/v1/admin/content/materials/{material_id}/publish")
+def v1_publish_material(
+    material_id: str, payload: AdminReasonInput, request: Request
+) -> dict[str, Any]:
+    return set_material_publication(
+        material_id, published=True, reason=payload.reason, request=request
+    )
+
+
+@app.post("/api/v1/admin/content/materials/{material_id}/unpublish")
+def v1_unpublish_material(
+    material_id: str, payload: AdminReasonInput, request: Request
+) -> dict[str, Any]:
+    return set_material_publication(
+        material_id, published=False, reason=payload.reason, request=request
+    )
+
+
+def set_other_content_publication(
+    resource_type: str,
+    resource_id: str,
+    *,
+    published: bool,
+    reason: str,
+    request: Request,
+) -> dict[str, Any]:
+    require_permission("content.publish")
+    config = {
+        "translations": ("translation", "translation_records", "archived = 0"),
+        "references": ("reference", "reference_translations", "archived = 0"),
+        "sources": ("source", "sources", "status != 'archived'"),
+    }.get(resource_type)
+    if not config:
+        raise HTTPException(status_code=404, detail="不支持的公共内容类型")
+    singular, table, active_predicate = config
+    connection = connect()
+    begin_content_publication_write(connection, singular, resource_id)
+    item = row(
+        connection,
+        f"SELECT * FROM {table} WHERE id = ? AND {active_predicate}",
+        (resource_id,),
+    )
+    if not item:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可管理的内容")
+    if published:
+        try:
+            require_approved_current_snapshot(connection, singular, resource_id)
+        except HTTPException:
+            connection.close()
+            raise
+        if singular == "reference":
+            material = row(
+                connection,
+                "SELECT visibility, status FROM materials WHERE id = ?",
+                (item.get("material_id"),),
+            )
+            if not material or material["visibility"] != "public" or material["status"] != "published":
+                connection.close()
+                raise HTTPException(status_code=422, detail="请先发布关联材料")
+    visibility = "public" if published else "private"
+    status = "published" if published else ("verified" if singular == "source" else "draft")
+    timestamp = now()
+    if singular == "source":
+        connection.execute(
+            "UPDATE sources SET visibility = ?, status = ? WHERE id = ?",
+            (visibility, status, resource_id),
+        )
+    elif singular == "reference":
+        connection.execute(
+            """UPDATE reference_translations SET visibility = ?, status = ?,
+            verification_status = CASE WHEN ? THEN 'verified' ELSE verification_status END,
+            updated_at = ? WHERE id = ?""",
+            (visibility, status, 1 if published else 0, timestamp, resource_id),
+        )
+    else:
+        connection.execute(
+            f"UPDATE {table} SET visibility = ?, status = ?, updated_at = ? WHERE id = ?",
+            (visibility, status, timestamp, resource_id),
+        )
+    audit_log(
+        connection,
+        "content.published" if published else "content.unpublished",
+        singular,
+        resource_id,
+        reason,
+        before={"visibility": item.get("visibility"), "status": item.get("status")},
+        after={"visibility": visibility, "status": status},
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    updated = row(connection, f"SELECT * FROM {table} WHERE id = ?", (resource_id,)) or item
+    if singular == "translation":
+        result = translation_payload(connection, updated)
+    elif singular == "reference":
+        result = reference_payload(connection, updated)
+    else:
+        result = updated
+    connection.close()
+    return result
+
+
+@app.post("/api/v1/admin/content/{resource_type}/{resource_id}/publish")
+def v1_publish_other_content(
+    resource_type: str,
+    resource_id: str,
+    payload: AdminReasonInput,
+    request: Request,
+) -> dict[str, Any]:
+    return set_other_content_publication(
+        resource_type, resource_id, published=True, reason=payload.reason, request=request
+    )
+
+
+@app.post("/api/v1/admin/content/{resource_type}/{resource_id}/unpublish")
+def v1_unpublish_other_content(
+    resource_type: str,
+    resource_id: str,
+    payload: AdminReasonInput,
+    request: Request,
+) -> dict[str, Any]:
+    return set_other_content_publication(
+        resource_type, resource_id, published=False, reason=payload.reason, request=request
+    )
+
+
+@app.post("/api/sources")
+def create_source(payload: SourceInput) -> dict[str, Any]:
+    source_id = identifier("source")
+    connection = connect()
+    connection.execute(
+        "INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (source_id, OWNER_ID, payload.name, payload.kind, payload.base_url, payload.trust_level, payload.fetch_mode, payload.rights_status, payload.visibility, "draft", payload.notes, now()),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM sources WHERE id = ?", (source_id,))
+    connection.close()
+    return result or {}
+
+
+@app.put("/api/sources/{source_id}")
+def update_source(source_id: str, payload: SourceInput) -> dict[str, Any]:
+    connection = connect()
+    source = row(connection, "SELECT * FROM sources WHERE id = ? AND owner_id = ? AND status != 'archived'", (source_id, OWNER_ID))
+    if not source:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可编辑的资料来源")
+    connection.execute(
+        """UPDATE sources
+        SET name = ?, kind = ?, base_url = ?, trust_level = ?, fetch_mode = ?, rights_status = ?, notes = ?,
+            visibility = 'private', status = 'draft'
+        WHERE id = ?""",
+        (payload.name.strip(), payload.kind, payload.base_url or None, payload.trust_level, payload.fetch_mode, payload.rights_status, payload.notes or None, source_id),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM sources WHERE id = ?", (source_id,))
+    connection.close()
+    return result or {}
+
+
+@app.delete("/api/sources/{source_id}")
+def archive_source(source_id: str) -> dict[str, bool]:
+    connection = connect()
+    source = row(connection, "SELECT * FROM sources WHERE id = ? AND owner_id = ? AND status != 'archived'", (source_id, OWNER_ID))
+    if not source:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到资料来源")
+    # Keep the source row for materials that already cite it, while taking it
+    # out of the active registry and any public surface.
+    connection.execute("UPDATE sources SET status = 'archived', visibility = 'private' WHERE id = ?", (source_id,))
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+@app.post("/api/admin/sources/{source_id}/approve")
+def approve_source(source_id: str, payload: AdminPublicationInput) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    source = row(connection, "SELECT * FROM sources WHERE id = ? AND status != 'archived'", (source_id,))
+    if not source:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到资料来源")
+    connection.execute("UPDATE sources SET rights_status = 'approved', status = 'verified', visibility = ? WHERE id = ?", (payload.visibility, source_id))
+    connection.commit()
+    result = row(connection, "SELECT * FROM sources WHERE id = ?", (source_id,))
+    connection.close()
+    return result or {}
+
+
+@app.post("/api/admin/sources/{source_id}/unpublish")
+def unpublish_source(source_id: str) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    source = row(connection, "SELECT * FROM sources WHERE id = ? AND status != 'archived'", (source_id,))
+    if not source:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到资料来源")
+    connection.execute("UPDATE sources SET visibility = 'private', status = 'draft' WHERE id = ?", (source_id,))
+    connection.commit()
+    result = row(connection, "SELECT * FROM sources WHERE id = ?", (source_id,))
+    connection.close()
+    return result or {}
+
+
+@app.post("/api/admin/materials/{material_id}/publish")
+def publish_material(material_id: str, payload: AdminPublicationInput) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND status != 'archived'", (material_id,))
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    connection.execute("UPDATE materials SET visibility = ?, status = ?, updated_at = ? WHERE id = ?", (payload.visibility, payload.status, now(), material_id))
+    connection.commit()
+    result = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.post("/api/admin/materials/{material_id}/unpublish")
+def unpublish_material(material_id: str) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND status != 'archived'", (material_id,))
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    connection.execute("UPDATE materials SET visibility = 'private', status = 'draft', updated_at = ? WHERE id = ?", (now(), material_id))
+    connection.commit()
+    result = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.post("/api/admin/references/{reference_id}/publish")
+def publish_reference_translation(reference_id: str) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    reference = row(connection, """SELECT reference_translations.*, materials.visibility AS material_visibility,
+        materials.status AS material_status FROM reference_translations
+        JOIN materials ON materials.id = reference_translations.material_id
+        WHERE reference_translations.id = ? AND reference_translations.archived = 0""", (reference_id,))
+    if not reference:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到参考译文")
+    if reference.get("material_visibility") != "public" or reference.get("material_status") != "published":
+        connection.close()
+        raise HTTPException(status_code=422, detail="请先发布该参考译文关联的材料")
+    connection.execute("UPDATE reference_translations SET visibility = 'public', status = 'published', verification_status = 'verified', updated_at = ? WHERE id = ?", (now(), reference_id))
+    connection.commit()
+    result = reference_payload(connection, row(connection, "SELECT * FROM reference_translations WHERE id = ?", (reference_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.post("/api/admin/references/{reference_id}/unpublish")
+def unpublish_reference_translation(reference_id: str) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    cursor = connection.execute("UPDATE reference_translations SET visibility = 'private', status = 'draft', updated_at = ? WHERE id = ? AND archived = 0", (now(), reference_id))
+    if cursor.rowcount == 0:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到参考译文")
+    connection.commit()
+    result = reference_payload(connection, row(connection, "SELECT * FROM reference_translations WHERE id = ?", (reference_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.put("/api/materials/{material_id}")
+def update_material_metadata(material_id: str, payload: MaterialMetadataInput) -> dict[str, Any]:
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (material_id, OWNER_ID))
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可编辑的材料")
+    source_id = payload.source_id or None
+    if source_id:
+        source = row(connection, "SELECT id FROM sources WHERE id = ? AND owner_id = ? AND status != 'archived'", (source_id, OWNER_ID))
+        if not source:
+            connection.close()
+            raise HTTPException(status_code=422, detail="关联来源不存在或已归档")
+    connection.execute(
+        """UPDATE materials
+        SET title = ?, source_id = ?, source_url = ?, topic = ?, difficulty = ?, catti_type = ?, language_pair = ?, updated_at = ?,
+            visibility = 'private', status = 'draft'
+        WHERE id = ?""",
+        (payload.title.strip(), source_id, payload.source_url or None, payload.topic.strip() or "未分类", payload.difficulty.strip() or "二级", payload.catti_type.strip() or "日译中", payload.language_pair, now(), material_id),
+    )
+    connection.commit()
+    result = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.delete("/api/materials/{material_id}")
+def archive_material(material_id: str) -> dict[str, bool]:
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (material_id, OWNER_ID))
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    # Archiving deliberately preserves revisions, attempts, evaluations and
+    # assets. It simply removes the material from the active library.
+    connection.execute("UPDATE materials SET status = 'archived', visibility = 'private', updated_at = ? WHERE id = ?", (now(), material_id))
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+def validate_translation_links(connection: sqlite3.Connection, payload: TranslationInput) -> None:
+    if not payload.material_id:
+        if payload.revision_id or payload.attempt_id:
+            raise HTTPException(status_code=422, detail="关联原文版本或练习记录时，必须同时选择材料")
+        return
+    material = row(connection, "SELECT id FROM materials WHERE id = ? AND owner_id = ?", (payload.material_id, OWNER_ID))
+    if not material:
+        raise HTTPException(status_code=422, detail="关联材料不存在，或不属于当前账号")
+    if payload.revision_id:
+        revision = row(connection, "SELECT id FROM material_revisions WHERE id = ? AND material_id = ?", (payload.revision_id, payload.material_id))
+        if not revision:
+            raise HTTPException(status_code=422, detail="关联的原文版本不属于该材料")
+    if payload.attempt_id:
+        attempt = row(connection, "SELECT id FROM attempts WHERE id = ? AND material_id = ? AND owner_id = ?", (payload.attempt_id, payload.material_id, OWNER_ID))
+        if not attempt:
+            raise HTTPException(status_code=422, detail="关联的练习记录不属于该材料")
+
+
+@app.get("/api/translations")
+def list_translations() -> list[dict[str, Any]]:
+    connection = connect()
+    result = [translation_payload(connection, item) for item in rows(connection, "SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
+    connection.close()
+    return result
+
+
+@app.post("/api/translations")
+def create_translation(payload: TranslationInput) -> dict[str, Any]:
+    connection = connect()
+    try:
+        validate_translation_links(connection, payload)
+        translation_id = identifier("translation")
+        created = now()
+        tags = [tag.strip() for tag in payload.tags if tag.strip()]
+        connection.execute(
+            """INSERT INTO translation_records
+            (id, owner_id, material_id, revision_id, attempt_id, title, text, category, tags_json, source_label, visibility, status, archived, created_at, updated_at, answer_mode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'private', 'draft', 0, ?, ?, ?)""",
+            (translation_id, OWNER_ID, payload.material_id or None, payload.revision_id or None, payload.attempt_id or None, payload.title.strip(), payload.text.strip(), payload.category.strip() or "未分类", json.dumps(tags, ensure_ascii=False), payload.source_label.strip() or "手动保存译文", created, created, payload.answer_mode),
+        )
+        translation_revision_id = create_translation_revision(connection, translation_id, str(CURRENT_OWNER_ID.get()), payload)
+        connection.execute("UPDATE translation_records SET current_translation_revision_id = ? WHERE id = ?", (translation_revision_id, translation_id))
+        connection.commit()
+        return translation_payload(connection, row(connection, "SELECT * FROM translation_records WHERE id = ?", (translation_id,)) or {})
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.put("/api/translations/{translation_id}")
+def update_translation(translation_id: str, payload: TranslationUpdateInput) -> dict[str, Any]:
+    connection = connect()
+    try:
+        translation = row(connection, "SELECT * FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 0", (translation_id, OWNER_ID))
+        if not translation:
+            raise HTTPException(status_code=404, detail="未找到可编辑的译文")
+        validate_translation_links(connection, payload)
+        tags = [tag.strip() for tag in payload.tags if tag.strip()]
+        translation_revision_id = create_translation_revision(connection, translation_id, translation["owner_id"], payload)
+        connection.execute(
+            """UPDATE translation_records
+            SET material_id = ?, revision_id = ?, attempt_id = ?, title = ?, text = ?, category = ?, tags_json = ?, source_label = ?, updated_at = ?,
+                current_translation_revision_id = ?, answer_mode = ?, visibility = 'private', status = 'draft'
+            WHERE id = ?""",
+            (payload.material_id or None, payload.revision_id or None, payload.attempt_id or None, payload.title.strip(), payload.text.strip(), payload.category.strip() or "未分类", json.dumps(tags, ensure_ascii=False), payload.source_label.strip() or "手动保存译文", now(), translation_revision_id, payload.answer_mode, translation_id),
+        )
+        connection.commit()
+        return translation_payload(connection, row(connection, "SELECT * FROM translation_records WHERE id = ?", (translation_id,)) or {})
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.delete("/api/translations/{translation_id}")
+def archive_translation(translation_id: str) -> dict[str, bool]:
+    connection = connect()
+    translation = row(connection, "SELECT * FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 0", (translation_id, OWNER_ID))
+    if not translation:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到译文")
+    connection.execute("UPDATE translation_records SET archived = 1, visibility = 'private', updated_at = ? WHERE id = ?", (now(), translation_id))
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+@app.post("/api/admin/translations/{translation_id}/publish")
+def publish_translation(translation_id: str, payload: AdminPublicationInput) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    translation = row(connection, "SELECT * FROM translation_records WHERE id = ? AND archived = 0", (translation_id,))
+    if not translation:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到译文")
+    connection.execute("UPDATE translation_records SET visibility = ?, status = ?, updated_at = ? WHERE id = ?", (payload.visibility, payload.status, now(), translation_id))
+    connection.commit()
+    result = translation_payload(connection, row(connection, "SELECT * FROM translation_records WHERE id = ?", (translation_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.post("/api/admin/translations/{translation_id}/unpublish")
+def unpublish_translation(translation_id: str) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    translation = row(connection, "SELECT * FROM translation_records WHERE id = ? AND archived = 0", (translation_id,))
+    if not translation:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到译文")
+    connection.execute("UPDATE translation_records SET visibility = 'private', status = 'draft', updated_at = ? WHERE id = ?", (now(), translation_id))
+    connection.commit()
+    result = translation_payload(connection, row(connection, "SELECT * FROM translation_records WHERE id = ?", (translation_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.post("/api/materials")
+def create_material(payload: MaterialInput) -> dict[str, Any]:
+    return persist_material(payload)
+
+
+@app.post("/api/materials/upload")
+async def upload_material(
+    file: UploadFile = File(...),
+    title: str = Form(...),
+    topic: str = Form("未分类"),
+    source_id: str | None = Form(None),
+    source_url: str | None = Form(None),
+    reference_text: str | None = Form(None),
+    reference_label: str = Form("用户录入参考译文"),
+    language_pair: Literal["ja-zh", "zh-ja"] = Form("ja-zh"),
+    catti_type: str = Form("日译中"),
+) -> dict[str, Any]:
+    filename = file.filename or "material.txt"
+    content = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(content) > MAX_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="单个文件不能超过 20 MB")
+    text, extraction_method = extract_document(filename, content)
+    if not text:
+        raise HTTPException(status_code=422, detail="没有从文件中提取到可用文本；扫描型 PDF 请等待 OCR 功能")
+    payload = MaterialInput(
+        title=title,
+        text=text,
+        source_id=source_id or None,
+        source_url=source_url or None,
+        topic=topic,
+        language_pair=language_pair,
+        catti_type=catti_type,
+        reference_text=reference_text or None,
+        reference_label=reference_label,
+    )
+    material = persist_material(payload, extraction_method, filename, content, file.content_type, "uploaded_file")
+    if Path(filename).suffix.lower() == ".pdf":
+        # Keep the extracted text as the initial reversible import, but prepare
+        # a coordinate-based candidate draft immediately for the calibration UI.
+        try:
+            reprocess_material(material["id"])
+            connection = connect()
+            material = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material["id"],)) or {})
+            connection.close()
+        except HTTPException:
+            # A broken/scanned PDF may still be edited manually; OCR failure is
+            # recorded on its processing task rather than blocking the upload.
+            pass
+    return material
+
+
+def remote_request_headers(url: str) -> dict[str, str]:
+    hostname = (urlparse(url).hostname or "").lower()
+    headers = {
+        "User-Agent": "CATTI-Study-Local/0.1",
+        "Accept": "text/html,text/plain;q=0.9,*/*;q=0.1",
+    }
+    if hostname == "mp.weixin.qq.com" or hostname.endswith(".weixin.qq.com"):
+        headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8",
+            }
+        )
+    return headers
+
+
+def remote_redirect_error(location: str | None) -> HTTPException:
+    parsed = urlparse(location or "")
+    hostname = (parsed.hostname or "").lower()
+    if (
+        hostname == "mp.weixin.qq.com"
+        and parsed.path.rstrip("/").endswith("/mp/wappoc_appmsgcaptcha")
+    ):
+        return HTTPException(
+            status_code=422,
+            detail={
+                "code": "wechat_verification_required",
+                "message": (
+                    "微信要求完成访问验证，服务器无法直接读取这篇文章。"
+                    "请在浏览器中打开文章并完成验证，然后复制文章正文到下方校准区。"
+                ),
+            },
+        )
+    return HTTPException(
+        status_code=422,
+        detail="网页发生跳转，请复制最终页面地址后再导入",
+    )
+
+
+async def fetch_remote_page(
+    url: str,
+    *,
+    allowed_content_types: tuple[str, ...] = ("html", "text"),
+) -> tuple[bytes, str]:
+    parsed = urlparse(url)
+    if not parsed.hostname or parsed.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=422, detail="请输入有效的网页地址")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addresses = await asyncio.wait_for(
+            asyncio.to_thread(resolve_public_addresses, parsed.hostname, port),
+            timeout=DNS_RESOLUTION_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as error:
+        raise HTTPException(status_code=422, detail="网页地址 DNS 解析超时") from error
+    resolver = PinnedResolver(parsed.hostname, addresses)
+    connector = aiohttp.TCPConnector(resolver=resolver, use_dns_cache=False)
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            headers=remote_request_headers(url),
+        ) as client:
+            async with client.get(url, allow_redirects=False) as response:
+                if 300 <= response.status < 400:
+                    raise remote_redirect_error(response.headers.get("location"))
+                if response.status >= 400:
+                    raise HTTPException(
+                        status_code=422, detail=f"网页返回 {response.status}"
+                    )
+                content_type = response.headers.get("content-type", "")
+                if not any(
+                    allowed in content_type.lower()
+                    for allowed in allowed_content_types
+                ):
+                    raise HTTPException(
+                        status_code=415, detail="该地址不是可导入的文本网页"
+                    )
+                declared_size = response.headers.get("content-length")
+                if declared_size and int(declared_size) > MAX_IMPORT_BYTES:
+                    raise HTTPException(
+                        status_code=413, detail="网页内容超过 20 MB，无法导入"
+                    )
+                chunks: list[bytes] = []
+                received = 0
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    received += len(chunk)
+                    if received > MAX_IMPORT_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="网页内容超过 20 MB，无法导入",
+                        )
+                    chunks.append(chunk)
+                return b"".join(chunks), content_type
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=f"无法获取网页：{error}") from error
+
+
+@app.post("/api/materials/import-url/preview")
+async def preview_import_url(payload: UrlImportInput) -> dict[str, Any]:
+    url = validate_remote_url(payload.url)
+    if payload.captured_content:
+        hostname = (urlparse(url).hostname or "").lower()
+        if hostname != "mp.weixin.qq.com" and not hostname.endswith(".weixin.qq.com"):
+            raise HTTPException(
+                status_code=422,
+                detail="复制正文校准目前仅用于微信公众号文章",
+            )
+        captured = extract_wechat_captured_bilingual(payload.captured_content)
+        if captured is None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "wechat_capture_unpaired",
+                    "message": (
+                        "未能从复制内容中识别连续的中日对译段落。"
+                        "请只复制文章标题和正文，并保留原有换行后重试。"
+                    ),
+                },
+            )
+        return {"url": url, **captured}
+    content, _ = await fetch_remote_page(url)
+    extracted = extract_web_content(content, url)
+    if not extracted["source_text"]:
+        raise HTTPException(status_code=422, detail="未能从网页中提取到正文")
+    return {"url": url, **extracted}
+
+
+@app.post("/api/materials/import-url")
+async def import_url(payload: UrlImportInput) -> dict[str, Any]:
+    url = validate_remote_url(payload.url)
+    content = b""
+    content_type = "application/json"
+    if payload.adapter == "wechat_captured_bilingual" and payload.confirmed_pairs:
+        extracted = {
+            "adapter": "wechat_captured_bilingual",
+            "reference_label": "微信公众号双语译文（人工校准）",
+        }
+    else:
+        try:
+            content, content_type = await fetch_remote_page(url)
+            extracted = extract_web_content(content, url)
+        except HTTPException as error:
+            detail = error.detail if isinstance(error.detail, dict) else {}
+            if not (
+                payload.confirmed_pairs
+                and payload.adapter == "wechat_bilingual"
+                and detail.get("code") == "wechat_verification_required"
+            ):
+                raise
+            extracted = {
+                "adapter": "wechat_bilingual",
+                "reference_label": "微信公众号双语译文（人工校准）",
+            }
+    if payload.confirmed_pairs is not None:
+        pairs = [pair for pair in payload.confirmed_pairs if pair.included]
+        if not pairs:
+            raise HTTPException(status_code=422, detail="请至少保留一个网页段落")
+        text = "\n\n".join(pair.source_text.strip() for pair in pairs if pair.source_text.strip())
+        detected_reference = "\n\n".join(
+            pair.reference_text.strip() for pair in pairs if pair.reference_text.strip()
+        )
+        language_pair = payload.language_pair
+        extraction_method = f"{extracted['adapter']}_calibrated"
+    else:
+        text = extracted["source_text"]
+        detected_reference = extracted["reference_text"]
+        language_pair = (
+            extracted["language_pair"]
+            if extracted["adapter"] in {"people_japanese_bilingual", "wechat_bilingual"}
+            else payload.language_pair
+        )
+        extraction_method = extracted["adapter"]
+    if not text:
+        raise HTTPException(status_code=422, detail="未能从网页中提取到正文")
+    reference_text = payload.reference_text or detected_reference or None
+    default_reference_label = "用户录入参考译文"
+    reference_label = (
+        extracted["reference_label"]
+        if detected_reference and payload.reference_label == default_reference_label
+        else payload.reference_label
+    )
+    material = MaterialInput(
+        title=payload.title,
+        text=text,
+        source_id=payload.source_id,
+        source_url=url,
+        topic=payload.topic,
+        language_pair=language_pair,
+        catti_type="中译日" if language_pair == "zh-ja" else "日译中",
+        reference_text=reference_text,
+        reference_label=reference_label,
+        reference_source_url=url if reference_text else None,
+    )
+    filename = "page.html"
+    snapshot_kind = "url_snapshot"
+    if not content:
+        filename = "calibrated-page.json"
+        snapshot_kind = "url_calibration_snapshot"
+        content = json.dumps(
+            {
+                "url": url,
+                "adapter": extracted["adapter"],
+                "language_pair": language_pair,
+                "pairs": [pair.model_dump() for pair in payload.confirmed_pairs or []],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+    return persist_material(
+        material,
+        extraction_method,
+        filename,
+        content,
+        content_type,
+        snapshot_kind,
+    )
+
+
+def run_local_ocr(pdf_path: Path) -> tuple[list[dict[str, Any]], str]:
+    """Fallback for scanned/low-quality PDFs. Models download once on first use."""
+    try:
+        import numpy as np
+        from paddleocr import PaddleOCR
+
+        engine = PaddleOCR(lang="japan")
+        document = fitz.open(pdf_path)
+        blocks: list[dict[str, Any]] = []
+        for page_number, page in enumerate(document, 1):
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            image = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width, pixmap.n)
+            output = list(engine.predict(image))
+            for result in output:
+                payload = result.json if hasattr(result, "json") else result
+                if callable(payload):
+                    payload = payload()
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                for index, text in enumerate(payload.get("rec_texts", []) if isinstance(payload, dict) else []):
+                    if str(text).strip():
+                        blocks.append({"page_number": page_number, "sort_order": index, "x0": None, "y0": None, "x1": None, "y1": None, "page_height": 1, "text": str(text).strip(), "role": "body", "included": True, "confidence": 0.7})
+        if not blocks:
+            raise ValueError("OCR 未返回文本")
+        return blocks, "paddleocr"
+    except Exception as error:
+        return [], f"OCR 不可用：{str(error)[:300]}"
+
+
+def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a reviewable extraction draft from a frozen material asset."""
+    material_id = str(payload.get("material_id") or "")
+    asset_id = str(payload.get("asset_id") or "")
+    owner_id = str(payload.get("owner_id") or CURRENT_OWNER_ID.get() or "")
+    connection = connect()
+    material = row(
+        connection,
+        "SELECT * FROM materials WHERE id = ? AND owner_id = ?",
+        (material_id, owner_id),
+    )
+    asset = row(
+        connection,
+        "SELECT * FROM material_assets WHERE id = ? AND material_id = ? AND owner_id = ?",
+        (asset_id, material_id, owner_id),
+    )
+    if not material or not asset:
+        connection.close()
+        raise ValueError("未找到可重新识别的材料或文件")
+    if Path(asset.get("original_name") or asset["stored_path"]).suffix.lower() != ".pdf":
+        connection.close()
+        raise ValueError("当前仅支持对已上传的 PDF 重新进行版面识别")
+    try:
+        draft_id = processing_identifier("draft")
+        existing_draft = row(
+            connection,
+            """SELECT * FROM extraction_drafts
+            WHERE id = ? AND material_id = ? AND asset_id = ? AND owner_id = ?
+              AND status = 'ready'""",
+            (draft_id, material_id, asset_id, owner_id),
+        )
+        if existing_draft:
+            return {
+                "draft": existing_draft,
+                "blocks": rows(
+                    connection,
+                    """SELECT * FROM extraction_blocks WHERE draft_id = ?
+                    ORDER BY page_number, sort_order""",
+                    (draft_id,),
+                ),
+            }
+        assert_processing_lease()
+        with material_asset_local_path(asset) as asset_path:
+            blocks, quality, mode = classify_blocks(asset_path)
+            note = "已按 PDF 坐标识别正文、标题和候选页眉页脚；请在校准台确认后保存为新版本。"
+            if quality < 0.55:
+                ocr_blocks, ocr_mode = run_local_ocr(asset_path)
+                if ocr_blocks:
+                    blocks, mode, quality = ocr_blocks, ocr_mode, 0.62
+                    note = "原生文本质量不足，已使用本地 OCR；请逐段核对后保存。"
+                else:
+                    note = f"原生文本质量偏低；{ocr_mode}。仍可在校准台手动修正。"
+        assert_processing_lease()
+        begin_fenced_business_write(connection)
+        connection.execute(
+            "INSERT INTO extraction_drafts VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, NULL)",
+            (draft_id, material_id, asset_id, owner_id, mode, quality, note, now()),
+        )
+        for order, block in enumerate(blocks, 1):
+            connection.execute(
+                "INSERT INTO extraction_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    processing_identifier("block", str(order)),
+                    draft_id,
+                    block["page_number"],
+                    order,
+                    block.get("x0"),
+                    block.get("y0"),
+                    block.get("x1"),
+                    block.get("y1"),
+                    block["text"],
+                    block["role"],
+                    1 if block["included"] else 0,
+                    block["confidence"],
+                    now(),
+                ),
+            )
+        connection.commit()
+        return {
+            "draft": row(connection, "SELECT * FROM extraction_drafts WHERE id = ?", (draft_id,)),
+            "blocks": rows(
+                connection,
+                "SELECT * FROM extraction_blocks WHERE draft_id = ? ORDER BY page_number, sort_order",
+                (draft_id,),
+            ),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/materials/{material_id}/reprocess")
+def reprocess_material(material_id: str) -> dict[str, Any]:
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ?", (material_id, OWNER_ID))
+    asset = row(connection, "SELECT * FROM material_assets WHERE material_id = ? AND kind = 'uploaded_file' ORDER BY created_at DESC LIMIT 1", (material_id,))
+    if not material or not asset:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可重新识别的本地文件")
+    if Path(asset.get("original_name") or asset["stored_path"]).suffix.lower() != ".pdf":
+        connection.close()
+        raise HTTPException(status_code=422, detail="当前仅支持对已上传的 PDF 重新进行版面识别")
+    owner_id = str(CURRENT_OWNER_ID.get() or "")
+    task_id = identifier("task")
+    created = now()
+    task_payload = {"material_id": material_id, "asset_id": asset["id"], "owner_id": owner_id}
+    connection.execute(
+        """INSERT INTO processing_tasks
+        (id, owner_id, kind, status, payload_json, result_json, error,
+         created_at, updated_at, attempt_count, max_attempts, next_attempt_at,
+         idempotency_key)
+        VALUES (?, ?, 'pdf_reprocess', 'queued', ?, NULL, NULL, ?, ?, 0, 3, ?, ?)""",
+        (
+            task_id,
+            owner_id,
+            json.dumps(task_payload, ensure_ascii=False),
+            created,
+            created,
+            created,
+            f"pdf-reprocess:{asset['id']}:{created}",
+        ),
+    )
+    connection.commit()
+    if task_mode() == "worker":
+        task = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,))
+        connection.close()
+        return {"queued": True, "task": task}
+    try:
+        connection.execute(
+            """UPDATE processing_tasks SET status = 'running', attempt_count = 1,
+               locked_by = 'inline', lease_expires_at = ?, updated_at = ? WHERE id = ?""",
+            ((datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(), now(), task_id),
+        )
+        connection.commit()
+        connection.close()
+        connection = None
+        response = process_pdf_reprocess(task_payload)
+        connection = connect()
+        connection.execute(
+            """UPDATE processing_tasks SET status = 'completed', result_json = ?, error = NULL,
+               locked_by = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?""",
+            (json.dumps({"draft_id": response["draft"]["id"]}, ensure_ascii=False), now(), task_id),
+        )
+        connection.commit()
+        return response
+    except Exception as error:
+        if connection is None:
+            connection = connect()
+        connection.execute("UPDATE processing_tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", (str(error)[:1000], now(), task_id))
+        connection.commit()
+        raise HTTPException(status_code=422, detail=f"重新识别失败：{error}") from error
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+@app.get("/api/materials/{material_id}/extraction-drafts/{draft_id}")
+def get_extraction_draft(material_id: str, draft_id: str) -> dict[str, Any]:
+    connection = connect()
+    draft = row(connection, "SELECT * FROM extraction_drafts WHERE id = ? AND material_id = ? AND owner_id = ?", (draft_id, material_id, OWNER_ID))
+    if not draft:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到识别草稿")
+    blocks = rows(connection, "SELECT * FROM extraction_blocks WHERE draft_id = ? ORDER BY page_number, sort_order", (draft_id,))
+    connection.close()
+    return {"draft": draft, "blocks": blocks}
+
+
+@app.post("/api/materials/{material_id}/extraction-drafts/{draft_id}/apply")
+def apply_extraction_draft(material_id: str, draft_id: str, payload: ApplyExtractionInput) -> dict[str, Any]:
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ?", (material_id, OWNER_ID))
+    draft = row(connection, "SELECT * FROM extraction_drafts WHERE id = ? AND material_id = ? AND owner_id = ?", (draft_id, material_id, OWNER_ID))
+    if not material or not draft:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料或识别草稿")
+    included = [block for block in sorted(payload.blocks, key=lambda block: (block.page_number, block.sort_order)) if block.included and block.role in {"title", "body"}]
+    text = "\n\n".join(block.text.strip() for block in included if block.text.strip())
+    if not text:
+        connection.close()
+        raise HTTPException(status_code=422, detail="至少保留一个标题或正文块")
+    version = row(connection, "SELECT MAX(version) AS version FROM material_revisions WHERE material_id = ?", (material_id,))
+    revision_id = identifier("revision")
+    connection.execute("INSERT INTO material_revisions VALUES (?, ?, ?, ?, 'layout_calibrated', ?, ?)", (revision_id, material_id, int(version["version"] or 0) + 1, text, payload.reason, now()))
+    connection.execute(
+        """UPDATE materials SET current_revision_id = ?, content_hash = ?, updated_at = ?,
+        visibility = 'private', status = 'draft' WHERE id = ?""",
+        (revision_id, hashlib.sha256(text.encode()).hexdigest(), now(), material_id),
+    )
+    connection.execute("DELETE FROM extraction_blocks WHERE draft_id = ?", (draft_id,))
+    block_ids: list[str] = []
+    for order, block in enumerate(payload.blocks, 1):
+        block_id = block.id or identifier("block")
+        block_ids.append(block_id)
+        connection.execute("INSERT INTO extraction_blocks (id, draft_id, page_number, sort_order, text, role, included, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0.9, ?)", (block_id, draft_id, block.page_number, order, block.text.strip(), block.role, 1 if block.included else 0, now()))
+    replace_segments(connection, material_id, revision_id, OWNER_ID, text, payload.unit, block_ids)
+    connection.execute("UPDATE extraction_drafts SET status = 'applied', applied_revision_id = ? WHERE id = ?", (revision_id, draft_id))
+    connection.commit()
+    result = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
+    connection.close()
+    return result
+
+
+@app.post("/api/materials/{material_id}/revisions")
+def save_revision(material_id: str, payload: RevisionInput) -> dict[str, Any]:
+    connection = connect()
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ?", (material_id, OWNER_ID))
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    version_row = row(connection, "SELECT MAX(version) AS version FROM material_revisions WHERE material_id = ?", (material_id,))
+    revision_id = identifier("revision")
+    connection.execute(
+        "INSERT INTO material_revisions VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (revision_id, material_id, int(version_row["version"] or 0) + 1, payload.text, "manual_correction", payload.reason, now()),
+    )
+    connection.execute(
+        """UPDATE materials SET current_revision_id = ?, content_hash = ?, updated_at = ?,
+        visibility = 'private', status = 'draft' WHERE id = ?""",
+        (revision_id, hashlib.sha256(payload.text.encode()).hexdigest(), now(), material_id),
+    )
+    replace_segments(connection, material_id, revision_id, OWNER_ID, payload.text)
+    connection.commit()
+    result = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
+    connection.close()
+    return result
+
+
+def evaluation_payload(connection: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]:
+    results = rows(connection, "SELECT * FROM model_results WHERE evaluation_run_id = ? ORDER BY created_at", (run["id"],))
+    try:
+        snapshot = json.loads(run.get("snapshot_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        snapshot = {}
+    selected_provider_ids = set(snapshot.get("provider_ids") or [])
+    current_provider_ids = {result["provider_id"] for result in results}
+    historical_results = compatible_completed_results(
+        connection,
+        run,
+        snapshot,
+        selected_provider_ids,
+    )
+    recovered_results = [
+        result
+        for result in historical_results
+        if result["provider_id"] not in current_provider_ids
+    ]
+    results.extend(recovered_results)
+    aggregate = aggregate_results(results)
+    carried_provider_ids = sorted(
+        set(snapshot.get("carried_provider_ids") or [])
+        | {result["provider_id"] for result in recovered_results}
+    )
+    carry_status = snapshot.get("carry_status", "not_requested")
+    if recovered_results and carry_status in {"not_requested", "base_not_found"}:
+        carry_status = "reused_history"
+    return {
+        "run": {
+            "id": run["id"],
+            "attempt_id": run["attempt_id"],
+            "status": aggregate["status"],
+            "created_at": run.get("created_at"),
+            "carried_provider_ids": carried_provider_ids,
+            "carry_status": carry_status,
+        },
+        "results": results,
+        "report": aggregate,
+    }
+
+
+@app.get("/api/materials/{material_id}/practice-state")
+def get_practice_state(material_id: str, translation_id: str | None = None) -> dict[str, Any]:
+    connection = connect()
+    material = accessible_material(connection, material_id)
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    translation_record = None
+    if translation_id:
+        translation_record = row(connection, "SELECT * FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 0 AND material_id = ?", (translation_id, OWNER_ID, material_id))
+        if not translation_record:
+            connection.close()
+            raise HTTPException(status_code=404, detail="未找到该译文库记录，或它未关联当前材料")
+        translation_record = translation_payload(connection, translation_record)
+    revision_id = (translation_record or {}).get("revision_id") or material["current_revision_id"]
+    context_key = f"translation:{translation_id}" if translation_id else "material"
+    draft = row(connection, "SELECT * FROM practice_drafts WHERE owner_id = ? AND material_id = ? AND revision_id = ? AND context_key = ?", (OWNER_ID, material_id, revision_id, context_key))
+    if not draft and translation_record:
+        draft = {
+            "id": None,
+            "owner_id": str(CURRENT_OWNER_ID.get()),
+            "material_id": material_id,
+            "revision_id": revision_id,
+            "answer_mode": translation_record.get("answer_mode") or "full",
+            "text": translation_record.get("text") or "",
+            "segment_translations_json": translation_record.get("segment_translations_json") or "[]",
+            "selected_provider_ids": "[]",
+            "duration_seconds": 0,
+            "timer_seconds": 3600,
+            "context_key": context_key,
+            "translation_record_id": translation_id,
+            "save_sequence": 0,
+            "client_version": None,
+            "updated_at": translation_record.get("updated_at"),
+            "restored_from": "translation_library",
+        }
+    if translation_record and translation_record.get("attempt_id"):
+        latest_run = row(connection, "SELECT * FROM evaluation_runs WHERE attempt_id = ? ORDER BY created_at DESC LIMIT 1", (translation_record["attempt_id"],))
+        run = row(connection, "SELECT * FROM evaluation_runs WHERE attempt_id = ? AND status = 'completed' ORDER BY created_at DESC LIMIT 1", (translation_record["attempt_id"],))
+    else:
+        latest_run = row(connection, """
+            SELECT evaluation_runs.* FROM evaluation_runs
+            JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+            WHERE attempts.owner_id = ? AND attempts.material_id = ? AND attempts.revision_id = ?
+            ORDER BY evaluation_runs.created_at DESC LIMIT 1
+        """, (OWNER_ID, material_id, revision_id))
+        run = row(connection, """
+            SELECT evaluation_runs.* FROM evaluation_runs
+            JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+            WHERE attempts.owner_id = ? AND attempts.material_id = ? AND attempts.revision_id = ?
+              AND evaluation_runs.status = 'completed'
+            ORDER BY evaluation_runs.created_at DESC LIMIT 1
+        """, (OWNER_ID, material_id, revision_id))
+    evaluation = evaluation_payload(connection, run) if run else None
+    latest_evaluation = evaluation_payload(connection, latest_run) if latest_run else None
+    connection.close()
+    return {"draft": draft, "evaluation": evaluation, "latest_run": latest_evaluation, "translation": translation_record, "context_key": context_key, "revision_id": revision_id}
+
+
+@app.put("/api/materials/{material_id}/practice-draft")
+def save_practice_draft(material_id: str, payload: PracticeDraftInput) -> dict[str, Any]:
+    connection = connect()
+    material = accessible_material(connection, material_id)
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    revision_id = material["current_revision_id"]
+    if payload.translation_record_id:
+        translation_record = row(connection, "SELECT id, revision_id FROM translation_records WHERE id = ? AND owner_id = ? AND material_id = ? AND archived = 0", (payload.translation_record_id, OWNER_ID, material_id))
+        if not translation_record:
+            connection.close()
+            raise HTTPException(status_code=422, detail="草稿关联的译文库记录不存在")
+        revision_id = translation_record.get("revision_id") or revision_id
+    expected_context = f"translation:{payload.translation_record_id}" if payload.translation_record_id else "material"
+    if payload.context_key != expected_context:
+        connection.close()
+        raise HTTPException(status_code=422, detail="草稿上下文与译文记录不匹配")
+    expected_segments = {item["id"] for item in rows(connection, "SELECT id FROM segments WHERE revision_id = ?", (revision_id,))}
+    segment_translations = [item.model_dump() for item in payload.segment_translations if item.segment_id in expected_segments]
+    saved_at = now()
+    existing = row(connection, "SELECT * FROM practice_drafts WHERE owner_id = ? AND material_id = ? AND revision_id = ? AND context_key = ?", (OWNER_ID, material_id, revision_id, payload.context_key))
+    if existing and int(existing.get("save_sequence") or 0) > payload.save_sequence:
+        connection.close()
+        return {**existing, "stale_ignored": True}
+    connection.execute(
+        """INSERT INTO practice_drafts
+        (id, owner_id, material_id, revision_id, answer_mode, text, segment_translations_json, selected_provider_ids, duration_seconds, timer_seconds,
+         context_key, translation_record_id, save_sequence, client_version, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, material_id, revision_id, context_key) DO UPDATE SET
+          answer_mode = excluded.answer_mode, text = excluded.text, segment_translations_json = excluded.segment_translations_json,
+          selected_provider_ids = excluded.selected_provider_ids, duration_seconds = excluded.duration_seconds,
+          timer_seconds = excluded.timer_seconds, translation_record_id = excluded.translation_record_id,
+          save_sequence = excluded.save_sequence, client_version = excluded.client_version, updated_at = excluded.updated_at""",
+        (identifier("practice_draft"), OWNER_ID, material_id, revision_id, payload.answer_mode, payload.text, json.dumps(segment_translations, ensure_ascii=False), json.dumps(payload.provider_ids), payload.duration_seconds, payload.timer_seconds,
+         payload.context_key, payload.translation_record_id, payload.save_sequence, payload.client_version, saved_at),
+    )
+    connection.commit()
+    saved = row(connection, "SELECT * FROM practice_drafts WHERE owner_id = ? AND material_id = ? AND revision_id = ? AND context_key = ?", (OWNER_ID, material_id, revision_id, payload.context_key))
+    connection.close()
+    return saved or {}
+
+
+@app.post("/api/providers")
+def create_provider(payload: ProviderInput) -> dict[str, Any]:
+    provider_id = identifier("provider")
+    if not payload.api_key or not payload.api_key.strip():
+        raise HTTPException(status_code=422, detail="真实模型必须填写 API Key；密钥只保存到 Windows 凭据库。")
+    base_url = normalized_provider_base(payload.provider_type, payload.base_url)
+    if not base_url:
+        raise HTTPException(status_code=422, detail="通用 OpenAI-compatible 模型必须填写 Base URL。")
+    secret_ref = put_api_key(provider_id, payload.api_key.strip())
+    connection = connect()
+    connection.execute(
+        "INSERT INTO provider_profiles (id, owner_id, label, provider_type, model, base_url, encrypted_key, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, secret_ref, connection_status) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, 0, 1, ?, ?, ?, ?, ?, ?, 'unverified')",
+        (provider_id, OWNER_ID, payload.label, payload.provider_type, payload.model, base_url, payload.timeout_seconds, payload.thinking_mode, payload.reasoning_effort, payload.api_style, now(), secret_ref),
+    )
+    connection.commit()
+    result = row(connection, "SELECT id, owner_id, label, provider_type, model, base_url, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, connection_status, last_test_at, last_error FROM provider_profiles WHERE id = ?", (provider_id,))
+    connection.close()
+    return result or {}
+
+
+@app.put("/api/providers/{provider_id}")
+def update_provider(provider_id: str, payload: ProviderUpdateInput) -> dict[str, Any]:
+    connection = connect()
+    provider = row(connection, "SELECT * FROM provider_profiles WHERE id = ? AND owner_id = ?", (provider_id, OWNER_ID))
+    if not provider:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到模型配置")
+    base_url = normalized_provider_base(payload.provider_type, payload.base_url)
+    secret_ref = provider.get("secret_ref") or provider_id
+    key_present = provider["key_present"]
+    if payload.api_key and payload.api_key.strip():
+        secret_ref = put_api_key(provider_id, payload.api_key.strip())
+        key_present = 1
+    connection.execute(
+        """UPDATE provider_profiles
+        SET label = ?, provider_type = ?, model = ?, base_url = ?, timeout_seconds = ?, thinking_mode = ?, reasoning_effort = ?, api_style = ?, secret_ref = ?, key_present = ?,
+            connection_status = 'unverified', last_test_at = NULL, last_error = NULL
+        WHERE id = ?""",
+        (payload.label, payload.provider_type, payload.model, base_url, payload.timeout_seconds, payload.thinking_mode, payload.reasoning_effort, payload.api_style, secret_ref, key_present, provider_id),
+    )
+    connection.commit()
+    result = row(connection, "SELECT id, owner_id, label, provider_type, model, base_url, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, connection_status, last_test_at, last_error FROM provider_profiles WHERE id = ?", (provider_id,))
+    connection.close()
+    return result or {}
+
+
+@app.delete("/api/providers/{provider_id}")
+def delete_provider(provider_id: str) -> dict[str, bool]:
+    connection = connect()
+    provider = row(connection, "SELECT id, secret_ref FROM provider_profiles WHERE id = ? AND owner_id = ?", (provider_id, OWNER_ID))
+    if not provider:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到模型配置")
+    connection.execute("DELETE FROM provider_profiles WHERE id = ?", (provider_id,))
+    connection.commit()
+    connection.close()
+    delete_api_key(provider)
+    return {"ok": True}
+
+
+CATEGORY_ALIASES = {
+    "accuracy": "准确性", "准确": "准确性", "准确性": "准确性", "错译": "准确性", "词义": "准确性", "理解": "准确性",
+    "completeness": "完整性", "完整": "完整性", "完整性": "完整性", "漏译": "完整性", "增译": "完整性",
+    "terminology": "术语", "term": "术语", "术语": "术语",
+    "proper noun": "专名", "proper_noun": "专名", "专名": "专名", "专有名词": "专名",
+    "grammar": "语法", "语法": "语法",
+    "expression": "自然度", "表达": "自然度", "自然度": "自然度", "搭配": "自然度",
+    "style": "文体", "文体": "文体", "风格": "文体",
+    "cohesion": "衔接", "衔接": "衔接", "逻辑": "衔接",
+    "consistency": "一致性", "一致性": "一致性",
+}
+
+
+def normalize_category(value: Any) -> tuple[str, str]:
+    raw = str(value or "其他").strip() or "其他"
+    key = unicodedata.normalize("NFKC", raw).strip().lower()
+    return CATEGORY_ALIASES.get(key, "其他"), raw
+
+
+def locate_quote(text: str, quote: str) -> tuple[int | None, int | None]:
+    quote = str(quote or "").strip()
+    if not quote:
+        return None, None
+    index = text.find(quote)
+    return (index, index + len(quote)) if index >= 0 else (None, None)
+
+
+def quoted_candidates(value: Any) -> list[str]:
+    text = str(value or "")
+    candidates: list[str] = []
+    for pattern in (r"[‘“「『]([^’”」』]+)[’”」』]", r"'([^'\n]+)'", r'"([^"\n]+)"'):
+        for match in re.finditer(pattern, text):
+            candidate = match.group(1).strip()
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+    return candidates
+
+
+def recover_issue_quotes(issue: dict[str, Any], source: str, target: str) -> None:
+    context = f"{issue.get('reason', '')}\n{issue.get('suggestion', '')}"
+    candidates = quoted_candidates(context)
+
+    def labeled_candidate(labels: tuple[str, ...], text: str) -> str:
+        for candidate in candidates:
+            candidate_at = context.find(candidate)
+            prefix = context[max(0, candidate_at - 18):candidate_at]
+            if any(label in prefix for label in labels) and candidate in text:
+                return candidate
+        return ""
+
+    source_quote = str(issue.get("source_quote") or "").strip()
+    target_quote = str(issue.get("target_quote") or "").strip()
+    if not source_quote or locate_quote(source, source_quote)[0] is None:
+        recovered = labeled_candidate(("原文", "中文原文", "日文原文"), source)
+        if not recovered:
+            recovered = next(
+                (candidate for candidate in candidates if candidate in source and candidate not in target),
+                "",
+            )
+        if recovered:
+            issue["source_quote"] = recovered
+    if not target_quote or locate_quote(target, target_quote)[0] is None:
+        recovered = labeled_candidate(("考生译文", "个人译文", "译文"), target)
+        if not recovered:
+            recovered = next(
+                (candidate for candidate in candidates if candidate in target and candidate not in source),
+                "",
+            )
+        if recovered:
+            issue["target_quote"] = recovered
+
+
+def enrich_issue_locations(issues: list[dict[str, Any]], source: str, target: str, segments: list[dict[str, Any]] | None = None, answers: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    segments = segments or []
+    answers = answers or {}
+    source_offsets = {item["id"]: source.find(item["text"]) for item in segments}
+    target_offsets: dict[str, int] = {}
+    cursor = 0
+    for item in segments:
+        answer = answers.get(item["id"], "")
+        target_offsets[item["id"]] = cursor
+        cursor += len(answer) + 2
+    for issue in issues:
+        recover_issue_quotes(issue, source, target)
+        category, raw_category = normalize_category(issue.get("raw_category") or issue.get("category"))
+        issue["category"] = category
+        issue["raw_category"] = raw_category
+        segment_id = issue.get("segment_id")
+        source_start = source_end = target_start = target_end = None
+        if segment_id and segment_id in source_offsets:
+            segment = next((item for item in segments if item["id"] == segment_id), None)
+            local_source = locate_quote(segment["text"] if segment else "", issue.get("source_quote", ""))
+            if local_source[0] is not None and source_offsets[segment_id] >= 0:
+                source_start, source_end = source_offsets[segment_id] + local_source[0], source_offsets[segment_id] + local_source[1]
+            local_target = locate_quote(answers.get(segment_id, ""), issue.get("target_quote", ""))
+            if local_target[0] is not None:
+                target_start, target_end = target_offsets.get(segment_id, 0) + local_target[0], target_offsets.get(segment_id, 0) + local_target[1]
+        if source_start is None:
+            source_start, source_end = locate_quote(source, issue.get("source_quote", ""))
+        if target_start is None:
+            target_start, target_end = locate_quote(target, issue.get("target_quote", ""))
+        located_count = int(source_start is not None) + int(target_start is not None)
+        issue.update({
+            "source_start": source_start, "source_end": source_end,
+            "target_start": target_start, "target_end": target_end,
+            "location_status": "located" if located_count == 2 else "partial" if located_count == 1 else "unlocated",
+        })
+    return issues
+
+
+def normalize_result(data: Any) -> dict[str, Any]:
+    if isinstance(data, BaseModel):
+        data = data.model_dump()
+    if not isinstance(data, dict):
+        raise ValueError("模型未返回对象")
+    dimensions = data.get("dimensions", {})
+    issues = data.get("issues", [])
+    if not isinstance(dimensions, dict) or not isinstance(issues, list):
+        raise ValueError("模型结果字段不完整")
+    severity_values = {"critical", "major", "minor", "uncertain"}
+    clean_issues = []
+    for item in issues:
+        if not isinstance(item, dict):
+            continue
+        severity = item.get("severity", "uncertain")
+        category, raw_category = normalize_category(item.get("category", "其他"))
+        clean_issues.append({
+            "severity": severity if severity in severity_values else "uncertain",
+            "category": category,
+            "raw_category": raw_category,
+            "source_quote": str(item.get("source_quote", "")),
+            "target_quote": str(item.get("target_quote", "")),
+            "reason": str(item.get("reason", "")),
+            "suggestion": str(item.get("suggestion", "")),
+            "confidence": max(0.0, min(1.0, float(item.get("confidence", 0.5)))),
+            "segment_id": str(item.get("segment_id")) if item.get("segment_id") else None,
+            "source_start": None,
+            "source_end": None,
+            "target_start": None,
+            "target_end": None,
+            "location_status": "unlocated",
+        })
+    scores = {key: max(0, min(100, float(dimensions.get(key, 0)))) for key in ["accuracy", "completeness", "expression", "style", "terminology"]}
+    total = data.get("total_score")
+    if not isinstance(total, (int, float)):
+        total = scores["accuracy"] * 0.35 + scores["completeness"] * 0.2 + scores["expression"] * 0.25 + scores["style"] * 0.1 + scores["terminology"] * 0.1
+    return {"total_score": max(0, min(100, float(total))), "dimensions": scores, "issues": clean_issues, "strengths": [str(value) for value in data.get("strengths", [])], "summary": str(data.get("summary", ""))}
+
+
+def parse_model_json(content: str) -> dict[str, Any]:
+    cleaned = str(content or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, count=1, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned, count=1)
+    start = cleaned.find("{")
+    if start < 0:
+        raise ValueError("模型返回内容中没有 JSON 对象")
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+    except json.JSONDecodeError as error:
+        raise ValueError(f"模型返回的 JSON 无法解析：第 {error.lineno} 行第 {error.colno} 列") from error
+    if not isinstance(parsed, dict):
+        raise ValueError("模型返回的 JSON 顶层必须是对象")
+    return parsed
+
+
+def normalized_provider_base(provider_type: str, configured_base: str | None) -> str:
+    defaults = {"openai": "https://api.openai.com/v1", "deepseek": "https://api.deepseek.com"}
+    base_url = (configured_base or defaults.get(provider_type) or "").rstrip("/")
+    if provider_type == "deepseek" and base_url.endswith("/v1"):
+        # DeepSeek's native endpoint is /chat/completions under its root base.
+        # Accept an old /v1 entry but normalize it to the documented base.
+        base_url = base_url[:-3]
+    if not base_url:
+        raise HTTPException(status_code=422, detail="通用 OpenAI-compatible 模型必须填写 Base URL")
+    return base_url
+
+
+def provider_base_url(provider: dict[str, Any]) -> str:
+    return normalized_provider_base(provider.get("provider_type", "openai_compatible"), provider.get("base_url"))
+
+
+def readable_model_error(error: Exception, timeout_seconds: int | None = None) -> str:
+    """Turn transport/JSON failures into stable learner-facing diagnostics."""
+    if isinstance(error, httpx.TimeoutException):
+        seconds = timeout_seconds or 0
+        return f"请求超时（{seconds} 秒）" if seconds else "请求超时"
+    if isinstance(error, httpx.ConnectError):
+        return "无法连接模型服务，请检查 Base URL、网络或代理设置"
+    if isinstance(error, json.JSONDecodeError):
+        return f"模型返回的内容不是有效 JSON（第 {error.lineno} 行第 {error.colno} 列）"
+    message = str(error).strip()
+    return message[:700] if message else error.__class__.__name__
+
+
+def is_reasoning_exhaustion(error: Exception) -> bool:
+    message = str(error).lower()
+    return "finish_reason=length" in message and "reasoning_content" in message
+
+
+def build_review_body(language_pair: str, prompt: str, source: str, target: str, reference: str) -> str:
+    if language_pair == "zh-ja":
+        source_label, target_label = "中文原文", "日语考生译文"
+    else:
+        source_label, target_label = "日文原文", "中文考生译文"
+    return f"{prompt}\n\n【不可省略的定位字段约束】\n{REVIEW_OUTPUT_CONTRACT}\n\n【{source_label}】\n{source}\n\n【{target_label}】\n{target}\n\n【参考译文】\n{reference or '未提供'}"
+
+
+def build_reference_body(language_pair: str, prompt: str, source: str, user_translation: str) -> str:
+    source_label = "中文原文" if language_pair == "zh-ja" else "日文原文"
+    target_label = "日语" if language_pair == "zh-ja" else "中文"
+    context = f"\n\n【用户当前{target_label}译文，仅作参考】\n{user_translation}" if user_translation.strip() else ""
+    return f"{prompt}\n\n【{source_label}】\n{source}{context}"
+
+
+async def raw_chat_completion(provider: dict[str, Any], api_key: str, messages: list[dict[str, str]], max_tokens: int = 3000, json_mode: bool = False) -> str:
+    base_url = provider_base_url(provider)
+    if not base_url:
+        raise ValueError("该模型未配置 Base URL")
+    thinking_mode = provider.get("thinking_mode") or "disabled"
+    reasoning_effort = provider.get("reasoning_effort") or "standard"
+    api_style = provider.get("api_style") or "auto"
+    if api_style == "auto":
+        api_style = "responses" if provider.get("provider_type") == "openai" else "chat_completions"
+    if api_style == "responses":
+        instructions = "\n\n".join(item["content"] for item in messages if item.get("role") == "system")
+        input_messages = [{"role": item.get("role", "user"), "content": item.get("content", "")} for item in messages if item.get("role") != "system"]
+        response_payload: dict[str, Any] = {"model": provider["model"], "input": input_messages, "max_output_tokens": max_tokens, "store": False}
+        if instructions:
+            response_payload["instructions"] = instructions
+        if reasoning_effort != "standard":
+            response_payload["reasoning"] = {"effort": reasoning_effort}
+        if json_mode:
+            response_payload["text"] = {"format": {"type": "json_object"}}
+        async with httpx.AsyncClient(timeout=provider["timeout_seconds"]) as client:
+            response = await client.post(f"{base_url}/responses", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=response_payload)
+            if response.is_error:
+                detail = response.text[:1200].strip()
+                raise ValueError(f"Responses API HTTP {response.status_code}：{detail or response.reason_phrase}")
+            result = response.json()
+        content = result.get("output_text")
+        if not content:
+            content = "".join(
+                str(part.get("text", ""))
+                for item in result.get("output", []) if isinstance(item, dict) and item.get("type") == "message"
+                for part in item.get("content", []) if isinstance(part, dict) and part.get("type") == "output_text"
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"Responses API 未返回可用文本（status={result.get('status', 'unknown')}）")
+        return content
+    payload: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens}
+    if provider.get("provider_type") == "deepseek":
+        # DeepSeek V4 exposes this as OpenAI-compatible `thinking` plus an
+        # optional `reasoning_effort`. Keep disabled as the default because a
+        # structured review must have room for a final JSON response.
+        if thinking_mode != "auto":
+            payload["thinking"] = {"type": thinking_mode}
+        if thinking_mode == "enabled" and reasoning_effort != "standard":
+            payload["reasoning_effort"] = reasoning_effort
+        if thinking_mode != "enabled":
+            payload["temperature"] = 0.2
+    else:
+        payload["temperature"] = 0.2
+        if reasoning_effort != "standard":
+            payload["reasoning_effort"] = reasoning_effort
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    async with httpx.AsyncClient(timeout=provider["timeout_seconds"]) as client:
+        response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=payload)
+        if response.is_error:
+            detail = response.text[:1200].strip()
+            raise ValueError(f"HTTP {response.status_code}：{detail or response.reason_phrase}")
+        response_payload = response.json()
+        choice = (response_payload.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content)
+    if not isinstance(content, str) or not content.strip():
+        finish_reason = choice.get("finish_reason", "unknown")
+        raise ValueError(f"模型未返回可用文本（finish_reason={finish_reason}，响应包含字段：{', '.join(message.keys()) or '无'}）")
+    return content
+
+
+@app.post("/api/providers/{provider_id}/test")
+async def test_provider(provider_id: str) -> dict[str, Any]:
+    connection = connect()
+    provider = row(connection, "SELECT * FROM provider_profiles WHERE id = ? AND owner_id = ?", (provider_id, OWNER_ID))
+    connection.close()
+    if not provider or provider["is_demo"]:
+        raise HTTPException(status_code=404, detail="未找到可测试的真实模型配置")
+    api_key = get_api_key(provider)
+    if not api_key:
+        raise HTTPException(status_code=422, detail="未能从 Windows 凭据库读取此模型的 API Key，请重新保存配置。")
+    tested_at = now()
+    try:
+        await raw_chat_completion(provider, api_key, [{"role": "system", "content": "你是连接测试助手。"}, {"role": "user", "content": "只回复 OK"}], max_tokens=128)
+    except Exception as error:
+        message = f"连接失败：{readable_model_error(error, provider.get('timeout_seconds'))}"
+        connection = connect()
+        connection.execute("UPDATE provider_profiles SET connection_status = 'failed', last_test_at = ?, last_error = ? WHERE id = ?", (tested_at, message, provider_id))
+        connection.commit()
+        connection.close()
+        raise HTTPException(status_code=422, detail=message) from error
+    connection = connect()
+    connection.execute("UPDATE provider_profiles SET connection_status = 'verified', last_test_at = ?, last_error = NULL WHERE id = ?", (tested_at, provider_id))
+    connection.commit()
+    result = row(connection, "SELECT id, label, provider_type, model, base_url, key_present, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, connection_status, last_test_at, last_error FROM provider_profiles WHERE id = ?", (provider_id,))
+    connection.close()
+    return result or {}
+
+
+@app.post("/api/prompts")
+def create_prompt(payload: PromptInput) -> dict[str, Any]:
+    connection = connect()
+    prompt_id = identifier("prompt")
+    created = now()
+    if payload.parent_id and not row(connection, "SELECT id FROM prompt_templates WHERE id = ? AND (owner_id = ? OR (scope = 'official' AND status = 'current'))", (payload.parent_id, OWNER_ID)):
+        connection.close()
+        raise HTTPException(status_code=422, detail="要复制的提示词不存在")
+    if payload.is_default:
+        connection.execute("UPDATE prompt_templates SET is_default = 0 WHERE owner_id = ? AND scope = 'custom' AND purpose = ? AND language_pair = ?", (OWNER_ID, payload.purpose, payload.language_pair))
+    connection.execute(
+        """INSERT INTO prompt_templates
+        (id, owner_id, name, version, body, is_system, created_at, purpose, parent_id, is_default, updated_at,
+         scope, language_pair, status, supersedes_id)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'custom', ?, 'current', NULL)""",
+        (prompt_id, OWNER_ID, payload.name.strip(), payload.version.strip(), payload.body.strip(), created, payload.purpose, payload.parent_id, 1 if payload.is_default else 0, created, payload.language_pair),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM prompt_templates WHERE id = ?", (prompt_id,))
+    connection.close()
+    return result or {}
+
+
+@app.post("/api/prompts/{prompt_id}/copy")
+def copy_prompt(prompt_id: str) -> dict[str, Any]:
+    connection = connect()
+    original = row(connection, "SELECT * FROM prompt_templates WHERE id = ? AND (owner_id = ? OR (scope = 'official' AND status = 'current'))", (prompt_id, OWNER_ID))
+    if not original:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到提示词")
+    copied_id = identifier("prompt")
+    created = now()
+    connection.execute(
+        """INSERT INTO prompt_templates
+        (id, owner_id, name, version, body, is_system, created_at, purpose, parent_id, is_default, updated_at,
+         scope, language_pair, status, supersedes_id)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, 'custom', ?, 'current', NULL)""",
+        (copied_id, OWNER_ID, f"{original['name']}（自定义）", f"{original['version']}-custom", original["body"], created, original.get("purpose") or "review", original["id"], created, original.get("language_pair") or "any"),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM prompt_templates WHERE id = ?", (copied_id,))
+    connection.close()
+    return result or {}
+
+
+@app.put("/api/prompts/{prompt_id}")
+def update_prompt(prompt_id: str, payload: PromptInput, request: Request) -> dict[str, Any]:
+    connection = connect()
+    prompt = row(connection, "SELECT * FROM prompt_templates WHERE id = ? AND (owner_id = ? OR scope = 'official')", (prompt_id, OWNER_ID))
+    if not prompt:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到提示词")
+    if prompt.get("scope") == "official" or prompt.get("is_system"):
+        reason = (payload.reason or "").strip()
+        if not reason:
+            connection.close()
+            raise HTTPException(status_code=422, detail="更新官方提示词必须提供操作原因")
+        connection.close()
+        require_admin()
+        connection = connect()
+        try:
+            created = now()
+            next_id = identifier("official_prompt")
+            connection.execute("UPDATE prompt_templates SET status = 'history', is_default = 0, updated_at = ? WHERE scope = 'official' AND purpose = ? AND language_pair = ? AND status = 'current'", (created, payload.purpose, payload.language_pair))
+            connection.execute(
+                """INSERT INTO prompt_templates
+                (id, owner_id, name, version, body, is_system, created_at, purpose, parent_id, is_default, updated_at,
+                 scope, language_pair, status, supersedes_id)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 1, ?, 'official', ?, 'current', ?)""",
+                (next_id, DEFAULT_OWNER_ID, payload.name.strip(), payload.version.strip(), payload.body.strip(), created, payload.purpose, prompt_id, created, payload.language_pair, prompt_id),
+            )
+            result = row(connection, "SELECT * FROM prompt_templates WHERE id = ?", (next_id,))
+            audit_log(
+                connection,
+                "prompt.official_updated",
+                "prompt_template",
+                next_id,
+                reason,
+                before=prompt,
+                after=result,
+                request_id=request_id_for(request),
+            )
+            connection.commit()
+            return result or {}
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+    if payload.is_default:
+        connection.execute("UPDATE prompt_templates SET is_default = 0 WHERE owner_id = ? AND scope = 'custom' AND purpose = ? AND language_pair = ?", (OWNER_ID, payload.purpose, payload.language_pair))
+    connection.execute(
+        """UPDATE prompt_templates SET name = ?, version = ?, body = ?, purpose = ?, language_pair = ?, parent_id = ?, is_default = ?, updated_at = ? WHERE id = ?""",
+        (payload.name.strip(), payload.version.strip(), payload.body.strip(), payload.purpose, payload.language_pair, payload.parent_id, 1 if payload.is_default else 0, now(), prompt_id),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM prompt_templates WHERE id = ?", (prompt_id,))
+    connection.close()
+    return result or {}
+
+
+@app.post("/api/prompts/{prompt_id}/default")
+def set_default_prompt(prompt_id: str) -> dict[str, Any]:
+    connection = connect()
+    prompt = row(connection, "SELECT * FROM prompt_templates WHERE id = ? AND (owner_id = ? OR (scope = 'official' AND status = 'current'))", (prompt_id, OWNER_ID))
+    if not prompt:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到提示词")
+    if prompt.get("scope") == "official":
+        purpose = prompt.get("purpose") or "review"
+        language_pair = prompt.get("language_pair") or "any"
+        if language_pair == "any":
+            connection.execute(
+                "UPDATE prompt_templates SET is_default = 0 WHERE owner_id = ? AND scope = 'custom' AND purpose = ? AND language_pair = 'any'",
+                (OWNER_ID, purpose),
+            )
+        else:
+            connection.execute(
+                "UPDATE prompt_templates SET is_default = 0 WHERE owner_id = ? AND scope = 'custom' AND purpose = ? AND language_pair IN (?, 'any')",
+                (OWNER_ID, purpose, language_pair),
+            )
+        connection.commit()
+        connection.close()
+        return prompt
+    connection.execute("UPDATE prompt_templates SET is_default = 0 WHERE owner_id = ? AND scope = 'custom' AND purpose = ? AND language_pair = ?", (OWNER_ID, prompt.get("purpose") or "review", prompt.get("language_pair") or "any"))
+    connection.execute("UPDATE prompt_templates SET is_default = 1, updated_at = ? WHERE id = ?", (now(), prompt_id))
+    connection.commit()
+    result = row(connection, "SELECT * FROM prompt_templates WHERE id = ?", (prompt_id,))
+    connection.close()
+    return result or {}
+
+
+@app.delete("/api/prompts/{prompt_id}")
+def delete_prompt(prompt_id: str) -> dict[str, bool]:
+    connection = connect()
+    prompt = row(connection, "SELECT * FROM prompt_templates WHERE id = ? AND owner_id = ?", (prompt_id, OWNER_ID))
+    if not prompt:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到提示词")
+    if prompt.get("is_system"):
+        connection.close()
+        raise HTTPException(status_code=403, detail="官方提示词不可删除")
+    connection.execute("DELETE FROM prompt_templates WHERE id = ?", (prompt_id,))
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+def reference_quality_checks(source: str, translation: str) -> tuple[dict[str, Any], list[str]]:
+    source_numbers = re.findall(r"\d+(?:[.,]\d+)?", source)
+    target_numbers = re.findall(r"\d+(?:[.,]\d+)?", translation)
+    source_paragraphs = split_into_segments(source, "paragraph")
+    target_paragraphs = split_into_segments(translation, "paragraph")
+    checks = {
+        "paragraph_coverage": len(source_paragraphs) == len(target_paragraphs),
+        "numbers": source_numbers == target_numbers,
+        "proper_nouns": "manual_review",
+        "negation": "manual_review",
+        "quotes": abs(sum(source.count(mark) for mark in "「」『』") - sum(translation.count(mark) for mark in "“”‘’")) <= 2,
+    }
+    warnings = []
+    if not checks["paragraph_coverage"]:
+        warnings.append(f"原文 {len(source_paragraphs)} 段，译文 {len(target_paragraphs)} 段，请检查段落覆盖。")
+    if not checks["numbers"]:
+        warnings.append("数字与原文不完全一致，请人工核对。")
+    if not checks["quotes"]:
+        warnings.append("引号数量差异较大，请检查引语是否完整。")
+    return checks, warnings
+
+
+async def call_reference_provider(provider: dict[str, Any], prompt: str, source: str, user_translation: str, language_pair: str) -> dict[str, Any]:
+    api_key = get_api_key(provider)
+    if not api_key:
+        return {"error": "无法读取 API Key"}
+    messages = [
+        {"role": "system", "content": "只输出 JSON，不要输出 Markdown 或思考过程。"},
+        {"role": "user", "content": build_reference_body(language_pair, prompt, source, user_translation)},
+    ]
+    try:
+        try:
+            content = await raw_chat_completion(provider, api_key, messages, max_tokens=8192, json_mode=True)
+        except Exception as error:
+            if not is_reasoning_exhaustion(error):
+                raise
+            content = await raw_chat_completion(
+                {**provider, "thinking_mode": "disabled"},
+                api_key,
+                messages,
+                max_tokens=8192,
+                json_mode=True,
+            )
+        try:
+            data = parse_model_json(content)
+        except ValueError:
+            retry_messages = [
+                {"role": "system", "content": "上次输出不符合 JSON 格式。只输出一个完整 JSON 对象，不要代码围栏、解释或思考过程。"},
+                messages[1],
+            ]
+            repaired = await raw_chat_completion(
+                {**provider, "thinking_mode": "disabled"},
+                api_key,
+                retry_messages,
+                max_tokens=8192,
+                json_mode=True,
+            )
+            data = parse_model_json(repaired)
+        translation = str(data.get("translation") or "").strip()
+        if not translation:
+            raise ValueError("模型没有返回 translation 字段")
+        checks, local_warnings = reference_quality_checks(source, translation)
+        warnings = [str(item) for item in data.get("warnings", []) if str(item).strip()] + local_warnings
+        return {"text": translation, "warnings": warnings, "checks": {**(data.get("checks") if isinstance(data.get("checks"), dict) else {}), **checks}}
+    except Exception as error:
+        return {"error": readable_model_error(error, provider.get("timeout_seconds"))}
+
+
+@app.post("/api/reference-generations")
+async def create_reference_generation(payload: ReferenceGenerationInput) -> dict[str, Any]:
+    connection = connect()
+    material = accessible_material(connection, payload.material_id)
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    revision = row(connection, "SELECT * FROM material_revisions WHERE id = ?", (material["current_revision_id"],))
+    prompt = prompt_for_operation(connection, "reference_translation", material["language_pair"], payload.prompt_id)
+    providers = rows(connection, f"SELECT * FROM provider_profiles WHERE id IN ({','.join('?' for _ in payload.provider_ids)}) AND owner_id = ? AND enabled = 1 AND connection_status = 'verified'", tuple(payload.provider_ids) + (OWNER_ID,))
+    if not prompt or not providers:
+        connection.close()
+        raise HTTPException(status_code=422, detail="请选择参考译文提示词和至少一个已测试模型")
+    run_id = identifier("reference_run")
+    created = now()
+    user_translation = payload.user_translation if payload.input_mode == "use_current_translation" else ""
+    connection.execute(
+        """INSERT INTO reference_generation_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)""",
+        (run_id, OWNER_ID, material["id"], revision["id"], prompt["id"], prompt["body"], payload.input_mode, json.dumps(payload.provider_ids), user_translation or None, created),
+    )
+    connection.commit()
+    connection.close()
+    outputs = await asyncio.gather(*[call_reference_provider(provider, prompt["body"], revision["text"], user_translation, material["language_pair"]) for provider in providers])
+    connection = connect()
+    stored = []
+    for provider, output in zip(providers, outputs):
+        result_id = identifier("reference_result")
+        if output.get("error"):
+            record = {"id": result_id, "run_id": run_id, "provider_id": provider["id"], "provider_label": provider["label"], "model_name": provider["model"], "status": "failed", "text": None, "warnings_json": "[]", "checks_json": "{}", "is_synthesis": 0, "verification_status": "unverified", "error": output["error"], "created_at": now()}
+        else:
+            record = {"id": result_id, "run_id": run_id, "provider_id": provider["id"], "provider_label": provider["label"], "model_name": provider["model"], "status": "completed", "text": output["text"], "warnings_json": json.dumps(output["warnings"], ensure_ascii=False), "checks_json": json.dumps(output["checks"], ensure_ascii=False), "is_synthesis": 0, "verification_status": "unverified", "error": None, "created_at": now()}
+        connection.execute("INSERT INTO reference_generation_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(record.values()))
+        stored.append({**record, "segments": align_reference_segments(connection, revision["id"], record.get("text") or "")})
+    completed_versions = [item for item in stored if item["status"] == "completed" and item.get("text")]
+    if payload.synthesize and len(completed_versions) >= 2:
+        candidates = "\n\n".join(f"【{item['provider_label']} 版本】\n{item['text']}" for item in completed_versions)
+        synthesis_prompt = f"{prompt['body']}\n\n请比较以下独立候选译文，重新核对原文后生成一份综合参考译文。不得因多数模型一致就忽略原文证据。\n\n{candidates}"
+        synthesis_output = await call_reference_provider(providers[0], synthesis_prompt, revision["text"], "", material["language_pair"])
+        synthesis_id = identifier("reference_result")
+        if synthesis_output.get("error"):
+            synthesis_record = {"id": synthesis_id, "run_id": run_id, "provider_id": providers[0]["id"], "provider_label": "多模型综合", "model_name": providers[0]["model"], "status": "failed", "text": None, "warnings_json": "[]", "checks_json": "{}", "is_synthesis": 1, "verification_status": "unverified", "error": synthesis_output["error"], "created_at": now()}
+        else:
+            synthesis_record = {"id": synthesis_id, "run_id": run_id, "provider_id": providers[0]["id"], "provider_label": "多模型综合", "model_name": providers[0]["model"], "status": "completed", "text": synthesis_output["text"], "warnings_json": json.dumps(synthesis_output["warnings"], ensure_ascii=False), "checks_json": json.dumps(synthesis_output["checks"], ensure_ascii=False), "is_synthesis": 1, "verification_status": "unverified", "error": None, "created_at": now()}
+        connection.execute("INSERT INTO reference_generation_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(synthesis_record.values()))
+        stored.append({**synthesis_record, "segments": align_reference_segments(connection, revision["id"], synthesis_record.get("text") or "")})
+    connection.execute("UPDATE reference_generation_runs SET status = ? WHERE id = ?", ("completed" if any(item["status"] == "completed" for item in stored) else "failed", run_id))
+    connection.commit()
+    connection.close()
+    return {"run_id": run_id, "results": stored, "synthesis_requested": payload.synthesize, "note": "AI 参考译文必须人工确认，系统不会将其自动标记为已核验。"}
+
+
+@app.post("/api/reference-generations/results/{result_id}/confirm")
+def confirm_reference_generation(result_id: str) -> dict[str, Any]:
+    connection = connect()
+    result = row(connection, """SELECT reference_generation_results.*, reference_generation_runs.material_id, reference_generation_runs.owner_id,
+        reference_generation_runs.revision_id
+        FROM reference_generation_results JOIN reference_generation_runs ON reference_generation_runs.id = reference_generation_results.run_id
+        WHERE reference_generation_results.id = ? AND reference_generation_runs.owner_id = ?""", (result_id, OWNER_ID))
+    if not result or result.get("status") != "completed":
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可确认的 AI 参考译文")
+    connection.execute("UPDATE reference_generation_results SET verification_status = 'verified' WHERE id = ?", (result_id,))
+    reference_id = identifier("reference")
+    reference_revision_id = identifier("reference_revision")
+    created = now()
+    connection.execute(
+        """INSERT INTO reference_translations
+        (id, material_id, text, source_label, source_url, verification_status, created_at, owner_id, kind, generation_result_id,
+         revision_id, current_reference_revision_id, visibility, status, archived, updated_at)
+        VALUES (?, ?, ?, ?, NULL, 'verified', ?, ?, 'ai_confirmed', ?, ?, ?, 'private', 'draft', 0, ?)""",
+        (reference_id, result["material_id"], result["text"], f"AI 参考译文（{result['provider_label']}，已人工确认）", created, OWNER_ID, result_id, result["revision_id"], reference_revision_id, created),
+    )
+    connection.execute(
+        "INSERT INTO reference_translation_revisions VALUES (?, ?, ?, 1, ?, ?, '确认 AI 参考译文', ?)",
+        (reference_revision_id, reference_id, OWNER_ID, result["text"], json.dumps(align_reference_segments(connection, result["revision_id"], result["text"]), ensure_ascii=False), created),
+    )
+    connection.commit()
+    confirmed = row(connection, "SELECT * FROM reference_translations WHERE id = ?", (reference_id,))
+    payload = reference_payload(connection, confirmed or {}) if confirmed else {}
+    connection.close()
+    return payload
+
+
+@app.get("/api/materials/{material_id}/references")
+def list_material_references(material_id: str) -> dict[str, Any]:
+    connection = connect()
+    material = accessible_material(connection, material_id)
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    if material["owner_id"] == str(CURRENT_OWNER_ID.get()):
+        reference_rows = rows(connection, "SELECT * FROM reference_translations WHERE material_id = ? AND revision_id = ? AND archived = 0 ORDER BY updated_at DESC", (material_id, material["current_revision_id"]))
+    else:
+        reference_rows = rows(connection, """SELECT * FROM reference_translations
+            WHERE material_id = ? AND revision_id = ? AND archived = 0 AND verification_status = 'verified'
+              AND visibility = 'public' AND status = 'published' ORDER BY updated_at DESC""", (material_id, material["current_revision_id"]))
+    generated = rows(connection, """SELECT reference_generation_results.*, reference_generation_runs.input_mode,
+            reference_generation_runs.revision_id
+        FROM reference_generation_results JOIN reference_generation_runs ON reference_generation_runs.id = reference_generation_results.run_id
+        WHERE reference_generation_runs.owner_id = ? AND reference_generation_runs.material_id = ?
+          AND reference_generation_runs.revision_id = ? AND reference_generation_results.verification_status != 'verified'
+        ORDER BY reference_generation_results.created_at DESC""",
+        (OWNER_ID, material_id, material["current_revision_id"]))
+    for item in generated:
+        item["segments"] = align_reference_segments(connection, material["current_revision_id"], item.get("text") or "")
+    result = {"references": [reference_payload(connection, item) for item in reference_rows], "generation_results": generated}
+    connection.close()
+    return result
+
+
+@app.put("/api/references/{reference_id}")
+def update_reference_translation(reference_id: str, payload: ReferenceUpdateInput) -> dict[str, Any]:
+    connection = connect()
+    reference = row(connection, "SELECT * FROM reference_translations WHERE id = ? AND owner_id = ? AND archived = 0", (reference_id, OWNER_ID))
+    if not reference:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到可编辑的参考译文")
+    version = connection.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM reference_translation_revisions WHERE reference_id = ?", (reference_id,)).fetchone()[0]
+    revision_id = identifier("reference_revision")
+    created = now()
+    segments = align_reference_segments(connection, reference.get("revision_id") or "", payload.text)
+    connection.execute(
+        "INSERT INTO reference_translation_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (revision_id, reference_id, OWNER_ID, version, payload.text.strip(), json.dumps(segments, ensure_ascii=False), payload.reason, created),
+    )
+    connection.execute(
+        """UPDATE reference_translations
+        SET text = ?, source_label = ?, current_reference_revision_id = ?, updated_at = ?,
+            visibility = 'private', status = 'draft', verification_status = 'unverified'
+        WHERE id = ?""",
+        (payload.text.strip(), payload.source_label.strip(), revision_id, created, reference_id),
+    )
+    connection.commit()
+    updated = reference_payload(connection, row(connection, "SELECT * FROM reference_translations WHERE id = ?", (reference_id,)) or {})
+    connection.close()
+    return updated
+
+
+@app.delete("/api/references/{reference_id}")
+def archive_reference_translation(reference_id: str) -> dict[str, bool]:
+    connection = connect()
+    cursor = connection.execute("UPDATE reference_translations SET archived = 1, visibility = 'private', status = 'draft', updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 0", (now(), reference_id, OWNER_ID))
+    if cursor.rowcount == 0:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到参考译文")
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+@app.post("/api/references/{reference_id}/restore")
+def restore_reference_translation(reference_id: str) -> dict[str, Any]:
+    connection = connect()
+    cursor = connection.execute("UPDATE reference_translations SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), reference_id, OWNER_ID))
+    if cursor.rowcount == 0:
+        connection.close()
+        raise HTTPException(status_code=404, detail="回收站中没有该参考译文")
+    connection.commit()
+    restored = reference_payload(connection, row(connection, "SELECT * FROM reference_translations WHERE id = ?", (reference_id,)) or {})
+    connection.close()
+    return restored
+
+
+@app.delete("/api/reference-generations/results/{result_id}")
+def delete_reference_generation_result(result_id: str) -> dict[str, bool]:
+    connection = connect()
+    result = row(connection, """SELECT reference_generation_results.id, reference_generation_results.verification_status
+        FROM reference_generation_results JOIN reference_generation_runs ON reference_generation_runs.id = reference_generation_results.run_id
+        WHERE reference_generation_results.id = ? AND reference_generation_runs.owner_id = ?""", (result_id, OWNER_ID))
+    if not result or result.get("verification_status") == "verified":
+        connection.close()
+        raise HTTPException(status_code=409 if result else 404, detail="已确认结果请从参考译文库归档，未确认结果才可直接删除")
+    connection.execute("DELETE FROM reference_generation_results WHERE id = ?", (result_id,))
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+async def call_provider(provider: dict[str, Any], prompt: str, source: str, target: str, reference: str, language_pair: str) -> dict[str, Any]:
+    if provider.get("is_demo") or provider.get("connection_status") != "verified":
+        return {"error": "模型尚未通过连接测试，未执行评阅。"}
+    api_key = get_api_key(provider)
+    if not api_key:
+        return {"error": "未能从 Windows 凭据库读取 API Key；请重新保存并测试该模型。"}
+    body = build_review_body(language_pair, prompt, source, target, reference)
+    messages = [{"role": "system", "content": "只输出符合给定 Schema 的 JSON，不要输出 Markdown 或思考过程。"}, {"role": "user", "content": body}]
+    if provider.get("provider_type") == "deepseek":
+        # Use the provider's documented OpenAI-compatible endpoint directly.
+        # LiteLLM remains the normalization route for the other providers, but
+        # this avoids a provider adapter silently enabling thinking mode before
+        # a structured CATTI assessment.
+        last_error: Exception | None = None
+        active_provider = provider
+        for attempt in range(2):
+            try:
+                message = await raw_chat_completion(active_provider, api_key, messages, max_tokens=8192, json_mode=True)
+                return normalize_result(parse_model_json(message))
+            except Exception as direct_error:
+                last_error = direct_error
+                if attempt == 0:
+                    if is_reasoning_exhaustion(direct_error):
+                        active_provider = {**provider, "thinking_mode": "disabled", "reasoning_effort": "standard"}
+                    await asyncio.sleep(0.4)
+        detail = readable_model_error(last_error or RuntimeError("未知错误"), provider.get("timeout_seconds"))
+        return {"error": f"DeepSeek 结构化评阅失败：{detail}；已自动重试 1 次"}
+    try:
+        # LiteLLM normalizes OpenAI-compatible providers; Instructor validates the
+        # response against EvaluationOutput and retries malformed structured output.
+        model_prefix = "deepseek" if provider.get("provider_type") == "deepseek" else "openai"
+        client = from_litellm(acompletion, mode=Mode.JSON, async_client=True)
+        options: dict[str, Any] = {
+            "response_model": EvaluationOutput,
+            "messages": messages,
+            "model": f"{model_prefix}/{provider['model']}",
+            "api_base": provider_base_url(provider),
+            "api_key": api_key,
+            "temperature": 0.2,
+            "timeout": provider["timeout_seconds"],
+            "max_retries": 2,
+        }
+        if provider.get("provider_type") != "deepseek" and provider.get("reasoning_effort") not in {None, "standard"}:
+            options["reasoning_effort"] = provider["reasoning_effort"]
+        structured = await client.chat.completions.create(
+            **options,
+        )
+        return normalize_result(structured)
+    except Exception as error:
+        # Some OpenAI-compatible gateways do not expose structured-output tool
+        # modes. Retry once with a portable JSON-object request before surfacing
+        # the failure to the learner.
+        try:
+            message = await raw_chat_completion(provider, api_key, messages, json_mode=True)
+            return normalize_result(parse_model_json(message))
+        except Exception as fallback_error:
+            fallback_detail = readable_model_error(fallback_error, provider.get("timeout_seconds"))
+            first_detail = readable_model_error(error, provider.get("timeout_seconds"))
+            return {"error": f"结构化评阅失败：{fallback_detail}（初次失败：{first_detail}）"}
+
+
+def issue_intervals_overlap(first: dict[str, Any], second: dict[str, Any], side: str) -> bool:
+    first_start, first_end = first.get(f"{side}_start"), first.get(f"{side}_end")
+    second_start, second_end = second.get(f"{side}_start"), second.get(f"{side}_end")
+    return (
+        isinstance(first_start, int)
+        and isinstance(first_end, int)
+        and isinstance(second_start, int)
+        and isinstance(second_end, int)
+        and max(first_start, second_start) < min(first_end, second_end)
+    )
+
+
+def issues_share_location(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    matches: dict[str, bool] = {
+        side: issue_intervals_overlap(first, second, side)
+        for side in ("source", "target")
+    }
+    for side in ("source", "target"):
+        key = f"{side}_quote"
+        first_quote = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(first.get(key) or "")))
+        second_quote = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(second.get(key) or "")))
+        if min(len(first_quote), len(second_quote)) >= 4 and (
+            first_quote in second_quote or second_quote in first_quote
+        ):
+            matches[side] = True
+    same_category = str(first.get("category") or "") == str(second.get("category") or "")
+    return (matches["source"] and matches["target"]) or (
+        same_category and (matches["source"] or matches["target"])
+    )
+
+
+def merged_issue_with_evidence(group: list[dict[str, Any]]) -> dict[str, Any]:
+    severity_rank = {"uncertain": 0, "minor": 1, "major": 2, "critical": 3}
+    primary = max(group, key=lambda item: severity_rank.get(str(item.get("severity")), 0))
+    evidence = [
+        {
+            "provider": item.get("provider_label") or "模型",
+            "issue": {key: value for key, value in item.items() if key != "provider_label"},
+        }
+        for item in group
+    ]
+    return {**primary, "provider_evidence": evidence}
+
+
+def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    successful = [result for result in results if result.get("status") == "completed"]
+    if not successful:
+        return {"status": "failed", "total": None, "range": None, "dimensions": {}, "consensus": [], "disagreements": [], "summary": "所有评阅任务均未成功完成。"}
+    totals = [float(result["total_score"]) for result in successful]
+    keys = ["accuracy", "completeness", "expression", "style", "terminology"]
+    dimensions = {key: round(statistics.median([json.loads(item["dimensions_json"])[key] for item in successful]), 1) for key in keys}
+    issue_groups: list[list[dict[str, Any]]] = []
+    for result in successful:
+        for issue in json.loads(result["issues_json"]):
+            candidate = {**issue, "provider_label": result["provider_label"]}
+            matching_group = next(
+                (
+                    group
+                    for group in issue_groups
+                    if result["provider_label"] not in {item.get("provider_label") for item in group}
+                    and any(issues_share_location(candidate, item) for item in group)
+                ),
+                None,
+            )
+            if matching_group is None:
+                issue_groups.append([candidate])
+            else:
+                matching_group.append(candidate)
+    consensus = []
+    disagreements = []
+    for group in issue_groups:
+        providers = list(dict.fromkeys(str(item["provider_label"]) for item in group))
+        merged_issue = merged_issue_with_evidence(group)
+        if len(providers) >= 2:
+            consensus.append({"issue": merged_issue, "providers": providers, "count": len(providers)})
+        elif len(successful) > 1:
+            disagreements.append({"issue": merged_issue, "providers": providers})
+    return {"status": "completed", "total": round(statistics.median(totals), 1), "range": [min(totals), max(totals)], "dimensions": dimensions, "consensus": consensus, "disagreements": disagreements, "summary": "综合分数采用已完成模型结果的中位数；请结合模型间分歧和原文语境作最终判断。"}
+
+
+def review_dedupe_key(attempt_id: str, issue: dict[str, Any]) -> str:
+    """A model-independent signature for one source/target/category issue."""
+    def compact(value: Any) -> str:
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or ""))).lower()
+    evidence = compact(issue.get("source_quote")) or compact(issue.get("target_quote")) or compact(issue.get("reason"))
+    raw = f"{attempt_id}|{compact(issue.get('category'))}|{evidence}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def save_review_card(connection: sqlite3.Connection, material_id: str, attempt_id: str, issue: dict[str, Any], provider_label: str, source_snapshot: str, target_snapshot: str) -> None:
+    if issue.get("severity") not in {"critical", "major"}:
+        return
+    dedupe_key = review_dedupe_key(attempt_id, issue)
+    existing = row(connection, "SELECT * FROM review_items WHERE owner_id = ? AND dedupe_key = ? AND merged_into IS NULL", (OWNER_ID, dedupe_key))
+    if existing:
+        labels = set(json.loads(existing.get("provider_labels_json") or "[]"))
+        labels.add(provider_label)
+        evidence = json.loads(existing.get("issue_json") or "{}")
+        provider_evidence = evidence.get("provider_evidence", [])
+        if not any(item.get("provider") == provider_label for item in provider_evidence if isinstance(item, dict)):
+            provider_evidence.append({"provider": provider_label, "issue": issue})
+        evidence.update({**issue, "provider_evidence": provider_evidence})
+        connection.execute("UPDATE review_items SET provider_labels_json = ?, occurrence_count = ?, issue_json = ? WHERE id = ?", (json.dumps(sorted(labels), ensure_ascii=False), len(labels), json.dumps(evidence, ensure_ascii=False), existing["id"]))
+        return
+    title = f"{issue.get('category', '问题')}：{issue.get('target_quote') or issue.get('source_quote') or '需复核'}"
+    connection.execute(
+        """INSERT INTO review_items
+        (id, owner_id, material_id, attempt_id, title, body, severity, category, status, next_review_at, created_at, dedupe_key, provider_labels_json, occurrence_count, merged_into, issue_json, source_snapshot, target_snapshot)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, 1, NULL, ?, ?, ?)""",
+        (identifier("review"), OWNER_ID, material_id, attempt_id, title, issue.get("reason", ""), issue.get("severity", "major"), issue.get("category", ""), (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), now(), dedupe_key, json.dumps([provider_label], ensure_ascii=False), json.dumps({**issue, "provider_evidence": [{"provider": provider_label, "issue": issue}]}, ensure_ascii=False), source_snapshot, target_snapshot),
+    )
+
+
+EVALUATION_REUSE_KEYS = (
+    "source",
+    "target",
+    "review_source",
+    "review_target",
+    "answer_mode",
+    "segment_translations",
+    "reference",
+    "preset_id",
+    "preset_version",
+    "prompt_snapshot",
+)
+
+
+def evaluation_snapshots_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(left.get(key) == right.get(key) for key in EVALUATION_REUSE_KEYS)
+
+
+def compatible_completed_results(
+    connection: sqlite3.Connection,
+    base_run: dict[str, Any],
+    snapshot: dict[str, Any],
+    selected_provider_ids: set[str],
+) -> list[dict[str, Any]]:
+    candidates = rows(
+        connection,
+        """SELECT model_results.*, evaluation_runs.snapshot_json AS source_snapshot_json,
+                  evaluation_runs.created_at AS source_run_created_at
+        FROM model_results
+        JOIN evaluation_runs ON evaluation_runs.id = model_results.evaluation_run_id
+        JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+        WHERE attempts.owner_id = ? AND evaluation_runs.material_id = ?
+          AND evaluation_runs.revision_id = ? AND model_results.status = 'completed'
+        ORDER BY evaluation_runs.created_at DESC, model_results.created_at DESC""",
+        (OWNER_ID, base_run["material_id"], base_run["revision_id"]),
+    )
+    compatible: list[dict[str, Any]] = []
+    seen_provider_ids: set[str] = set()
+    for candidate in candidates:
+        provider_id = candidate["provider_id"]
+        if provider_id in selected_provider_ids or provider_id in seen_provider_ids:
+            continue
+        try:
+            candidate_snapshot = json.loads(candidate.pop("source_snapshot_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        candidate.pop("source_run_created_at", None)
+        if not evaluation_snapshots_match(candidate_snapshot, snapshot):
+            continue
+        compatible.append(candidate)
+        seen_provider_ids.add(provider_id)
+    return compatible
+
+
+def reusable_evaluation_base(
+    connection: sqlite3.Connection,
+    base_run_id: str | None,
+    material_id: str,
+    revision_id: str,
+    snapshot: dict[str, Any],
+    selected_provider_ids: set[str],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str]:
+    if not base_run_id:
+        return None, [], "not_requested"
+    base_run = row(
+        connection,
+        """SELECT evaluation_runs.* FROM evaluation_runs
+        JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+        WHERE evaluation_runs.id = ? AND attempts.owner_id = ?
+          AND evaluation_runs.material_id = ? AND evaluation_runs.revision_id = ?""",
+        (base_run_id, OWNER_ID, material_id, revision_id),
+    )
+    if not base_run:
+        return None, [], "base_not_found"
+    try:
+        base_snapshot = json.loads(base_run.get("snapshot_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return None, [], "base_snapshot_invalid"
+    if not evaluation_snapshots_match(base_snapshot, snapshot):
+        return None, [], "snapshot_changed"
+    carried = compatible_completed_results(
+        connection,
+        base_run,
+        snapshot,
+        selected_provider_ids,
+    )
+    return base_run, carried, "reused"
+
+
+async def perform_evaluation(payload: EvaluationInput) -> dict[str, Any]:
+    connection = connect()
+    processing_task_id = CURRENT_PROCESSING_TASK_ID.get()
+    run_id = processing_identifier("run")
+    if processing_task_id is not None:
+        completed_run = row(
+            connection,
+            """SELECT evaluation_runs.* FROM evaluation_runs
+            JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+            WHERE evaluation_runs.id = ? AND evaluation_runs.status = 'completed'
+              AND attempts.owner_id = ?""",
+            (run_id, OWNER_ID),
+        )
+        if completed_run:
+            result = evaluation_payload(connection, completed_run)
+            connection.close()
+            return result
+    material = accessible_material(connection, payload.material_id)
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到材料")
+    revision = row(connection, "SELECT * FROM material_revisions WHERE id = ?", (material["current_revision_id"],))
+    preset = prompt_for_operation(connection, "review", material["language_pair"], payload.preset_id)
+    if not preset:
+        connection.close()
+        raise HTTPException(status_code=422, detail="没有可用的评阅提示词，请先在设置中选择默认评阅提示词")
+    providers = rows(connection, f"SELECT * FROM provider_profiles WHERE id IN ({','.join('?' for _ in payload.provider_ids)}) AND owner_id = ? AND enabled = 1 AND is_demo = 0 AND connection_status = 'verified'", tuple(payload.provider_ids) + (OWNER_ID,))
+    if not providers:
+        connection.close()
+        raise HTTPException(status_code=400, detail="请至少选择一个已通过连接测试的真实模型")
+    if material["owner_id"] == str(CURRENT_OWNER_ID.get()):
+        reference = row(connection, """SELECT * FROM reference_translations
+            WHERE material_id = ? AND owner_id = ? AND archived = 0
+            ORDER BY verification_status = 'verified' DESC, updated_at DESC LIMIT 1""", (material["id"], OWNER_ID))
+    else:
+        reference = row(connection, """SELECT * FROM reference_translations
+            WHERE material_id = ? AND archived = 0 AND verification_status = 'verified'
+              AND visibility = 'public' AND status = 'published'
+            ORDER BY updated_at DESC LIMIT 1""", (material["id"],))
+    segment_translations = [item.model_dump() for item in payload.segment_translations]
+    segments: list[dict[str, Any]] = []
+    answers: dict[str, str] = {}
+    if payload.answer_mode == "segment":
+        segments = rows(connection, "SELECT id, sort_order, text FROM segments WHERE revision_id = ? ORDER BY sort_order", (revision["id"],))
+        expected_ids = {item["id"] for item in segments}
+        answers = {item["segment_id"]: item["text"].strip() for item in segment_translations if item["text"].strip()}
+        missing = [item["sort_order"] for item in segments if item["id"] not in answers]
+        if not segments or missing:
+            connection.close()
+            raise HTTPException(status_code=422, detail=f"分段作答尚未完成：请填写第 {', '.join(map(str, missing[:8]))} 段")
+        if not set(answers).issubset(expected_ids):
+            connection.close()
+            raise HTTPException(status_code=422, detail="分段作答与当前原文版本不匹配，请刷新练习台后重试")
+        source_for_review = "\n\n".join(f"【第 {item['sort_order']} 段｜segment_id={item['id']}】\n{item['text']}" for item in segments)
+        target_for_review = "\n\n".join(f"【第 {item['sort_order']} 段｜segment_id={item['id']}】\n{answers[item['id']]}" for item in segments)
+        review_instruction = "\n\n当前为分段作答。请逐段对照评分并给出全文综合分；每一条 issues 必须返回对应的 segment_id，且引用不得跨段。"
+    else:
+        source_for_review = revision["text"]
+        target_for_review = payload.text
+        review_instruction = "\n\n当前为全文作答。请以全文连贯性和整体译文质量进行评分。"
+    snapshot = {"source": revision["text"], "target": payload.text, "review_source": source_for_review, "review_target": target_for_review, "answer_mode": payload.answer_mode, "segment_translations": segment_translations, "reference": reference["text"] if reference else "", "preset_id": preset["id"], "preset_version": preset["version"], "prompt_snapshot": preset["body"], "provider_ids": payload.provider_ids, "translation_record_id": payload.translation_record_id}
+    base_run, carried_source_results, carry_status = reusable_evaluation_base(
+        connection,
+        payload.base_run_id,
+        material["id"],
+        revision["id"],
+        snapshot,
+        set(payload.provider_ids),
+    )
+    attempt_id = (
+        processing_identifier("attempt")
+        if processing_task_id is not None
+        else base_run["attempt_id"] if base_run else identifier("attempt")
+    )
+    carried_provider_ids = [result["provider_id"] for result in carried_source_results]
+    snapshot.update({
+        "base_run_id": base_run["id"] if base_run else payload.base_run_id,
+        "carried_provider_ids": carried_provider_ids,
+        "carry_status": carry_status,
+    })
+    run_created_at = now()
+    try:
+        assert_processing_lease()
+    except Exception:
+        connection.close()
+        raise
+    begin_fenced_business_write(connection)
+    if processing_task_id is not None or not base_run:
+        connection.execute("INSERT OR IGNORE INTO attempts (id, material_id, revision_id, owner_id, text, duration_seconds, created_at, answer_mode, segment_translations_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (attempt_id, material["id"], revision["id"], OWNER_ID, target_for_review, payload.duration_seconds, run_created_at, payload.answer_mode, json.dumps(segment_translations, ensure_ascii=False)))
+    connection.execute("""INSERT OR IGNORE INTO evaluation_runs
+        (id, attempt_id, material_id, revision_id, preset_id, selected_provider_ids, status, snapshot_json, created_at, prompt_snapshot)
+        VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)""",
+        (run_id, attempt_id, material["id"], revision["id"], preset["id"], json.dumps(payload.provider_ids), json.dumps(snapshot, ensure_ascii=False), run_created_at, preset["body"]))
+    carried_results = []
+    for previous in carried_source_results:
+        carried = {
+            "id": processing_identifier("result", previous["provider_id"]),
+            "evaluation_run_id": run_id,
+            "provider_id": previous["provider_id"],
+            "provider_label": previous["provider_label"],
+            "model_name": previous["model_name"],
+            "status": "completed",
+            "total_score": previous["total_score"],
+            "dimensions_json": previous["dimensions_json"],
+            "issues_json": previous["issues_json"],
+            "strengths_json": previous["strengths_json"],
+            "summary": previous["summary"],
+            "created_at": run_created_at,
+        }
+        cursor = connection.execute("INSERT OR IGNORE INTO model_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(carried.values()))
+        if cursor.rowcount == 1:
+            carried_results.append(carried)
+        else:
+            existing = row(connection, "SELECT * FROM model_results WHERE id = ?", (carried["id"],))
+            if existing:
+                carried_results.append(existing)
+    completed_provider_results = []
+    providers_to_call = []
+    for provider in providers:
+        existing = (
+            row(
+                connection,
+                """SELECT * FROM model_results
+                WHERE id = ? AND evaluation_run_id = ? AND status = 'completed'""",
+                (processing_identifier("result", provider["id"]), run_id),
+            )
+            if processing_task_id is not None
+            else None
+        )
+        if existing:
+            completed_provider_results.append(existing)
+        else:
+            providers_to_call.append(provider)
+    connection.commit()
+    connection.close()
+
+    provider_outputs = []
+    for provider in providers_to_call:
+        assert_processing_lease()
+        output = await call_provider(provider, f"{preset['body']}{review_instruction}", source_for_review, target_for_review, reference["text"] if reference else "", material["language_pair"])
+        assert_processing_lease()
+        provider_outputs.append((provider, output))
+
+    assert_processing_lease()
+    connection = connect()
+    try:
+        begin_fenced_business_write(connection)
+        stored_results = list(carried_results) + completed_provider_results
+        for provider, output in provider_outputs:
+            result_id = processing_identifier("result", provider["id"])
+            if output.get("error"):
+                stored = {"id": result_id, "evaluation_run_id": run_id, "provider_id": provider["id"], "provider_label": provider["label"], "model_name": provider["model"], "status": "failed", "total_score": None, "dimensions_json": "{}", "issues_json": "[]", "strengths_json": "[]", "summary": output["error"], "created_at": now()}
+            else:
+                output["issues"] = enrich_issue_locations(output["issues"], revision["text"], payload.text, segments, answers)
+                stored = {"id": result_id, "evaluation_run_id": run_id, "provider_id": provider["id"], "provider_label": provider["label"], "model_name": provider["model"], "status": "completed", "total_score": output["total_score"], "dimensions_json": json.dumps(output["dimensions"], ensure_ascii=False), "issues_json": json.dumps(output["issues"], ensure_ascii=False), "strengths_json": json.dumps(output["strengths"], ensure_ascii=False), "summary": output["summary"], "created_at": now()}
+            if processing_task_id is not None:
+                connection.execute(
+                    "DELETE FROM model_results WHERE id = ? AND status != 'completed'",
+                    (result_id,),
+                )
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO model_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                tuple(stored.values()),
+            )
+            if cursor.rowcount == 1:
+                if stored["status"] == "completed":
+                    for issue in output["issues"]:
+                        save_review_card(connection, material["id"], attempt_id, issue, provider["label"], revision["text"], payload.text)
+                stored_results.append(stored)
+            else:
+                existing = row(connection, "SELECT * FROM model_results WHERE id = ?", (result_id,))
+                if existing:
+                    stored_results.append(existing)
+        aggregate = aggregate_results(stored_results)
+        connection.execute("UPDATE evaluation_runs SET status = ? WHERE id = ?", ("completed" if aggregate["status"] == "completed" else "failed", run_id))
+        if payload.translation_record_id:
+            translation_record = row(connection, "SELECT * FROM translation_records WHERE id = ? AND owner_id = ? AND material_id = ? AND archived = 0", (payload.translation_record_id, OWNER_ID, material["id"]))
+            if translation_record:
+                connection.execute("UPDATE translation_records SET attempt_id = ?, updated_at = ? WHERE id = ?", (attempt_id, now(), translation_record["id"]))
+                if translation_record.get("current_translation_revision_id"):
+                    connection.execute("UPDATE translation_revisions SET attempt_id = ? WHERE id = ?", (attempt_id, translation_record["current_translation_revision_id"]))
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+    return {"run": {"id": run_id, "attempt_id": attempt_id, "status": aggregate["status"], "created_at": run_created_at, "carried_provider_ids": carried_provider_ids, "carry_status": carry_status}, "results": stored_results, "report": aggregate}
+
+
+@app.post("/api/evaluations")
+async def create_evaluation(payload: EvaluationInput) -> dict[str, Any]:
+    if task_mode() == "worker":
+        serialized = payload.model_dump(mode="json")
+        digest = hashlib.sha256(
+            json.dumps(serialized, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
+        task = enqueue_processing_task(
+            "evaluation", serialized, idempotency_key=f"evaluation:{digest}"
+        )
+        return {"queued": True, "task": task}
+    return await perform_evaluation(payload)
+
+
+@app.post("/api/anki/connect/test")
+async def test_anki_connect() -> dict[str, Any]:
+    def port_open() -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", 8765), timeout=1):
+                return True
+        except OSError:
+            return False
+
+    if not await asyncio.to_thread(port_open):
+        return {
+            "connected": False,
+            "code": "port_closed",
+            "message": "本机 8765 端口没有 AnkiConnect 服务。请先启动 Anki，并确认已安装和启用 AnkiConnect。",
+            "steps": ["启动 Anki 桌面版", "安装或启用 AnkiConnect（插件代码 2055492159）", "保持 Anki 运行后重新测试"],
+        }
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.post("http://127.0.0.1:8765", json={"action": "version", "version": 6})
+            response.raise_for_status()
+            payload = response.json()
+        if payload.get("error"):
+            return {"connected": False, "code": "addon_error", "message": f"AnkiConnect 返回错误：{payload['error']}", "steps": ["打开 AnkiConnect 配置并检查权限", "重启 Anki 后重试"]}
+        return {"connected": True, "code": "connected", "version": payload.get("result"), "message": "AnkiConnect 已连接。", "steps": []}
+    except json.JSONDecodeError:
+        return {"connected": False, "code": "invalid_response", "message": "8765 端口有服务，但返回内容不是有效的 AnkiConnect JSON。", "steps": ["确认 8765 端口未被其他程序占用", "重启 Anki"]}
+    except Exception as error:
+        return {"connected": False, "code": "request_failed", "message": f"AnkiConnect 请求失败：{str(error)[:300]}", "steps": ["确认 Anki 正在运行", "检查防火墙或 AnkiConnect 配置"]}
+
+
+@app.post("/api/anki/export")
+def export_anki(payload: AnkiExportInput) -> dict[str, Any]:
+    try:
+        import genanki
+    except ImportError as error:
+        raise HTTPException(status_code=503, detail="Anki 导出组件未安装") from error
+    connection = connect()
+    term_ids = payload.term_ids or [item["id"] for item in rows(connection, "SELECT id FROM terms WHERE owner_id = ? AND archived = 0", (OWNER_ID,))]
+    review_ids = payload.review_item_ids or []
+    selected_terms = rows(connection, f"SELECT * FROM terms WHERE owner_id = ? AND archived = 0 AND id IN ({','.join('?' for _ in term_ids)})", (OWNER_ID, *term_ids)) if term_ids else []
+    selected_reviews = rows(connection, f"SELECT * FROM review_items WHERE owner_id = ? AND id IN ({','.join('?' for _ in review_ids)})", (OWNER_ID, *review_ids)) if review_ids else []
+    connection.close()
+    if not selected_terms and not selected_reviews:
+        raise HTTPException(status_code=422, detail="请选择至少一个词条或复习项")
+    model = genanki.Model(1607392319, "CATTI 日语二笔复盘", fields=[{"name": "正面"}, {"name": "背面"}, {"name": "语境"}, {"name": "来源"}], templates=[{"name": "卡片 1", "qfmt": "{{正面}}<br><small>{{语境}}</small>", "afmt": "{{FrontSide}}<hr id=answer>{{背面}}<br><small>{{来源}}</small>"}])
+    deck = genanki.Deck(2059400111, "CATTI 日语二笔 · 本地复盘")
+    for term in selected_terms:
+        tags = " · ".join(json.loads(term.get("tags_json") or "[]"))
+        term_kind = {"word": "单词/术语", "phrase": "短语/句式", "grammar": "语法", "proverb": "谚语/惯用语", "usage": "语境理解", "note": "学习笔记"}.get(term.get("term_type") or "word", "个人术语")
+        answer = term["chinese"] + (f"<br><small>{term.get('note')}</small>" if term.get("note") else "")
+        source = " · ".join(item for item in [term_kind, term.get("category") or "未分类", tags] if item)
+        deck.add_note(genanki.Note(model=model, fields=[term["japanese"], answer, term.get("segment_quote") or "", source]))
+    for item in selected_reviews:
+        providers = " · ".join(json.loads(item.get("provider_labels_json") or "[]"))
+        deck.add_note(genanki.Note(model=model, fields=[item["title"], item.get("body") or "", providers, item.get("category") or "复盘问题"]))
+    export_id = identifier("anki_export")
+    filename = f"catti-anki-{secrets.token_urlsafe(24)}.apkg"
+    with tempfile.TemporaryDirectory(prefix="catti-anki-export-") as directory:
+        output_path = Path(directory) / filename
+        genanki.Package(deck).write_to_file(str(output_path))
+        content = output_path.read_bytes()
+    key = f"anki-exports/{str(CURRENT_OWNER_ID.get())}/{export_id}.apkg"
+    with managed_storage_provider() as provider:
+        provider.put(key, content, "application/apkg")
+        stored_path = (
+            str((provider.base_directory / key).resolve())
+            if isinstance(provider, LocalStorageProvider)
+            else key
+        )
+        connection = None
+        try:
+            connection = connect()
+            connection.execute(
+                """INSERT INTO anki_exports
+                (id, owner_id, filename, storage_key, stored_path, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (export_id, OWNER_ID, filename, key, stored_path, now()),
+            )
+            connection.commit()
+        except Exception:
+            if connection is not None:
+                connection.rollback()
+            try:
+                provider.delete(key)
+            except (OSError, httpx.HTTPError):
+                pass
+            raise
+        finally:
+            if connection is not None:
+                connection.close()
+    return {"filename": filename, "download_url": f"/api/anki/exports/{filename}", "count": len(selected_terms) + len(selected_reviews)}
+
+
+@app.post("/api/anki/import")
+async def import_anki(file: UploadFile = File(...), category: str = Form("Anki 导入")) -> dict[str, int]:
+    safe_name = Path(file.filename or "anki-import").name
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in {".apkg", ".csv", ".tsv", ".txt"}:
+        raise HTTPException(status_code=422, detail="仅支持 .apkg、.csv、.tsv 或 .txt 的 Anki 导入")
+    raw = await file.read()
+    if not raw or len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="导入文件为空或超过 25MB")
+    imported_rows: list[tuple[str, str, list[str]]] = []
+    if suffix == ".apkg":
+        temporary_path = DATA_DIR / f".anki-import-{identifier('collection')}.sqlite"
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as package:
+                collection_name = next((name for name in package.namelist() if Path(name).name in {"collection.anki2", "collection.anki21"}), None)
+                if not collection_name:
+                    raise ValueError("未发现 Anki collection 数据库")
+                temporary_path.write_bytes(package.read(collection_name))
+            anki_connection = sqlite3.connect(temporary_path)
+            note_rows = anki_connection.execute("SELECT flds, tags FROM notes").fetchall()
+            anki_connection.close()
+            for fields, tags in note_rows:
+                values = str(fields or "").split("\x1f")
+                if len(values) >= 2 and values[0].strip() and values[1].strip():
+                    imported_rows.append((values[0].strip(), values[1].strip(), [tag for tag in str(tags or "").strip().split() if tag]))
+        except (zipfile.BadZipFile, sqlite3.DatabaseError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=f"无法读取 Anki 包：{error}") from error
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    else:
+        text = raw.decode("utf-8-sig", errors="replace")
+        delimiter = "\t" if suffix == ".tsv" else ","
+        try:
+            dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;")
+            delimiter = dialect.delimiter
+        except csv.Error:
+            pass
+        for values in csv.reader(io.StringIO(text), delimiter=delimiter):
+            if len(values) >= 2 and values[0].strip() and values[1].strip():
+                tags = [item.strip() for item in values[2].replace(";", ",").split(",") if item.strip()] if len(values) > 2 else []
+                imported_rows.append((values[0].strip(), values[1].strip(), tags))
+    connection = connect()
+    inserted = 0
+    skipped = 0
+    for japanese, chinese, tags in imported_rows:
+        existing = row(connection, "SELECT id FROM terms WHERE owner_id = ? AND archived = 0 AND japanese = ? AND chinese = ?", (OWNER_ID, japanese, chinese))
+        if existing:
+            skipped += 1
+            continue
+        term_id = identifier("term")
+        timestamp = now()
+        connection.execute(
+            """INSERT INTO terms
+            (id, owner_id, japanese, chinese, category, note, material_id, segment_quote, attempt_id, issue_json, status, next_review_at, created_at, term_type, tags_json, updated_at, archived)
+            VALUES (?, ?, ?, ?, ?, '', NULL, NULL, NULL, NULL, 'learning', ?, ?, 'word', ?, ?, 0)""",
+            (term_id, OWNER_ID, japanese, chinese, category.strip() or "Anki 导入", (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), timestamp, json.dumps(tags, ensure_ascii=False), timestamp),
+        )
+        inserted += 1
+    connection.commit()
+    connection.close()
+    return {"imported": inserted, "skipped": skipped}
+
+
+@app.get("/api/anki/exports/{filename}")
+def download_anki_export(filename: str) -> Response:
+    safe_name = Path(filename).name
+    connection = connect()
+    export = row(
+        connection,
+        "SELECT * FROM anki_exports WHERE filename = ? AND owner_id = ?",
+        (safe_name, OWNER_ID),
+    )
+    connection.close()
+    if not export or Path(safe_name).suffix != ".apkg":
+        raise HTTPException(status_code=404, detail="未找到 Anki 导出文件")
+    with managed_storage_provider() as provider:
+        content = provider.get(export["storage_key"])
+    if content is None:
+        raise HTTPException(status_code=404, detail="未找到 Anki 导出文件")
+    return Response(
+        content=content,
+        media_type="application/apkg",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
+@app.post("/api/subscriptions")
+def create_subscription(payload: SubscriptionInput) -> dict[str, Any]:
+    feed_url = validate_remote_url(payload.feed_url)
+    subscription_id = identifier("subscription")
+    connection = connect()
+    connection.execute("INSERT INTO subscriptions VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?)", (subscription_id, OWNER_ID, payload.source_id, payload.name, feed_url, payload.interval_hours, now()))
+    connection.commit()
+    result = row(connection, "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,))
+    connection.close()
+    return result or {}
+
+
+@app.post("/api/subscriptions/{subscription_id}/check")
+async def check_subscription(subscription_id: str) -> dict[str, Any]:
+    connection = connect()
+    subscription = row(connection, "SELECT * FROM subscriptions WHERE id = ? AND owner_id = ?", (subscription_id, OWNER_ID))
+    connection.close()
+    if not subscription:
+        raise HTTPException(status_code=404, detail="未找到来源订阅")
+    try:
+        content, _content_type = await fetch_remote_page(
+            subscription["feed_url"],
+            allowed_content_types=("html", "text", "xml", "rss", "atom"),
+        )
+        import feedparser
+        parsed = feedparser.parse(content)
+        connection = connect()
+        added = 0
+        for entry in parsed.entries[:100]:
+            url = str(entry.get("link") or "").strip()
+            title = str(entry.get("title") or "未命名条目").strip()
+            if not url:
+                continue
+            cursor = connection.execute("INSERT OR IGNORE INTO subscription_items (id, subscription_id, owner_id, title, url, published_at, summary, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)", (identifier("subscription_item"), subscription_id, OWNER_ID, title, url, entry.get("published") or entry.get("updated"), str(entry.get("summary") or "")[:4000], now()))
+            added += cursor.rowcount
+        connection.execute("UPDATE subscriptions SET last_checked_at = ? WHERE id = ?", (now(), subscription_id))
+        connection.commit()
+        pending = connection.execute("SELECT COUNT(*) FROM subscription_items WHERE subscription_id = ? AND status = 'pending_review'", (subscription_id,)).fetchone()[0]
+        connection.close()
+        return {"added": added, "pending_count": pending}
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f"订阅检查失败：{error}") from error
+
+
+@app.post("/api/subscriptions/items/{item_id}/import")
+async def import_subscription_item(item_id: str) -> dict[str, Any]:
+    connection = connect()
+    item = row(connection, """
+        SELECT subscription_items.*, subscriptions.source_id FROM subscription_items
+        JOIN subscriptions ON subscriptions.id = subscription_items.subscription_id
+        WHERE subscription_items.id = ? AND subscription_items.owner_id = ? AND subscription_items.status = 'pending_review'
+    """, (item_id, OWNER_ID))
+    connection.close()
+    if not item:
+        raise HTTPException(status_code=404, detail="未找到待审核订阅内容")
+    material = await import_url(UrlImportInput(title=item["title"], url=item["url"], source_id=item.get("source_id"), topic="订阅导入"))
+    connection = connect()
+    connection.execute("UPDATE subscription_items SET status = 'imported' WHERE id = ?", (item_id,))
+    connection.commit()
+    connection.close()
+    return material
+
+
+@app.post("/api/terms")
+def create_term(payload: TermInput) -> dict[str, Any]:
+    term_id = identifier("term")
+    connection = connect()
+    connection.execute(
+        """INSERT INTO terms
+        (id, owner_id, japanese, chinese, category, note, material_id, segment_quote, attempt_id, issue_json, status, next_review_at, created_at, term_type, tags_json, updated_at, archived)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+        (term_id, OWNER_ID, payload.japanese.strip(), payload.chinese.strip(), payload.category.strip() or "未分类", payload.note.strip(), payload.material_id, payload.segment_quote.strip() if payload.segment_quote else None, payload.attempt_id, json.dumps(payload.issue_json, ensure_ascii=False) if payload.issue_json else None, payload.status, (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), now(), payload.term_type, json.dumps(sorted({item.strip() for item in payload.tags if item.strip()}), ensure_ascii=False), now()),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM terms WHERE id = ?", (term_id,))
+    connection.close()
+    return term_payload(result or {})
+
+
+@app.put("/api/terms/{term_id}")
+def update_term(term_id: str, payload: TermUpdateInput) -> dict[str, Any]:
+    connection = connect()
+    existing = row(connection, "SELECT * FROM terms WHERE id = ? AND owner_id = ? AND archived = 0", (term_id, OWNER_ID))
+    if not existing:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到词条")
+    connection.execute(
+        """UPDATE terms SET japanese = ?, chinese = ?, category = ?, note = ?, material_id = ?, segment_quote = ?,
+        attempt_id = ?, issue_json = ?, term_type = ?, tags_json = ?, status = ?, updated_at = ? WHERE id = ?""",
+        (payload.japanese.strip(), payload.chinese.strip(), payload.category.strip() or "未分类", payload.note.strip(), payload.material_id, payload.segment_quote.strip() if payload.segment_quote else None, payload.attempt_id if payload.material_id else None, json.dumps(payload.issue_json, ensure_ascii=False) if payload.issue_json else existing.get("issue_json"), payload.term_type, json.dumps(sorted({item.strip() for item in payload.tags if item.strip()}), ensure_ascii=False), payload.status, now(), term_id),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM terms WHERE id = ?", (term_id,))
+    connection.close()
+    return term_payload(result or {})
+
+
+@app.delete("/api/terms/{term_id}")
+def delete_term(term_id: str) -> dict[str, bool]:
+    connection = connect()
+    existing = row(connection, "SELECT id FROM terms WHERE id = ? AND owner_id = ? AND archived = 0", (term_id, OWNER_ID))
+    if not existing:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到词条")
+    connection.execute("UPDATE terms SET archived = 1, updated_at = ? WHERE id = ?", (now(), term_id))
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+def trash_payload(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for item in rows(connection, "SELECT id, title AS name, updated_at AS trashed_at FROM materials WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)):
+        result.append({**item, "kind": "material"})
+    for item in rows(connection, "SELECT id, title AS name, updated_at AS trashed_at FROM translation_records WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
+        result.append({**item, "kind": "translation"})
+    for item in rows(connection, "SELECT id, japanese AS name, updated_at AS trashed_at FROM terms WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
+        result.append({**item, "kind": "term"})
+    for item in rows(connection, "SELECT id, name, created_at AS trashed_at FROM sources WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)):
+        result.append({**item, "kind": "source"})
+    for item in rows(connection, "SELECT id, source_label AS name, updated_at AS trashed_at FROM reference_translations WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
+        result.append({**item, "kind": "reference"})
+    for item in rows(connection, "SELECT id, title AS name, updated_at AS trashed_at FROM review_items WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
+        result.append({**item, "kind": "review"})
+    return sorted(result, key=lambda item: item.get("trashed_at") or "", reverse=True)
+
+
+@app.get("/api/trash")
+def list_trash() -> dict[str, Any]:
+    connection = connect()
+    items = trash_payload(connection)
+    connection.close()
+    return {"items": items, "count": len(items)}
+
+
+@app.get("/api/trash/material/{material_id}/dependencies")
+def material_trash_dependencies(material_id: str) -> dict[str, int]:
+    connection = connect()
+    material = row(connection, "SELECT id FROM materials WHERE id = ? AND owner_id = ? AND status = 'archived'", (material_id, OWNER_ID))
+    if not material:
+        connection.close()
+        raise HTTPException(status_code=404, detail="回收站中没有该材料")
+    counts = {
+        "attempts": connection.execute("SELECT COUNT(*) FROM attempts WHERE material_id = ?", (material_id,)).fetchone()[0],
+        "translations": connection.execute("SELECT COUNT(*) FROM translation_records WHERE material_id = ?", (material_id,)).fetchone()[0],
+        "terms": connection.execute("SELECT COUNT(*) FROM terms WHERE material_id = ?", (material_id,)).fetchone()[0],
+        "reviews": connection.execute("SELECT COUNT(*) FROM review_items WHERE material_id = ?", (material_id,)).fetchone()[0],
+    }
+    connection.close()
+    return counts
+
+
+@app.post("/api/trash/{kind}/{item_id}/restore")
+def restore_trash_item(kind: Literal["material", "translation", "term", "source", "reference", "review"], item_id: str) -> dict[str, bool]:
+    connection = connect()
+    queries = {
+        "material": ("UPDATE materials SET status = 'draft', visibility = 'private', updated_at = ? WHERE id = ? AND owner_id = ? AND status = 'archived'", (now(), item_id, OWNER_ID)),
+        "translation": ("UPDATE translation_records SET archived = 0, visibility = 'private', updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
+        "term": ("UPDATE terms SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
+        "source": ("UPDATE sources SET status = 'draft', visibility = 'private' WHERE id = ? AND owner_id = ? AND status = 'archived'", (item_id, OWNER_ID)),
+        "reference": ("UPDATE reference_translations SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
+        "review": ("UPDATE review_items SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
+    }
+    query, values = queries[kind]
+    cursor = connection.execute(query, values)
+    if cursor.rowcount == 0:
+        connection.close()
+        raise HTTPException(status_code=404, detail="回收站中没有该项目")
+    connection.commit()
+    connection.close()
+    return {"ok": True}
+
+
+def permanently_delete_material(connection: sqlite3.Connection, material_id: str, payload: TrashDeleteInput) -> dict[str, Any]:
+    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status = 'archived'", (material_id, OWNER_ID))
+    if not material:
+        raise HTTPException(status_code=404, detail="回收站中没有该材料")
+    attempt_ids = [item["id"] for item in rows(connection, "SELECT id FROM attempts WHERE material_id = ?", (material_id,))]
+    if payload.delete_reviews:
+        review_ids = [item["id"] for item in rows(connection, "SELECT id FROM review_items WHERE material_id = ?", (material_id,))]
+        if review_ids:
+            marks = ",".join("?" for _ in review_ids)
+            connection.execute(f"DELETE FROM review_events WHERE review_item_id IN ({marks})", tuple(review_ids))
+            connection.execute(f"DELETE FROM review_items WHERE id IN ({marks})", tuple(review_ids))
+    else:
+        connection.execute("UPDATE review_items SET material_id = NULL WHERE material_id = ?", (material_id,))
+    if payload.delete_terms:
+        connection.execute("DELETE FROM terms WHERE material_id = ?", (material_id,))
+    else:
+        connection.execute("UPDATE terms SET material_id = NULL WHERE material_id = ?", (material_id,))
+    if payload.delete_translations:
+        connection.execute("DELETE FROM translation_records WHERE material_id = ?", (material_id,))
+    else:
+        connection.execute("UPDATE translation_records SET material_id = NULL, revision_id = NULL, attempt_id = NULL, updated_at = ? WHERE material_id = ?", (now(), material_id))
+    if attempt_ids and not payload.delete_attempts:
+        connection.execute("UPDATE materials SET status = 'deleted', visibility = 'private', title = '已删除材料', source_id = NULL, source_url = NULL, updated_at = ? WHERE id = ?", (now(), material_id))
+        return {"ok": True, "tombstone": True, "message": "作答与评阅被保留，因此材料已转为不可见占位记录。"}
+    if attempt_ids:
+        marks = ",".join("?" for _ in attempt_ids)
+        run_ids = [item["id"] for item in rows(connection, f"SELECT id FROM evaluation_runs WHERE attempt_id IN ({marks})", tuple(attempt_ids))]
+        if run_ids:
+            run_marks = ",".join("?" for _ in run_ids)
+            connection.execute(f"DELETE FROM model_results WHERE evaluation_run_id IN ({run_marks})", tuple(run_ids))
+            connection.execute(f"DELETE FROM evaluation_runs WHERE id IN ({run_marks})", tuple(run_ids))
+        connection.execute(f"DELETE FROM attempts WHERE id IN ({marks})", tuple(attempt_ids))
+    assets = rows(connection, "SELECT stored_path, storage_key FROM material_assets WHERE material_id = ?", (material_id,))
+    draft_ids = [item["id"] for item in rows(connection, "SELECT id FROM extraction_drafts WHERE material_id = ?", (material_id,))]
+    if draft_ids:
+        marks = ",".join("?" for _ in draft_ids)
+        connection.execute(f"DELETE FROM extraction_blocks WHERE draft_id IN ({marks})", tuple(draft_ids))
+    connection.execute("DELETE FROM extraction_drafts WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM processing_tasks WHERE payload_json LIKE ?", (f'%"material_id": "{material_id}"%',))
+    connection.execute("DELETE FROM practice_drafts WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM reference_translations WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM reference_generation_results WHERE run_id IN (SELECT id FROM reference_generation_runs WHERE material_id = ?)", (material_id,))
+    connection.execute("DELETE FROM reference_generation_runs WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM segments WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM material_assets WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM material_revisions WHERE material_id = ?", (material_id,))
+    connection.execute("DELETE FROM materials WHERE id = ?", (material_id,))
+    with managed_storage_provider() as provider:
+        for asset in assets:
+            if asset.get("storage_key"):
+                try:
+                    provider.delete(asset["storage_key"])
+                except (OSError, httpx.HTTPError):
+                    pass
+                continue
+            try:
+                path = Path(asset["stored_path"]).resolve()
+                if ASSET_DIR.resolve() in path.parents and path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+    return {"ok": True, "tombstone": False}
+
+
+@app.delete("/api/trash/{kind}/{item_id}")
+def permanently_delete_trash_item(kind: Literal["material", "translation", "term", "source", "reference", "review"], item_id: str, payload: TrashDeleteInput) -> dict[str, Any]:
+    connection = connect()
+    try:
+        if kind == "material":
+            result = permanently_delete_material(connection, item_id, payload)
+        elif kind == "translation":
+            cursor = connection.execute("DELETE FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
+            result = {"ok": cursor.rowcount > 0}
+        elif kind == "term":
+            cursor = connection.execute("DELETE FROM terms WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
+            result = {"ok": cursor.rowcount > 0}
+        elif kind == "reference":
+            connection.execute("DELETE FROM reference_translation_revisions WHERE reference_id = ? AND owner_id = ?", (item_id, OWNER_ID))
+            cursor = connection.execute("DELETE FROM reference_translations WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
+            result = {"ok": cursor.rowcount > 0}
+        elif kind == "review":
+            connection.execute("DELETE FROM review_events WHERE review_item_id = ? AND owner_id = ?", (item_id, OWNER_ID))
+            cursor = connection.execute("DELETE FROM review_items WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
+            result = {"ok": cursor.rowcount > 0}
+        else:
+            connection.execute("UPDATE materials SET source_id = NULL WHERE source_id = ?", (item_id,))
+            connection.execute("UPDATE subscriptions SET source_id = NULL WHERE source_id = ?", (item_id,))
+            cursor = connection.execute("DELETE FROM sources WHERE id = ? AND owner_id = ? AND status = 'archived'", (item_id, OWNER_ID))
+            result = {"ok": cursor.rowcount > 0}
+        if not result.get("ok"):
+            raise HTTPException(status_code=404, detail="回收站中没有该项目")
+        connection.commit()
+        return result
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/trash/empty")
+def empty_trash(payload: EmptyTrashInput) -> dict[str, int]:
+    connection = connect()
+    deleted = 0
+    try:
+        selected = set(payload.kinds or ["translation", "term", "source"])
+        if "translation" in selected:
+            deleted += connection.execute("DELETE FROM translation_records WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
+        if "term" in selected:
+            deleted += connection.execute("DELETE FROM terms WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
+        if "source" in selected:
+            source_ids = [item["id"] for item in rows(connection, "SELECT id FROM sources WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,))]
+            for source_id in source_ids:
+                connection.execute("UPDATE materials SET source_id = NULL WHERE source_id = ?", (source_id,))
+                connection.execute("UPDATE subscriptions SET source_id = NULL WHERE source_id = ?", (source_id,))
+            deleted += connection.execute("DELETE FROM sources WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)).rowcount
+        if "reference" in selected:
+            reference_ids = [item["id"] for item in rows(connection, "SELECT id FROM reference_translations WHERE owner_id = ? AND archived = 1", (OWNER_ID,))]
+            for reference_id in reference_ids:
+                connection.execute("DELETE FROM reference_translation_revisions WHERE reference_id = ? AND owner_id = ?", (reference_id, OWNER_ID))
+            deleted += connection.execute("DELETE FROM reference_translations WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
+        if "review" in selected:
+            review_ids = [item["id"] for item in rows(connection, "SELECT id FROM review_items WHERE owner_id = ? AND archived = 1", (OWNER_ID,))]
+            for review_id in review_ids:
+                connection.execute("DELETE FROM review_events WHERE review_item_id = ? AND owner_id = ?", (review_id, OWNER_ID))
+            deleted += connection.execute("DELETE FROM review_items WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
+        if "material" in selected:
+            for item in rows(connection, "SELECT id FROM materials WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)):
+                result = permanently_delete_material(connection, item["id"], TrashDeleteInput(delete_attempts=payload.delete_dependencies, delete_translations=payload.delete_dependencies, delete_terms=payload.delete_dependencies, delete_reviews=payload.delete_dependencies))
+                deleted += int(bool(result.get("ok")))
+        connection.commit()
+        return {"deleted": deleted}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/review-items/{item_id}/grade")
+def grade_review_item(item_id: str, payload: ReviewGradeInput) -> dict[str, Any]:
+    intervals = {"again": 1, "hard": 3, "mastered": 30}
+    connection = connect()
+    item = row(connection, "SELECT * FROM review_items WHERE id = ? AND owner_id = ?", (item_id, OWNER_ID))
+    if not item:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到复习项")
+    next_due = (datetime.now(timezone.utc) + timedelta(days=intervals[payload.action])).isoformat()
+    status = "mastered" if payload.action == "mastered" else "learning"
+    connection.execute("UPDATE review_items SET status = ?, next_review_at = ? WHERE id = ?", (status, next_due, item_id))
+    connection.execute(
+        "INSERT INTO review_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (identifier("review_event"), item_id, OWNER_ID, payload.action, item["status"], next_due, None, now()),
+    )
+    connection.commit()
+    result = row(connection, "SELECT * FROM review_items WHERE id = ?", (item_id,))
+    connection.close()
+    return result or {}
+
+
+@app.delete("/api/review-items/{item_id}")
+def archive_review_item(item_id: str) -> dict[str, bool]:
+    connection = connect()
+    cursor = connection.execute(
+        "UPDATE review_items SET archived = 1, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 0",
+        (now(), item_id, OWNER_ID),
+    )
+    if cursor.rowcount == 0:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到复习项")
+    connection.commit()
+    connection.close()
+    return {"ok": True}
