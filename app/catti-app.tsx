@@ -482,12 +482,18 @@ function dateLabel(value?: string) {
   }).format(new Date(value));
 }
 
-const AUTH_INITIALIZATION_TIMEOUT_MS = 30_000;
+// Render's free instance can take more than 50 seconds to wake from sleep.
+const AUTH_INITIALIZATION_TIMEOUT_MS = 90_000;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(
-      () => reject(new Error("账号服务响应超时，请稍后重试。")),
+      () =>
+        reject(
+          new Error(
+            "账号服务正在唤醒，首次连接可能需要一分钟，请稍后点击重试。",
+          ),
+        ),
       timeoutMs,
     );
     promise.then(
