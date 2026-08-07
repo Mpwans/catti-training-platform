@@ -697,11 +697,17 @@ def unique_username(connection: sqlite3.Connection, candidate: str, user_id: str
     base = candidate if USERNAME_PATTERN.fullmatch(candidate) else "user"
     value = base
     suffix = 2
-    while row(
-        connection,
-        "SELECT id FROM users WHERE username = ? AND (? IS NULL OR id != ?)",
-        (value, user_id, user_id),
-    ):
+
+    def username_taken(username: str) -> dict[str, Any] | None:
+        if user_id is None:
+            return row(connection, "SELECT id FROM users WHERE username = ?", (username,))
+        return row(
+            connection,
+            "SELECT id FROM users WHERE username = ? AND id != ?",
+            (username, user_id),
+        )
+
+    while username_taken(value):
         marker = f"_{suffix}"
         value = f"{base[:15 - len(marker)]}{marker}"
         suffix += 1

@@ -2038,6 +2038,28 @@ def test_supabase_jwt_provider_validates_issuer_audience_and_email_state():
     assert provider.authenticate(wrong_audience) is None
 
 
+def test_unique_username_avoids_untyped_null_parameter_for_postgres():
+    app_module = importlib.import_module("backend.app")
+    calls = []
+
+    class Cursor:
+        def fetchone(self):
+            return None
+
+    class PostgresConnection:
+        dialect = "postgresql"
+
+        def execute(self, query, values=()):
+            calls.append((query, values))
+            return Cursor()
+
+    connection = PostgresConnection()
+    assert app_module.unique_username(connection, "cloud_user") == "cloud_user"
+    assert calls == [
+        ("SELECT id FROM users WHERE username = ?", ("cloud_user",))
+    ]
+
+
 def test_supabase_bearer_identity_claims_existing_business_user(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     local, local_user = register(app_module, "owner@example.test", "Owner")
