@@ -164,6 +164,24 @@ test("application shell delegates account and admin UI to dedicated components",
   assert.match(accountAdmin, /\/api\/v1\/admin\/content\//);
 });
 
+test("translation and admin views keep useful data visible while they synchronize", async () => {
+  const [app, accountAdmin, css] = await Promise.all([
+    readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/account-admin.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(app, /request<TranslationRecord\[\]>\(\s*"\/api\/translations"/);
+  assert.match(app, /const \[adminVisited, setAdminVisited\] = useState\(false\)/);
+  assert.match(app, /hidden=\{view !== "admin"\}/);
+  assert.match(app, /onContentVisibilityChanged=\{updateContentVisibility\}/);
+  assert.match(accountAdmin, /const \[loadedSections, setLoadedSections\]/);
+  assert.match(accountAdmin, /!initialLoading && active === "overview"/);
+  assert.match(accountAdmin, /onContentVisibilityChanged\(/);
+  assert.match(css, /\.library-sync-status\s*\{/);
+  assert.match(css, /\.admin-refreshing\s*\{/);
+});
+
 test("account and admin surfaces include responsive, bounded interaction styles", async () => {
   const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
 

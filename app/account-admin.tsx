@@ -849,6 +849,11 @@ type AdminWorkspaceProps = {
   currentUser: AccountUser;
   promptsPanel: ReactNode;
   onMessage: (message: string) => void;
+  onContentVisibilityChanged: (
+    resourceType: AdminContentItem["resource_type"],
+    resourceId: string,
+    published: boolean,
+  ) => void;
 };
 
 export function AdminWorkspace({
@@ -856,6 +861,7 @@ export function AdminWorkspace({
   currentUser,
   promptsPanel,
   onMessage,
+  onContentVisibilityChanged,
 }: AdminWorkspaceProps) {
   const sections = useMemo(() => adminSectionsForPermissions(permissions), [permissions]);
   const [active, setActive] = useState<AdminSectionId>(sections[0]?.id ?? "overview");
@@ -875,7 +881,9 @@ export function AdminWorkspace({
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [settingsReason, setSettingsReason] = useState("");
   const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loadingSection, setLoadingSection] = useState<AdminSectionId | null>(
+    null,
+  );
   const [error, setError] = useState("");
   const [reasonAction, setReasonAction] = useState<ReasonAction | null>(null);
   const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
@@ -883,6 +891,10 @@ export function AdminWorkspace({
   const [userRole, setUserRole] = useState("");
   const [userStatus, setUserStatus] = useState("");
   const [submissionStatus, setSubmissionStatus] = useState("pending");
+  const [loadedSections, setLoadedSections] = useState<Set<AdminSectionId>>(
+    () => new Set(),
+  );
+  const lastSubmissionStatusRef = useRef(submissionStatus);
   const [auditActor, setAuditActor] = useState("");
   const [auditAction, setAuditAction] = useState("");
   const [auditObject, setAuditObject] = useState("");
@@ -900,8 +912,12 @@ export function AdminWorkspace({
     [audit, auditActor, auditAction, auditObject, auditFrom, auditTo],
   );
 
-  const load = async (section: AdminSectionId = active) => {
-    setLoading(true);
+  const load = async (
+    section: AdminSectionId = active,
+    { force = false }: { force?: boolean } = {},
+  ) => {
+    if (!force && loadedSections.has(section)) return;
+    setLoadingSection(section);
     setError("");
     try {
       if (section === "overview")
@@ -937,28 +953,47 @@ export function AdminWorkspace({
       }
       if (section === "settings")
         setSettings(await request<PlatformSettings>("/api/v1/admin/settings"));
+      setLoadedSections((current) => {
+        if (current.has(section)) return current;
+        const next = new Set(current);
+        next.add(section);
+        return next;
+      });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "管理员数据加载失败");
     } finally {
-      setLoading(false);
+      setLoadingSection((current) =>
+        current === section ? null : current,
+      );
     }
   };
 
   useEffect(() => {
     if (!sections.some((section) => section.id === active)) return;
-    const handle = window.setTimeout(() => void load(active), 0);
+    const force =
+      active === "submissions" &&
+      lastSubmissionStatusRef.current !== submissionStatus;
+    lastSubmissionStatusRef.current = submissionStatus;
+    const handle = window.setTimeout(() => void load(active, { force }), 0);
     return () => window.clearTimeout(handle);
     // Filters are submitted explicitly to avoid firing a request for every key stroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, submissionStatus]);
 
-  const execute = async (action: (reason: string) => Promise<void>, reason: string, success: string) => {
+  const execute = async (
+    action: (reason: string) => Promise<unknown>,
+    reason: string,
+    success: string,
+    afterSuccess?: () => void,
+  ) => {
     setBusy(true);
     setError("");
     try {
       await action(reason);
+      afterSuccess?.();
       setReasonAction(null);
-      await load(active);
+      setLoadedSections(new Set());
+      await load(active, { force: true });
       onMessage(success);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "操作失败");
@@ -998,6 +1033,12 @@ export function AdminWorkspace({
             ),
           reason,
           publishing ? "公共内容已发布。" : "公共内容已下架。",
+          () =>
+            onContentVisibilityChanged(
+              item.resource_type,
+              item.id,
+              publishing,
+            ),
         ),
     });
   };
@@ -1016,7 +1057,8 @@ export function AdminWorkspace({
         body: JSON.stringify({ role, status, reason }),
       });
       setEditingUser(null);
-      await load("users");
+      setLoadedSections(new Set());
+      await load("users", { force: true });
       onMessage("用户角色与状态已更新。");
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "用户权限调整失败");
@@ -1027,6 +1069,11 @@ export function AdminWorkspace({
 
   if (!sections.length)
     return <section className="page-content"><div className="admin-empty">该账号没有后台权限。</div></section>;
+
+  const initialLoading =
+    loadingSection === active && !loadedSections.has(active);
+  const refreshing =
+    loadingSection === active && loadedSections.has(active);
 
   return (
     <section className="page-content admin-workspace">
@@ -1049,9 +1096,10 @@ export function AdminWorkspace({
         ))}
       </nav>
       {error && <p className="admin-error" role="alert">{error}</p>}
-      {loading && <p className="admin-loading" role="status">正在加载后台数据…</p>}
+      {initialLoading && <p className="admin-loading" role="status">正在加载后台数据…</p>}
+      {refreshing && <p className="admin-refreshing" role="status">正在同步最新后台数据…</p>}
 
-      {!loading && active === "overview" && dashboard && (
+      {!initialLoading && active === "overview" && dashboard && (
         <section className="admin-section" role="tabpanel">
           <div className="admin-metrics">
             <div><span>用户总数</span><b>{Object.values(dashboard.users).reduce((sum, value) => sum + value, 0)}</b></div>
@@ -1066,9 +1114,9 @@ export function AdminWorkspace({
         </section>
       )}
 
-      {!loading && active === "users" && (
+      {!initialLoading && active === "users" && (
         <section className="admin-section" role="tabpanel">
-          <form className="admin-filterbar" onSubmit={(event) => { event.preventDefault(); void load("users"); }}>
+          <form className="admin-filterbar" onSubmit={(event) => { event.preventDefault(); void load("users", { force: true }); }}>
             <input aria-label="搜索用户" placeholder="搜索用户名、显示名或邮箱" value={userQuery} onChange={(event) => setUserQuery(event.target.value)} />
             <select aria-label="按角色筛选" value={userRole} onChange={(event) => setUserRole(event.target.value)}><option value="">全部角色</option>{Object.entries(ROLE_LABELS).map(([role, label]) => <option value={role} key={role}>{label}</option>)}</select>
             <select aria-label="按状态筛选" value={userStatus} onChange={(event) => setUserStatus(event.target.value)}><option value="">全部状态</option>{Object.entries(STATUS_LABELS).map(([status, label]) => <option value={status} key={status}>{label}</option>)}</select>
@@ -1081,7 +1129,7 @@ export function AdminWorkspace({
         </section>
       )}
 
-      {!loading && active === "submissions" && (
+      {!initialLoading && active === "submissions" && (
         <section className="admin-section" role="tabpanel">
           <div className="admin-filterbar compact"><label>审核状态<select value={submissionStatus} onChange={(event) => setSubmissionStatus(event.target.value)}><option value="pending">待审核</option><option value="approved">已批准</option><option value="rejected">已驳回</option><option value="">全部</option></select></label></div>
           <div className="admin-list">
@@ -1117,11 +1165,11 @@ export function AdminWorkspace({
         </section>
       )}
 
-      {!loading && active === "content" && (
+      {!initialLoading && active === "content" && (
         <section className="admin-section admin-content-inventory" role="tabpanel">
           <header className="admin-section-heading">
             <div><h3>公共内容库存</h3><p>仅展示后台提供的安全元数据和投稿审批状态，不加载投稿者的私人正文、译文或来源配置。</p></div>
-            <button className="secondary-button" type="button" onClick={() => void load("content")}>刷新</button>
+            <button className="secondary-button" type="button" onClick={() => void load("content", { force: true })}>刷新</button>
           </header>
           <nav className="content-kind-tabs" aria-label="公共内容类型">
             {(Object.keys(CONTENT_LABELS) as (keyof AdminContentResponse)[]).map((kind) => (
@@ -1161,9 +1209,9 @@ export function AdminWorkspace({
           {!content[contentKind].length && <div className="admin-empty">该类型暂无可运营内容。</div>}
         </section>
       )}
-      {!loading && active === "prompts" && <section className="admin-section" role="tabpanel">{promptsPanel}</section>}
+      {!initialLoading && active === "prompts" && <section className="admin-section" role="tabpanel">{promptsPanel}</section>}
 
-      {!loading && active === "jobs" && (
+      {!initialLoading && active === "jobs" && (
         <section className="admin-section" role="tabpanel">
           <div className="admin-list">
             {jobs.map((job) => (
@@ -1189,7 +1237,7 @@ export function AdminWorkspace({
         </section>
       )}
 
-      {!loading && active === "audit" && (
+      {!initialLoading && active === "audit" && (
         <section className="admin-section" role="tabpanel">
           <div className="admin-filterbar audit-filterbar" aria-label="审计筛选">
             <input aria-label="按操作者筛选" placeholder="操作者 ID" value={auditActor} onChange={(event) => setAuditActor(event.target.value)} />
@@ -1203,7 +1251,7 @@ export function AdminWorkspace({
         </section>
       )}
 
-      {!loading && active === "settings" && settings && (
+      {!initialLoading && active === "settings" && settings && (
         <form className="admin-section platform-settings" role="tabpanel" onSubmit={async (event) => {
           event.preventDefault();
           setBusy(true);

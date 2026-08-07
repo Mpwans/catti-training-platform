@@ -125,6 +125,8 @@ button { cursor: pointer; }
 .model-answer-issues dt { color:#7b8a90; font-size:10px; font-weight:800; }
 .model-answer-issues dd { margin:0; color:#4e626b; font-size:11px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (max-width:800px) { .sticky-review-overview { position:static; }.trash-row { grid-template-columns:auto 1fr; }.trash-row button { grid-row:2; }.translation-annotation { min-height:220px; } }
+.library-sync-status { margin:9px 0 0 !important; color:#68818a !important; font-size:10px !important; }
+.admin-refreshing { margin:16px 0 0; border:1px solid #e0e8e5; border-radius:6px; background:#f8faf8; padding:10px 12px; color:#75878d; font-size:11px; }
 @media (max-width: 800px) { .library-manage-filter,.translation-filter { grid-template-columns:1fr; }.translation-library-hero,.source-manage-row { align-items:stretch; flex-direction:column; }.translation-library-hero .primary-button { width:100%; }.library-manage-actions { justify-content:flex-start; }.translation-editor-form { min-width:0; } }
 
 /* Account and administration shell */

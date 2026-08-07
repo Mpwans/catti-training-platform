@@ -2,6 +2,7 @@
 
 import {
   FormEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -50,6 +51,11 @@ type View =
   | "settings"
   | "admin"
   | "trash";
+type PublicContentResourceType =
+  | "materials"
+  | "translations"
+  | "references"
+  | "sources";
 type Panel = "models" | "reference" | "terms";
 type Severity = "critical" | "major" | "minor" | "uncertain";
 
@@ -596,6 +602,7 @@ function HighlightedText({
 
 export function CattiApp() {
   const [view, setView] = useState<View>("home");
+  const [adminVisited, setAdminVisited] = useState(false);
   const [data, setData] = useState<Bootstrap>({
     owner: { id: "", display_name: "", role: "learner" },
     materials: [],
@@ -608,6 +615,7 @@ export function CattiApp() {
     subscriptions: [],
     subscriptionItems: [],
   });
+  const [translationsSyncing, setTranslationsSyncing] = useState(false);
   const [selectedMaterialId, setSelectedMaterialId] = useState("");
   const [activeTranslationId, setActiveTranslationId] = useState<string | null>(
     null,
@@ -692,6 +700,8 @@ export function CattiApp() {
     evaluationTaskControllerRef.current?.abort();
     evaluationTaskControllerRef.current = null;
     setView("home");
+    setAdminVisited(false);
+    setTranslationsSyncing(false);
     setSelectedMaterialId("");
     setActiveTranslationId(null);
     setTranslation("");
@@ -1207,6 +1217,72 @@ export function CattiApp() {
       setMessage("本地 API 尚未启动。界面已加载，启动后端后即可保存与评阅。");
     }
   };
+
+  const refreshTranslationLibrary = useCallback(async () => {
+    setTranslationsSyncing(true);
+    try {
+      const translations = await request<TranslationRecord[]>(
+        "/api/translations",
+      );
+      setData((current) => ({ ...current, translations }));
+    } catch {
+      // Keep the last successful library view visible if a background sync fails.
+    } finally {
+      setTranslationsSyncing(false);
+    }
+  }, []);
+
+  const updateContentVisibility = useCallback(
+    (
+      resourceType: PublicContentResourceType,
+      resourceId: string,
+      published: boolean,
+    ) => {
+      const visibility = published ? "public" : "private";
+      const status = published
+        ? "published"
+        : resourceType === "sources"
+          ? "verified"
+          : "draft";
+      const updateItems = <
+        T extends { id: string; visibility?: string; status?: string },
+      >(
+        items: T[],
+      ) =>
+        items.map((item) =>
+          item.id === resourceId ? { ...item, visibility, status } : item,
+        );
+
+      setData((current) => {
+        if (resourceType === "materials")
+          return { ...current, materials: updateItems(current.materials) };
+        if (resourceType === "translations")
+          return {
+            ...current,
+            translations: updateItems(current.translations),
+          };
+        if (resourceType === "sources")
+          return { ...current, sources: updateItems(current.sources) };
+        return {
+          ...current,
+          materials: current.materials.map((material) => ({
+            ...material,
+            references: updateItems(material.references),
+          })),
+        };
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (view !== "translations" || !auth?.authenticated) return;
+    const handle = window.setTimeout(
+      () => void refreshTranslationLibrary(),
+      0,
+    );
+    return () => window.clearTimeout(handle);
+  }, [auth?.authenticated, refreshTranslationLibrary, view]);
 
   const completeAuth = async () => {
     const status = await loadAccountSession();
@@ -2316,6 +2392,7 @@ export function CattiApp() {
               className={`nav-item ${view === id ? "active" : ""}`}
               onClick={() => {
                 setView(id);
+                if (id === "admin") setAdminVisited(true);
                 if (id === "trash") void loadTrash();
               }}
             >
@@ -2752,6 +2829,7 @@ export function CattiApp() {
             translations={data.translations ?? []}
             materials={data.materials}
             busy={busy}
+            syncing={translationsSyncing}
             canSubmit={canSubmit}
             onAdd={() =>
               setTranslationEditor({
@@ -3707,12 +3785,15 @@ export function CattiApp() {
 
         {view === "trash" && <TrashPage items={trashItems} busy={busy} onRestore={restoreTrash} onDelete={deleteTrash} onEmpty={async () => { if (!window.confirm("清空回收站中的译文、参考译文、术语、复盘项与来源吗？材料及其依赖需逐项确认，默认不会批量删除。")) return; await request("/api/trash/empty", { method: "POST", body: JSON.stringify({ kinds: ["translation", "reference", "term", "review", "source"], delete_dependencies: false }) }); await refresh(true); await loadTrash(); setMessage("回收站已清理；材料仍需逐项确认永久删除。"); }} />}
 
-        {view === "admin" && (
-          <AdminWorkspace
-            permissions={auth.permissions}
-            currentUser={currentUser}
-            onMessage={setMessage}
-            promptsPanel={
+        {hasAdminAccess && adminVisited && (
+          <div hidden={view !== "admin"}>
+            <AdminWorkspace
+              key={currentUser.id}
+              permissions={auth.permissions}
+              currentUser={currentUser}
+              onMessage={setMessage}
+              onContentVisibilityChanged={updateContentVisibility}
+              promptsPanel={
               <div className="admin-prompt-panel">
                 <div className="section-title">
                   <div>
@@ -3758,8 +3839,9 @@ export function CattiApp() {
                     </article>
                   ))}
               </div>
-            }
-          />
+              }
+            />
+          </div>
         )}
       </section>
 
@@ -5302,6 +5384,7 @@ function TranslationLibraryPage({
   translations,
   materials,
   busy,
+  syncing,
   canSubmit,
   onAdd,
   onEdit,
@@ -5312,6 +5395,7 @@ function TranslationLibraryPage({
   translations: TranslationRecord[];
   materials: Material[];
   busy: boolean;
+  syncing: boolean;
   canSubmit: boolean;
   onAdd: () => void;
   onEdit: (translation: TranslationRecord) => void;
@@ -5348,6 +5432,11 @@ function TranslationLibraryPage({
           <p>
             将自己的译文作为可持续改写、分类和复盘的学习资产保存；参考译文仍独立保留在材料里，不会混淆。
           </p>
+          {syncing && (
+            <p className="library-sync-status" role="status">
+              正在同步最新发布状态…
+            </p>
+          )}
         </div>
         <button className="primary-button" onClick={onAdd}>
           ＋ 手动录入译文
