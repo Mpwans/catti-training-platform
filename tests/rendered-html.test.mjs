@@ -24,7 +24,7 @@ test("server-renders the CATTI training workbench", async () => {
   const html = await response.text();
   assert.match(html, /<html lang="zh-CN">/);
   assert.match(html, /<title>译研台｜CATTI 日语二笔训练<\/title>/);
-  assert.match(html, /本地优先翻译工作台/);
+  assert.match(html, /云端账号/);
   assert.match(html, /资料库/);
   assert.match(html, /翻译练习/);
   assert.match(html, /复盘中心/);

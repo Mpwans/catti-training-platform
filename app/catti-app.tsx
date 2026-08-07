@@ -482,8 +482,32 @@ function dateLabel(value?: string) {
   }).format(new Date(value));
 }
 
+const AUTH_INITIALIZATION_TIMEOUT_MS = 30_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("账号服务响应超时，请稍后重试。")),
+      timeoutMs,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function loadAccountSession(): Promise<SessionState> {
-  return (await authController.initialize()) as SessionState;
+  return (await withTimeout(
+    authController.initialize(),
+    AUTH_INITIALIZATION_TIMEOUT_MS,
+  )) as SessionState;
 }
 
 function HighlightedText({
@@ -609,6 +633,9 @@ export function CattiApp() {
   const [showAddProvider, setShowAddProvider] = useState(false);
   const [showAddSubscription, setShowAddSubscription] = useState(false);
   const [auth, setAuth] = useState<SessionState | null>(null);
+  const [authInitializationError, setAuthInitializationError] = useState("");
+  const [authRetryKey, setAuthRetryKey] = useState(0);
+  const authAttemptRef = useRef(0);
   const [accountCenterOpen, setAccountCenterOpen] = useState(false);
   const [avatarVersion, setAvatarVersion] = useState(0);
   const [termPanels, setTermPanels] = useState<Term[]>([]);
@@ -1220,10 +1247,14 @@ export function CattiApp() {
 
   useEffect(() => {
     let active = true;
+    const attempt = ++authAttemptRef.current;
+    let sessionLoaded = false;
     const loadInitialData = async () => {
       try {
         const status = await loadAccountSession();
-        if (!active) return;
+        if (!active || attempt !== authAttemptRef.current) return;
+        sessionLoaded = true;
+        setAuthInitializationError("");
         setAuth(status);
         if (!status.authenticated) {
           setMessage(
@@ -1236,7 +1267,7 @@ export function CattiApp() {
           return;
         }
         const next = await request<Bootstrap>("/api/bootstrap");
-        if (!active) return;
+        if (!active || attempt !== authAttemptRef.current) return;
         setData(next);
         if (next.materials[0]) setSelectedMaterialId(next.materials[0].id);
         setSelectedProviders(
@@ -1248,7 +1279,16 @@ export function CattiApp() {
             .map((item) => item.id),
         );
         setMessage("本地资料库已就绪");
-      } catch {
+      } catch (reason) {
+        if (!active || attempt !== authAttemptRef.current) return;
+        if (!sessionLoaded) {
+          setAuthInitializationError(
+            reason instanceof Error && reason.message
+              ? reason.message
+              : "账号服务暂时无法连接，请稍后重试。",
+          );
+          return;
+        }
         if (active)
           setMessage(
             "本地 API 尚未启动。界面已加载，启动后端后即可保存与评阅。",
@@ -1260,7 +1300,7 @@ export function CattiApp() {
       active = false;
       authController.dispose();
     };
-  }, []);
+  }, [authRetryKey]);
 
   useEffect(() => {
     if (!timerRunning || timer === 0) return;
@@ -1523,18 +1563,41 @@ export function CattiApp() {
     translation,
   ]);
 
-  if (!auth)
+  if (!auth) {
+    if (authInitializationError)
+      return (
+        <main className="auth-shell">
+          <div className="auth-card">
+            <p className="eyebrow">CATTI 日语二笔</p>
+            <h1>账号服务暂时不可用</h1>
+            <p className="auth-error" role="alert">
+              {authInitializationError}
+            </p>
+            <button
+              className="primary-button full"
+              type="button"
+              onClick={() => {
+                setAuthInitializationError("");
+                setAuthRetryKey((value) => value + 1);
+              }}
+            >
+              重试认证
+            </button>
+          </div>
+        </main>
+      );
     return (
       <main className="auth-shell">
         <div className="auth-card">
           <p className="eyebrow">CATTI 日语二笔</p>
-          <h1>正在检查本地账号…</h1>
+          <h1>正在检查账号…</h1>
           <span className="auth-test-copy">
-            本地优先翻译工作台 · 资料库 · 翻译练习 · 复盘中心
+            云端账号 · 资料库 · 翻译练习 · 复盘中心
           </span>
         </div>
       </main>
     );
+  }
   if (!auth.authenticated || !auth.user)
     return (
       <AuthGate

@@ -45,7 +45,10 @@ export type SupabaseLike = {
     signUp(payload: {
       email: string;
       password: string;
-      options: { data: { display_name: string } };
+      options: {
+        data: { display_name: string };
+        emailRedirectTo?: string;
+      };
     }): Promise<{ data: { session: CloudSession | null }; error: CloudError }>;
     signOut(options?: { scope: "global" }): Promise<{ error: CloudError }>;
     resetPasswordForEmail(
@@ -74,7 +77,20 @@ function unauthenticated(mode: AuthMode, configured: boolean): AuthSessionState 
 }
 
 function authMessage(error: CloudError, fallback: string) {
-  if (error) throw new Error(error.message || fallback);
+  if (!error) return;
+  const message = error.message?.trim() || fallback;
+  if (/invalid login credentials/i.test(message))
+    throw new Error("邮箱或密码不正确；新注册账号请先点击验证邮件。");
+  if (/email not confirmed/i.test(message))
+    throw new Error("邮箱尚未验证，请先点击验证邮件后再登录。");
+  if (/pkce|code verifier|implicit grant flow/i.test(message))
+    throw new Error("验证链接无法在当前浏览器恢复，请重新注册并在邮件中打开最新链接。");
+  throw new Error(message);
+}
+
+function browserRedirectUrl(): string | undefined {
+  if (typeof window === "undefined" || !window.location?.origin) return undefined;
+  return new URL("/", window.location.origin).toString();
 }
 
 export function createAuthController(options: AuthControllerOptions) {
@@ -163,7 +179,10 @@ export function createAuthController(options: AuthControllerOptions) {
     const result = await supabase!.auth.signUp({
       email,
       password,
-      options: { data: { display_name: displayName } },
+      options: {
+        data: { display_name: displayName },
+        emailRedirectTo: browserRedirectUrl(),
+      },
     });
     authMessage(result.error, "云端注册失败");
     setCloudSession(result.data.session);

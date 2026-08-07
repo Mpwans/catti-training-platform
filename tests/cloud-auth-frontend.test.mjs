@@ -219,9 +219,18 @@ test("Supabase signup never assigns a privileged role and reports email verifica
   };
   const controller = createAuthController({ api, createSupabaseClient: () => supabase });
   await controller.initialize();
-  const result = await controller.signUp("new@example.test", "password-123", "新用户");
+  const previousWindow = globalThis.window;
+  globalThis.window = { location: { origin: "https://app.example.test" } };
+  let result;
+  try {
+    result = await controller.signUp("new@example.test", "password-123", "新用户");
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 
   assert.deepEqual(signupPayload.options.data, { display_name: "新用户" });
+  assert.equal(signupPayload.options.emailRedirectTo, "https://app.example.test/");
   assert.equal("role" in signupPayload.options.data, false);
   assert.equal(result.requiresEmailVerification, true);
 });
@@ -249,6 +258,8 @@ test("account, public library and admin source expose required cloud interaction
   assert.match(app, /authController\.initialize/);
   assert.match(app, /authController\.signIn/);
   assert.match(app, /authController\.signUp/);
+  assert.match(app, /authInitializationError/);
+  assert.match(app, /重试认证/);
   assert.match(app, /邮箱未验证/);
   assert.match(app, /<PublicLibrary/);
   assert.doesNotMatch(app, /request\(`\/api\/auth\/\$\{mode/);
