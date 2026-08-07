@@ -44,6 +44,15 @@ export default defineConfig(async () => {
   const { cloudflare } = await import("@cloudflare/vite-plugin");
 
   return {
+    // Cloudflare's Git builds expose public build variables to Vite, while
+    // the RSC child worker may not receive dashboard runtime variables.
+    define: process.env.CATTI_API_ORIGIN?.trim()
+      ? {
+          "process.env.CATTI_API_ORIGIN": JSON.stringify(
+            process.env.CATTI_API_ORIGIN.trim(),
+          ),
+        }
+      : undefined,
     server: isCodexSeatbeltSandbox
       ? { watch: { useFsEvents: false, usePolling: true } }
       : undefined,
