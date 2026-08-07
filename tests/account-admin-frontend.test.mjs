@@ -171,7 +171,9 @@ test("translation and admin views keep useful data visible while they synchroniz
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
 
-  assert.match(app, /request<TranslationRecord\[\]>\(\s*"\/api\/translations"/);
+  assert.match(app, /type WorkspaceSection/);
+  assert.match(app, /`\/api\/workspace\?section=\$\{section\}`/);
+  assert.match(app, /mergeWorkspacePayload/);
   assert.match(app, /const \[adminVisited, setAdminVisited\] = useState\(false\)/);
   assert.match(app, /hidden=\{view !== "admin"\}/);
   assert.match(app, /onContentVisibilityChanged=\{updateContentVisibility\}/);
@@ -180,6 +182,19 @@ test("translation and admin views keep useful data visible while they synchroniz
   assert.match(accountAdmin, /onContentVisibilityChanged\(/);
   assert.match(css, /\.library-sync-status\s*\{/);
   assert.match(css, /\.admin-refreshing\s*\{/);
+});
+
+test("workspace actions update the visible list before background confirmation", async () => {
+  const app = await readFile(
+    new URL("../app/catti-app.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(app, /pending-translation-\$\{Date\.now\(\)\}/);
+  assert.match(app, /正在保存译文/);
+  assert.match(app, /pending-review-event-\$\{Date\.now\(\)\}/);
+  assert.match(app, /is_syncing: true/);
+  assert.match(app, /正在载入材料正文、分段和参考译文/);
 });
 
 test("account and admin surfaces include responsive, bounded interaction styles", async () => {

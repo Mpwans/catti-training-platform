@@ -51,6 +51,24 @@ type View =
   | "settings"
   | "admin"
   | "trash";
+type WorkspaceSection =
+  | "home"
+  | "library"
+  | "translations"
+  | "review"
+  | "terms"
+  | "settings"
+  | "admin";
+const workspaceSectionForView: Partial<Record<View, WorkspaceSection>> = {
+  home: "home",
+  library: "library",
+  translations: "translations",
+  practice: "home",
+  review: "review",
+  terms: "terms",
+  settings: "settings",
+  admin: "admin",
+};
 type PublicContentResourceType =
   | "materials"
   | "translations"
@@ -107,6 +125,9 @@ type Material = {
     note: string;
     created_at: string;
   } | null;
+  detail_loaded?: boolean;
+  segment_count?: number;
+  reference_count?: number;
 };
 
 type Segment = {
@@ -227,6 +248,7 @@ type TranslationRecord = {
   segment_translations_json?: string;
   version_count?: number;
   is_owner?: boolean;
+  is_syncing?: boolean;
 };
 type TranslationDraft = Omit<
   TranslationRecord,
@@ -300,6 +322,7 @@ type ReviewItem = {
   target_snapshot?: string;
   material_id?: string;
   attempt_id?: string;
+  is_syncing?: boolean;
 };
 type PromptPurpose =
   "review" | "reference_translation" | "report_summary" | "document_cleanup";
@@ -448,6 +471,7 @@ type Bootstrap = {
   subscriptions?: Subscription[];
   subscriptionItems?: SubscriptionItem[];
 };
+type WorkspacePayload = Partial<Bootstrap>;
 const severityName: Record<Severity, string> = {
   critical: "严重",
   major: "主要",
@@ -468,6 +492,51 @@ function decode<T>(value: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function mergeMaterialSummaries(
+  current: Material[],
+  incoming: Material[],
+): Material[] {
+  const byId = new Map(current.map((material) => [material.id, material]));
+  return incoming.map((material) => {
+    if (material.detail_loaded) return material;
+    const cached = byId.get(material.id);
+    if (
+      !cached?.detail_loaded ||
+      cached.current_revision_id !== material.current_revision_id
+    )
+      return material;
+    return {
+      ...material,
+      current_text: cached.current_text,
+      references: cached.references,
+      ai_references: cached.ai_references,
+      segments: cached.segments,
+      pending_extraction: material.pending_extraction,
+      detail_loaded: true,
+    };
+  });
+}
+
+function mergeWorkspacePayload(
+  current: Bootstrap,
+  payload: WorkspacePayload,
+): Bootstrap {
+  return {
+    owner: payload.owner ?? current.owner,
+    materials: payload.materials
+      ? mergeMaterialSummaries(current.materials, payload.materials)
+      : current.materials,
+    sources: payload.sources ?? current.sources,
+    providers: payload.providers ?? current.providers,
+    terms: payload.terms ?? current.terms,
+    translations: payload.translations ?? current.translations,
+    reviewItems: payload.reviewItems ?? current.reviewItems,
+    prompts: payload.prompts ?? current.prompts,
+    subscriptions: payload.subscriptions ?? current.subscriptions,
+    subscriptionItems: payload.subscriptionItems ?? current.subscriptionItems,
+  };
 }
 
 function prettyTime(value: number) {
@@ -615,7 +684,14 @@ export function CattiApp() {
     subscriptions: [],
     subscriptionItems: [],
   });
-  const [translationsSyncing, setTranslationsSyncing] = useState(false);
+  const [workspaceLoading, setWorkspaceLoading] = useState<
+    Set<WorkspaceSection>
+  >(() => new Set());
+  const workspaceLoadedSectionsRef = useRef<Set<WorkspaceSection>>(new Set());
+  const workspaceRequestsRef = useRef<
+    Map<WorkspaceSection, Promise<void>>
+  >(new Map());
+  const workspaceEpochRef = useRef(0);
   const [selectedMaterialId, setSelectedMaterialId] = useState("");
   const [activeTranslationId, setActiveTranslationId] = useState<string | null>(
     null,
@@ -699,9 +775,12 @@ export function CattiApp() {
   const resetUserScopedState = () => {
     evaluationTaskControllerRef.current?.abort();
     evaluationTaskControllerRef.current = null;
+    workspaceEpochRef.current += 1;
+    workspaceLoadedSectionsRef.current.clear();
+    workspaceRequestsRef.current.clear();
     setView("home");
     setAdminVisited(false);
-    setTranslationsSyncing(false);
+    setWorkspaceLoading(new Set());
     setSelectedMaterialId("");
     setActiveTranslationId(null);
     setTranslation("");
@@ -1071,58 +1150,128 @@ export function CattiApp() {
     }
   };
   const saveTranslationRecord = async (draft: TranslationDraft) => {
-    setBusy(true);
+    const existing = draft.id
+      ? data.translations.find((item) => item.id === draft.id)
+      : undefined;
+    const optimisticId = draft.id ?? `pending-translation-${Date.now()}`;
+    const timestamp = new Date().toISOString();
+    const payload = {
+      title: draft.title,
+      text: draft.text,
+      category: draft.category || "未分类",
+      tags: draft.tags || [],
+      material_id: draft.material_id || null,
+      revision_id: draft.revision_id || null,
+      attempt_id: draft.attempt_id || null,
+      source_label: draft.source_label || "手动保存译文",
+      answer_mode: draft.answer_mode || "full",
+      segment_translations: decode<{ segment_id: string; text: string }[]>(
+        draft.segment_translations_json || "[]",
+        [],
+      ),
+      reason: draft.id ? "从练习台更新译文库" : "从练习台存入译文库",
+    };
+    const optimistic: TranslationRecord = {
+      id: optimisticId,
+      title: payload.title,
+      text: payload.text,
+      category: payload.category,
+      tags_json: JSON.stringify(payload.tags),
+      material_id: payload.material_id,
+      material_title:
+        data.materials.find((item) => item.id === payload.material_id)?.title ??
+        null,
+      revision_id: payload.revision_id,
+      attempt_id: payload.attempt_id,
+      source_label: payload.source_label,
+      visibility: existing?.visibility ?? "private",
+      status: existing?.status ?? "draft",
+      created_at: existing?.created_at ?? timestamp,
+      updated_at: timestamp,
+      answer_mode: payload.answer_mode,
+      segment_translations_json: JSON.stringify(payload.segment_translations),
+      version_count: existing?.version_count ?? 1,
+      is_owner: existing?.is_owner ?? true,
+      is_syncing: true,
+    };
+    setData((current) => ({
+      ...current,
+      translations: draft.id
+        ? current.translations.map((item) =>
+            item.id === draft.id ? optimistic : item,
+          )
+        : [optimistic, ...current.translations],
+    }));
+    setTranslationEditor(null);
+    setActiveTranslationId(optimisticId);
+    setMessage(draft.id ? "正在保存译文修改…" : "正在保存译文…");
     try {
-      const payload = {
-        title: draft.title,
-        text: draft.text,
-        category: draft.category || "未分类",
-        tags: draft.tags || [],
-        material_id: draft.material_id || null,
-        revision_id: draft.revision_id || null,
-        attempt_id: draft.attempt_id || null,
-        source_label: draft.source_label || "手动保存译文",
-        answer_mode: draft.answer_mode || "full",
-        segment_translations: decode<{ segment_id: string; text: string }[]>(
-          draft.segment_translations_json || "[]",
-          [],
-        ),
-        reason: draft.id ? "从练习台更新译文库" : "从练习台存入译文库",
-      };
-      await request<TranslationRecord>(
+      const saved = await request<TranslationRecord>(
         draft.id ? `/api/translations/${draft.id}` : "/api/translations",
         { method: draft.id ? "PUT" : "POST", body: JSON.stringify(payload) },
       );
-      await refresh(true);
-      setTranslationEditor(null);
-      if (draft.id) setActiveTranslationId(draft.id);
+      setData((current) => ({
+        ...current,
+        translations: current.translations.map((item) =>
+          item.id === optimisticId ? { ...saved, is_syncing: false } : item,
+        ),
+      }));
+      setActiveTranslationId(saved.id);
       setMessage(
         draft.id
           ? "译文库已创建新的修订版本，旧版本仍保留。"
-          : "译文已保存到独立译文库。 ",
+          : "译文已保存到独立译文库。",
       );
     } catch (error) {
+      setData((current) => ({
+        ...current,
+        translations: draft.id
+          ? current.translations.map((item) =>
+              item.id === optimisticId ? (existing ?? item) : item,
+            )
+          : current.translations.filter((item) => item.id !== optimisticId),
+      }));
+      setActiveTranslationId(draft.id ?? null);
+      setTranslationEditor(draft);
       setMessage(error instanceof Error ? error.message : "译文保存失败");
-    } finally {
-      setBusy(false);
     }
   };
   const deleteTranslationRecord = async (
     translationRecord: TranslationRecord,
   ) => {
     if (!window.confirm(`归档译文“${translationRecord.title}”吗？`)) return;
-    setBusy(true);
+    const originalIndex = data.translations.findIndex(
+      (item) => item.id === translationRecord.id,
+    );
+    const wasActive = activeTranslationId === translationRecord.id;
+    setData((current) => ({
+      ...current,
+      translations: current.translations.filter(
+        (item) => item.id !== translationRecord.id,
+      ),
+    }));
+    if (wasActive) setActiveTranslationId(null);
+    setMessage("译文已移入回收站，正在同步…");
     try {
       await request<{ ok: boolean }>(
         `/api/translations/${translationRecord.id}`,
         { method: "DELETE" },
       );
-      await refresh(true);
-      setMessage("译文已从活跃译文库归档。 ");
+      setMessage("译文已从活跃译文库归档。");
     } catch (error) {
+      setData((current) => {
+        if (current.translations.some((item) => item.id === translationRecord.id))
+          return current;
+        const translations = [...current.translations];
+        translations.splice(
+          Math.max(0, originalIndex),
+          0,
+          translationRecord,
+        );
+        return { ...current, translations };
+      });
+      if (wasActive) setActiveTranslationId(translationRecord.id);
       setMessage(error instanceof Error ? error.message : "译文归档失败");
-    } finally {
-      setBusy(false);
     }
   };
   const saveCurrentTranslationToLibrary = () => {
@@ -1197,7 +1346,7 @@ export function CattiApp() {
         : [...current, term],
     );
 
-  const refresh = async (quiet = false) => {
+  const refreshAll = async (quiet = false) => {
     try {
       const next = await request<Bootstrap>("/api/bootstrap");
       setData(next);
@@ -1218,19 +1367,103 @@ export function CattiApp() {
     }
   };
 
-  const refreshTranslationLibrary = useCallback(async () => {
-    setTranslationsSyncing(true);
-    try {
-      const translations = await request<TranslationRecord[]>(
-        "/api/translations",
-      );
-      setData((current) => ({ ...current, translations }));
-    } catch {
-      // Keep the last successful library view visible if a background sync fails.
-    } finally {
-      setTranslationsSyncing(false);
+  const loadWorkspaceSection = useCallback(
+    async (
+      section: WorkspaceSection,
+      { force = false, quiet = true }: { force?: boolean; quiet?: boolean } = {},
+    ) => {
+      const inFlight = workspaceRequestsRef.current.get(section);
+      if (inFlight) return inFlight;
+      if (!force && workspaceLoadedSectionsRef.current.has(section)) return;
+
+      const epoch = workspaceEpochRef.current;
+      const task = (async () => {
+        setWorkspaceLoading((current) => {
+          const next = new Set(current);
+          next.add(section);
+          return next;
+        });
+        try {
+          const payload = await request<WorkspacePayload>(
+            `/api/workspace?section=${section}`,
+          );
+          if (workspaceEpochRef.current !== epoch) return;
+          setData((current) => mergeWorkspacePayload(current, payload));
+          if (payload.materials) {
+            setSelectedMaterialId((current) => {
+              if (payload.materials?.some((item) => item.id === current))
+                return current;
+              return payload.materials?.[0]?.id ?? "";
+            });
+          }
+          if (payload.providers) {
+            setSelectedProviders((current) => {
+              const verified =
+                payload.providers
+                  ?.filter(
+                    (item) =>
+                      item.enabled && item.connection_status === "verified",
+                  )
+                  .map((item) => item.id) ?? [];
+              return current.length
+                ? current.filter((id) => verified.includes(id))
+                : verified.slice(0, 2);
+            });
+          }
+          workspaceLoadedSectionsRef.current.add(section);
+        } catch (error) {
+          if (!quiet && workspaceEpochRef.current === epoch)
+            setMessage(
+              error instanceof Error
+                ? error.message
+                : "工作区数据暂时无法同步，请稍后重试。",
+            );
+        } finally {
+          if (workspaceEpochRef.current === epoch) {
+            setWorkspaceLoading((current) => {
+              const next = new Set(current);
+              next.delete(section);
+              return next;
+            });
+          }
+          if (workspaceRequestsRef.current.get(section) === task)
+            workspaceRequestsRef.current.delete(section);
+        }
+      })();
+      workspaceRequestsRef.current.set(section, task);
+      return task;
+    },
+    [],
+  );
+
+  const refresh = async (quiet = false) => {
+    if (view === "trash") {
+      await refreshAll(quiet);
+      return;
     }
-  }, []);
+    const section = workspaceSectionForView[view] ?? "home";
+    await loadWorkspaceSection(section, { force: true, quiet });
+    if (view === "practice" && selectedMaterialId) {
+      try {
+        const material = await request<Material>(
+          `/api/materials/${selectedMaterialId}`,
+        );
+        setData((current) => ({
+          ...current,
+          materials: current.materials.map((item) =>
+            item.id === material.id ? material : item,
+          ),
+        }));
+      } catch (error) {
+        if (!quiet)
+          setMessage(
+            error instanceof Error
+              ? error.message
+              : "材料详情暂时无法同步，请稍后重试。",
+          );
+      }
+    }
+  };
 
   const updateContentVisibility = useCallback(
     (
@@ -1276,19 +1509,21 @@ export function CattiApp() {
   );
 
   useEffect(() => {
-    if (view !== "translations" || !auth?.authenticated) return;
+    if (!auth?.authenticated) return;
+    const section = workspaceSectionForView[view];
+    if (!section) return;
     const handle = window.setTimeout(
-      () => void refreshTranslationLibrary(),
+      () => void loadWorkspaceSection(section),
       0,
     );
     return () => window.clearTimeout(handle);
-  }, [auth?.authenticated, refreshTranslationLibrary, view]);
+  }, [auth?.authenticated, loadWorkspaceSection, view]);
 
   const completeAuth = async () => {
     const status = await loadAccountSession();
     resetUserScopedState();
     setAuth(status);
-    await refresh(true);
+    await loadWorkspaceSection("home", { force: true });
     setMessage(
       status.auth_mode === "supabase"
         ? "已登录云端账号，数据按账号隔离保存。"
@@ -1348,19 +1583,9 @@ export function CattiApp() {
           );
           return;
         }
-        const next = await request<Bootstrap>("/api/bootstrap");
+        await loadWorkspaceSection("home", { force: true });
         if (!active || attempt !== authAttemptRef.current) return;
-        setData(next);
-        if (next.materials[0]) setSelectedMaterialId(next.materials[0].id);
-        setSelectedProviders(
-          next.providers
-            .filter(
-              (item) => item.enabled && item.connection_status === "verified",
-            )
-            .slice(0, 2)
-            .map((item) => item.id),
-        );
-        setMessage("本地资料库已就绪");
+        setMessage("工作台摘要已就绪，其他页面会按需同步。");
       } catch (reason) {
         if (!active || attempt !== authAttemptRef.current) return;
         if (!sessionLoaded) {
@@ -1382,7 +1607,7 @@ export function CattiApp() {
       active = false;
       authController.dispose();
     };
-  }, [authRetryKey]);
+  }, [authRetryKey, loadWorkspaceSection]);
 
   useEffect(() => {
     if (!timerRunning || timer === 0) return;
@@ -1398,7 +1623,48 @@ export function CattiApp() {
   }, [timer]);
 
   useEffect(() => {
-    if (view !== "practice" || !practiceMaterialId || !auth?.authenticated)
+    if (
+      view !== "practice" ||
+      !practiceMaterialId ||
+      !auth?.authenticated ||
+      selectedMaterial?.detail_loaded
+    )
+      return;
+    let active = true;
+    void request<Material>(`/api/materials/${practiceMaterialId}`)
+      .then((material) => {
+        if (!active) return;
+        setData((current) => ({
+          ...current,
+          materials: current.materials.map((item) =>
+            item.id === material.id ? material : item,
+          ),
+        }));
+        setSourceDraft(material.current_text);
+      })
+      .catch((error) => {
+        if (active)
+          setMessage(
+            error instanceof Error ? error.message : "材料正文加载失败，请重试。",
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    auth?.authenticated,
+    practiceMaterialId,
+    selectedMaterial?.detail_loaded,
+    view,
+  ]);
+
+  useEffect(() => {
+    if (
+      view !== "practice" ||
+      !practiceMaterialId ||
+      !auth?.authenticated ||
+      !selectedMaterial?.detail_loaded
+    )
       return;
     const materialId = practiceMaterialId;
     const revisionId = practiceRevisionId;
@@ -1475,6 +1741,7 @@ export function CattiApp() {
     practiceRevisionId,
     activeTranslationId,
     auth?.authenticated,
+    selectedMaterial?.detail_loaded,
     verifiedProviderIds,
     view,
   ]);
@@ -2011,26 +2278,91 @@ export function CattiApp() {
     item: ReviewItem,
     action: "again" | "hard" | "mastered",
   ) => {
+    const intervalDays = { again: 1, hard: 3, mastered: 30 }[action];
+    const timestamp = new Date().toISOString();
+    const nextReviewAt = new Date(
+      Date.now() + intervalDays * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const optimistic: ReviewItem = {
+      ...item,
+      status: action === "mastered" ? "mastered" : "learning",
+      next_review_at: nextReviewAt,
+      events: [
+        {
+          id: `pending-review-event-${Date.now()}`,
+          action,
+          previous_status: item.status,
+          next_review_at: nextReviewAt,
+          created_at: timestamp,
+        },
+        ...(item.events ?? []),
+      ],
+      is_syncing: true,
+    };
+    setData((current) => ({
+      ...current,
+      reviewItems: current.reviewItems.map((currentItem) =>
+        currentItem.id === item.id ? optimistic : currentItem,
+      ),
+    }));
+    setReviewDetail((current) =>
+      current?.id === item.id ? optimistic : current,
+    );
+    setMessage("复习进度已更新，正在同步…");
     try {
-      await request(`/api/review-items/${item.id}/grade`, {
+      const saved = await request<ReviewItem>(`/api/review-items/${item.id}/grade`, {
         method: "POST",
         body: JSON.stringify({ action }),
       });
-      await refresh(true);
+      const confirmed = { ...saved, is_syncing: false };
+      setData((current) => ({
+        ...current,
+        reviewItems: current.reviewItems.map((currentItem) =>
+          currentItem.id === item.id ? confirmed : currentItem,
+        ),
+      }));
+      setReviewDetail((current) =>
+        current?.id === item.id ? confirmed : current,
+      );
       setMessage("复习进度已保存。");
     } catch (error) {
+      setData((current) => ({
+        ...current,
+        reviewItems: current.reviewItems.map((currentItem) =>
+          currentItem.id === item.id ? item : currentItem,
+        ),
+      }));
+      setReviewDetail((current) => (current?.id === item.id ? item : current));
       setMessage(error instanceof Error ? error.message : "保存复习状态失败");
     }
   };
 
   const deleteReview = async (item: ReviewItem) => {
     if (!window.confirm(`将复盘项“${item.title}”移入回收站吗？`)) return;
+    const originalIndex = data.reviewItems.findIndex(
+      (currentItem) => currentItem.id === item.id,
+    );
+    const previousDetail = reviewDetail;
+    setData((current) => ({
+      ...current,
+      reviewItems: current.reviewItems.filter(
+        (currentItem) => currentItem.id !== item.id,
+      ),
+    }));
+    setReviewDetail(null);
+    setMessage("复盘项已移入回收站，正在同步…");
     try {
       await request(`/api/review-items/${item.id}`, { method: "DELETE" });
-      setReviewDetail(null);
-      await refresh(true);
       setMessage("复盘项已移入回收站，可恢复或永久删除。");
     } catch (error) {
+      setData((current) => {
+        if (current.reviewItems.some((currentItem) => currentItem.id === item.id))
+          return current;
+        const reviewItems = [...current.reviewItems];
+        reviewItems.splice(Math.max(0, originalIndex), 0, item);
+        return { ...current, reviewItems };
+      });
+      setReviewDetail(previousDetail);
       setMessage(error instanceof Error ? error.message : "删除复盘项失败");
     }
   };
@@ -2698,7 +3030,9 @@ export function CattiApp() {
                       <span>{item.topic}</span>
                       <span>{item.difficulty}</span>
                       <span>{item.language_pair === "zh-ja" ? "中译日" : "日译中"}</span>
-                      <span>{item.segments.length} 个翻译段</span>
+                      <span>
+                        {item.segment_count ?? item.segments.length} 个翻译段
+                      </span>
                     </div>
                     <footer>
                       <span>原文版本 {item.revision?.version ?? 1}</span>
@@ -2829,7 +3163,7 @@ export function CattiApp() {
             translations={data.translations ?? []}
             materials={data.materials}
             busy={busy}
-            syncing={translationsSyncing}
+            syncing={workspaceLoading.has("translations")}
             canSubmit={canSubmit}
             onAdd={() =>
               setTranslationEditor({
@@ -2906,7 +3240,9 @@ export function CattiApp() {
                 </div>
                 <button
                   className={`draft-save-button ${draftStatus}`}
-                  disabled={!selectedMaterial || draftStatus === "saving"}
+                  disabled={
+                    !selectedMaterial?.detail_loaded || draftStatus === "saving"
+                  }
                   onClick={() => void savePracticeDraft()}
                 >
                   {draftStatus === "saving"
@@ -2919,14 +3255,14 @@ export function CattiApp() {
                 </button>
                 <button
                   className="secondary-button compact"
-                  disabled={!selectedMaterial}
+                  disabled={!selectedMaterial?.detail_loaded}
                   onClick={saveCurrentTranslationToLibrary}
                 >
                   {activeTranslationId ? "更新译文库" : "存入译文库"}
                 </button>
               </div>
             </div>
-            {selectedMaterial ? (
+            {selectedMaterial?.detail_loaded ? (
               <div className="practice-layout">
                 <article className="editor-panel source-panel">
                   <header>
@@ -3383,7 +3719,13 @@ export function CattiApp() {
                 </aside>
               </div>
             ) : (
-              <Empty label="请先在资料库导入一份材料。" />
+              <Empty
+                label={
+                  selectedMaterial
+                    ? "正在载入材料正文、分段和参考译文…"
+                    : "请先在资料库导入一份材料。"
+                }
+              />
             )}
             {latestEvaluation && (
               <Report evaluation={latestEvaluation} languagePair={selectedMaterial.language_pair} onFocus={openIssue} onHover={setActiveIssue} />
@@ -5506,6 +5848,9 @@ function TranslationLibraryPage({
                 "未关联原文"}{" "}
               · {item.source_label || "手动保存"}
             </small>
+            {item.is_syncing && (
+              <small className="library-sync-status">正在同步…</small>
+            )}
             {decode<string[]>(item.tags_json || "[]", []).length > 0 && (
               <div className="term-tags">
                 {decode<string[]>(item.tags_json || "[]", []).map((tag) => (
@@ -5523,7 +5868,7 @@ function TranslationLibraryPage({
               </button>
               <button
                 className="secondary-button"
-                disabled={busy}
+                disabled={busy || item.is_syncing}
                 onClick={() => onEdit(item)}
               >
                 编辑
@@ -5533,7 +5878,7 @@ function TranslationLibraryPage({
                 item.visibility !== "public" && (
                   <button
                     className="secondary-button"
-                    disabled={busy}
+                    disabled={busy || item.is_syncing}
                     onClick={() => void onSubmit(item)}
                   >
                     投稿公共库
@@ -5541,7 +5886,7 @@ function TranslationLibraryPage({
                 )}
               <button
                 className="danger-button"
-                disabled={busy}
+                disabled={busy || item.is_syncing}
                 onClick={() => onDelete(item)}
               >
                 归档
@@ -5769,13 +6114,17 @@ function ReviewRow({
         )}
       </div>
       <span className="due-date">
-        {item.status === "mastered" ? "已掌握" : dateLabel(item.next_review_at)}
+        {item.is_syncing
+          ? "同步中…"
+          : item.status === "mastered"
+            ? "已掌握"
+            : dateLabel(item.next_review_at)}
       </span>
       <div className="review-actions">
-        <button onClick={(event) => { event.stopPropagation(); onGrade(item, "again"); }}>再看</button>
-        <button onClick={(event) => { event.stopPropagation(); onGrade(item, "hard"); }}>较难</button>
-        <button onClick={(event) => { event.stopPropagation(); onGrade(item, "mastered"); }}>掌握</button>
-        {onDelete && <button className="danger-text" onClick={(event) => { event.stopPropagation(); onDelete(item); }}>删除</button>}
+        <button disabled={item.is_syncing} onClick={(event) => { event.stopPropagation(); onGrade(item, "again"); }}>再看</button>
+        <button disabled={item.is_syncing} onClick={(event) => { event.stopPropagation(); onGrade(item, "hard"); }}>较难</button>
+        <button disabled={item.is_syncing} onClick={(event) => { event.stopPropagation(); onGrade(item, "mastered"); }}>掌握</button>
+        {onDelete && <button className="danger-text" disabled={item.is_syncing} onClick={(event) => { event.stopPropagation(); onDelete(item); }}>删除</button>}
       </div>
     </article>
   );

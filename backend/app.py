@@ -2398,9 +2398,252 @@ def material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -
     """, (material["id"], OWNER_ID))
     material["source_name"] = source["name"] if source else None
     material["segments"] = rows(connection, "SELECT id, sort_order, text, unit FROM segments WHERE revision_id = ? ORDER BY sort_order", (material["current_revision_id"],))
+    material["segment_count"] = len(material["segments"])
+    material["reference_count"] = len(material["references"])
+    material["detail_loaded"] = True
     latest_draft = row(connection, "SELECT id, status, extraction_mode, quality_score, note, created_at FROM extraction_drafts WHERE material_id = ? AND applied_revision_id IS NULL ORDER BY created_at DESC LIMIT 1", (material["id"],))
     material["pending_extraction"] = latest_draft
     return material
+
+
+def material_summary_payload(
+    connection: sqlite3.Connection, material: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the data needed for library cards without downloading a document."""
+    revision = row(
+        connection,
+        """SELECT id, version, created_at, substr(text, 1, 280) AS preview
+        FROM material_revisions WHERE id = ?""",
+        (material["current_revision_id"],),
+    )
+    is_owner = material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+    source = (
+        row(connection, "SELECT name FROM sources WHERE id = ?", (material["source_id"],))
+        if material.get("source_id")
+        else None
+    )
+    segment_count = connection.execute(
+        "SELECT COUNT(*) FROM segments WHERE revision_id = ?",
+        (material["current_revision_id"],),
+    ).fetchone()[0]
+    if is_owner:
+        reference_count = connection.execute(
+            """SELECT COUNT(*) FROM reference_translations
+            WHERE material_id = ? AND archived = 0
+              AND (revision_id = ? OR revision_id IS NULL)""",
+            (material["id"], material["current_revision_id"]),
+        ).fetchone()[0]
+    else:
+        reference_count = connection.execute(
+            """SELECT COUNT(*) FROM reference_translations
+            WHERE material_id = ? AND archived = 0 AND revision_id = ?
+              AND verification_status = 'verified'
+              AND visibility = 'public' AND status = 'published'""",
+            (material["id"], material["current_revision_id"]),
+        ).fetchone()[0]
+    latest_draft = row(
+        connection,
+        """SELECT id, status, extraction_mode, quality_score, note, created_at
+        FROM extraction_drafts
+        WHERE material_id = ? AND applied_revision_id IS NULL
+        ORDER BY created_at DESC LIMIT 1""",
+        (material["id"],),
+    )
+    return {
+        "id": material["id"],
+        "source_id": material.get("source_id"),
+        "title": material["title"],
+        "topic": material.get("topic") or "",
+        "difficulty": material.get("difficulty") or "",
+        "catti_type": material.get("catti_type") or "",
+        "language_pair": material.get("language_pair") or "ja-zh",
+        "visibility": material.get("visibility") or "private",
+        "status": material.get("status") or "draft",
+        "source_url": material.get("source_url"),
+        "source_name": source["name"] if source else None,
+        "current_text": (revision or {}).get("preview") or "",
+        "current_revision_id": material["current_revision_id"],
+        "revision": (
+            {
+                "version": revision["version"],
+                "created_at": revision["created_at"],
+            }
+            if revision
+            else None
+        ),
+        "references": [],
+        "segments": [],
+        "segment_count": segment_count,
+        "reference_count": reference_count,
+        "pending_extraction": latest_draft,
+        "is_owner": is_owner,
+        "can_edit": is_owner,
+        "detail_loaded": False,
+    }
+
+
+def workspace_owner_payload(connection: sqlite3.Connection) -> dict[str, Any]:
+    return current_user(connection) or {
+        "id": CURRENT_OWNER_ID.get(),
+        "display_name": "本地用户",
+        "role": "learner",
+    }
+
+
+def workspace_material_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [
+        material_summary_payload(connection, item)
+        for item in rows(
+            connection,
+            """SELECT * FROM materials
+            WHERE status != 'archived'
+              AND (owner_id = ? OR (visibility = 'public' AND status = 'published'))
+            ORDER BY CASE WHEN owner_id = ? THEN 0 ELSE 1 END, updated_at DESC""",
+            (OWNER_ID, OWNER_ID),
+        )
+    ]
+
+
+def workspace_providers(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    return rows(
+        connection,
+        """SELECT id, owner_id, label, provider_type, model, base_url, key_present,
+        is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort,
+        api_style, created_at, connection_status, last_test_at, last_error
+        FROM provider_profiles
+        WHERE owner_id = ? AND is_demo = 0 ORDER BY created_at""",
+        (OWNER_ID,),
+    )
+
+
+def workspace_reviews(
+    connection: sqlite3.Connection, *, include_events: bool
+) -> list[dict[str, Any]]:
+    reviews = rows(
+        connection,
+        """SELECT * FROM review_items
+        WHERE owner_id = ? AND merged_into IS NULL AND archived = 0
+        ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'learning' THEN 1
+        WHEN 'mastered' THEN 2 ELSE 3 END, next_review_at""",
+        (OWNER_ID,),
+    )
+    if include_events:
+        for review in reviews:
+            review["events"] = rows(
+                connection,
+                "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC",
+                (review["id"],),
+            )
+    return reviews
+
+
+def workspace_prompts(
+    connection: sqlite3.Connection, owner: dict[str, Any]
+) -> list[dict[str, Any]]:
+    if owner.get("role") in {"admin", "owner"}:
+        return rows(
+            connection,
+            """SELECT id, owner_id, name, version, body, is_system, purpose,
+            parent_id, is_default, created_at, updated_at, scope, language_pair,
+            status, supersedes_id
+            FROM prompt_templates WHERE scope = 'official' OR owner_id = ?
+            ORDER BY purpose, language_pair, scope DESC, status DESC, created_at DESC""",
+            (OWNER_ID,),
+        )
+    return rows(
+        connection,
+        """SELECT id, owner_id, name, version, body, is_system, purpose,
+        parent_id, is_default, created_at, updated_at, scope, language_pair,
+        status, supersedes_id
+        FROM prompt_templates
+        WHERE (scope = 'official' AND status = 'current')
+           OR (scope = 'custom' AND owner_id = ?)
+        ORDER BY purpose, language_pair, scope DESC, created_at DESC""",
+        (OWNER_ID,),
+    )
+
+
+@app.get("/api/workspace")
+def workspace(section: str = "home") -> dict[str, Any]:
+    """Load only the data required by the active workspace surface."""
+    if section not in {"home", "library", "translations", "review", "terms", "settings", "admin"}:
+        raise HTTPException(status_code=422, detail="未知的工作区数据范围")
+    connection = connect()
+    try:
+        owner = workspace_owner_payload(connection)
+        payload: dict[str, Any] = {"owner": owner}
+        if section in {"home", "library"}:
+            payload["materials"] = workspace_material_summaries(connection)
+        if section in {"library", "settings"}:
+            payload["sources"] = rows(
+                connection,
+                """SELECT * FROM sources
+                WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC""",
+                (OWNER_ID,),
+            )
+        if section in {"home", "settings"}:
+            payload["providers"] = workspace_providers(connection)
+        if section == "translations":
+            payload["translations"] = [
+                translation_payload(connection, item)
+                for item in rows(
+                    connection,
+                    """SELECT * FROM translation_records
+                    WHERE owner_id = ? AND archived = 0
+                    ORDER BY updated_at DESC, created_at DESC""",
+                    (OWNER_ID,),
+                )
+            ]
+        if section == "home":
+            payload["reviewItems"] = workspace_reviews(connection, include_events=False)
+        if section == "review":
+            payload["reviewItems"] = workspace_reviews(connection, include_events=True)
+            payload["terms"] = [
+                term_payload(item)
+                for item in rows(
+                    connection,
+                    """SELECT * FROM terms
+                    WHERE owner_id = ? AND archived = 0
+                    ORDER BY updated_at DESC, created_at DESC""",
+                    (OWNER_ID,),
+                )
+            ]
+        if section in {"terms", "settings"}:
+            payload["terms"] = [
+                term_payload(item)
+                for item in rows(
+                    connection,
+                    """SELECT * FROM terms
+                    WHERE owner_id = ? AND archived = 0
+                    ORDER BY updated_at DESC, created_at DESC""",
+                    (OWNER_ID,),
+                )
+            ]
+        if section in {"settings", "admin"}:
+            payload["prompts"] = workspace_prompts(connection, owner)
+        if section == "settings":
+            subscriptions = rows(
+                connection,
+                "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC",
+                (OWNER_ID,),
+            )
+            for subscription in subscriptions:
+                subscription["pending_count"] = connection.execute(
+                    """SELECT COUNT(*) FROM subscription_items
+                    WHERE subscription_id = ? AND status = 'pending_review'""",
+                    (subscription["id"],),
+                ).fetchone()[0]
+            payload["subscriptions"] = subscriptions
+            payload["subscriptionItems"] = rows(
+                connection,
+                """SELECT * FROM subscription_items
+                WHERE owner_id = ? AND status = 'pending_review'
+                ORDER BY created_at DESC LIMIT 30""",
+                (OWNER_ID,),
+            )
+        return payload
+    finally:
+        connection.close()
 
 
 def translation_payload(connection: sqlite3.Connection, translation: dict[str, Any]) -> dict[str, Any]:
@@ -4289,6 +4532,18 @@ def unpublish_reference_translation(reference_id: str) -> dict[str, Any]:
     result = reference_payload(connection, row(connection, "SELECT * FROM reference_translations WHERE id = ?", (reference_id,)) or {})
     connection.close()
     return result
+
+
+@app.get("/api/materials/{material_id}")
+def get_material(material_id: str) -> dict[str, Any]:
+    connection = connect()
+    try:
+        material = accessible_material(connection, material_id)
+        if not material:
+            raise HTTPException(status_code=404, detail="未找到可访问的材料")
+        return material_payload(connection, material)
+    finally:
+        connection.close()
 
 
 @app.put("/api/materials/{material_id}")
@@ -6873,6 +7128,12 @@ def grade_review_item(item_id: str, payload: ReviewGradeInput) -> dict[str, Any]
     )
     connection.commit()
     result = row(connection, "SELECT * FROM review_items WHERE id = ?", (item_id,))
+    if result:
+        result["events"] = rows(
+            connection,
+            "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC",
+            (item_id,),
+        )
     connection.close()
     return result or {}
 

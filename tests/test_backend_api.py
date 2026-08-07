@@ -69,6 +69,31 @@ def test_material_language_pair_is_persisted(tmp_path, monkeypatch):
     assert material["catti_type"] == "中译日"
 
 
+def test_workspace_sections_keep_material_details_lazy(tmp_path, monkeypatch):
+    client = make_client(tmp_path, monkeypatch)
+    material = create_material(client)
+
+    workspace = client.get("/api/workspace", params={"section": "library"})
+
+    assert workspace.status_code == 200
+    summary = next(
+        item
+        for item in workspace.json()["materials"]
+        if item["id"] == material["id"]
+    )
+    assert summary["detail_loaded"] is False
+    assert summary["segments"] == []
+    assert summary["references"] == []
+    assert summary["segment_count"] == len(material["segments"])
+    assert len(summary["current_text"]) <= 280
+
+    details = client.get(f"/api/materials/{material['id']}")
+
+    assert details.status_code == 200
+    assert details.json()["detail_loaded"] is True
+    assert len(details.json()["segments"]) == len(material["segments"])
+
+
 def test_language_direction_inference_only_reclassifies_clear_chinese_text():
     app_module = importlib.import_module("backend.app")
     assert app_module.infer_language_pair("数字技术正在改变人们的学习方式，使用者需要保持判断力。") == "zh-ja"
