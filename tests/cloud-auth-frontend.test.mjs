@@ -235,6 +235,76 @@ test("Supabase signup never assigns a privileged role and reports email verifica
   assert.equal(result.requiresEmailVerification, true);
 });
 
+test("Supabase confirmation resend and email changes return to the current site", async () => {
+  const { createAuthController } = await import("../app/catti-auth-core.ts");
+  const requests = [];
+  const api = {
+    setAccessToken() {},
+    setCsrfToken() {},
+    async request(path) {
+      if (path === "/api/v1/auth/config")
+        return {
+          auth_mode: "supabase",
+          supabase_url: "https://project.supabase.co",
+          supabase_anon_key: "anon",
+        };
+      if (path === "/api/v1/session")
+        return {
+          authenticated: false,
+          auth_mode: "supabase",
+          user: null,
+          permissions: ["public.read"],
+        };
+      throw new Error(`unexpected request ${path}`);
+    },
+  };
+  const supabase = {
+    auth: {
+      async getSession() {
+        return { data: { session: null }, error: null };
+      },
+      onAuthStateChange() {
+        return { data: { subscription: { unsubscribe() {} } } };
+      },
+      async resend(payload) {
+        requests.push({ kind: "resend", payload });
+        return { error: null };
+      },
+      async updateUser(payload, options) {
+        requests.push({ kind: "update", payload, options });
+        return { error: null };
+      },
+    },
+  };
+  const controller = createAuthController({ api, createSupabaseClient: () => supabase });
+  const previousWindow = globalThis.window;
+  globalThis.window = { location: { origin: "https://app.example.test" } };
+  try {
+    await controller.initialize();
+    await controller.resendEmailConfirmation("new@example.test");
+    await controller.updateEmail("changed@example.test");
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+
+  assert.deepEqual(requests, [
+    {
+      kind: "resend",
+      payload: {
+        type: "signup",
+        email: "new@example.test",
+        options: { emailRedirectTo: "https://app.example.test/" },
+      },
+    },
+    {
+      kind: "update",
+      payload: { email: "changed@example.test" },
+      options: { emailRedirectTo: "https://app.example.test/" },
+    },
+  ]);
+});
+
 test("audit filters match actor action object and inclusive date bounds", async () => {
   const { filterAuditLogs } = await import("../app/account-access.ts");
   const logs = [

@@ -2038,6 +2038,47 @@ def test_supabase_jwt_provider_validates_issuer_audience_and_email_state():
     assert provider.authenticate(wrong_audience) is None
 
 
+def test_supabase_jwt_provider_reads_email_confirmation_from_current_user():
+    jwt = pytest.importorskip("jwt")
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from backend.catti_api.auth import SupabaseJWTAuthProvider
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    current = datetime.now(timezone.utc)
+    claims = {
+        "sub": "auth-user-2",
+        "email": "cloud@example.test",
+        "iss": "https://project.supabase.co/auth/v1",
+        "aud": "authenticated",
+        "iat": int(current.timestamp()),
+        "exp": int((current + timedelta(minutes=5)).timestamp()),
+    }
+    token = jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "test"})
+    provider = SupabaseJWTAuthProvider(
+        "https://project.supabase.co",
+        "authenticated",
+        key_resolver=lambda _: public_key,
+        user_info_resolver=lambda _: {
+            "id": "auth-user-2",
+            "email": "cloud@example.test",
+            "email_confirmed_at": current.isoformat(),
+        },
+    )
+    assert provider.authenticate(f"Bearer {token}")["email_verified"] is True
+
+    mismatched = SupabaseJWTAuthProvider(
+        "https://project.supabase.co",
+        "authenticated",
+        key_resolver=lambda _: public_key,
+        user_info_resolver=lambda _: {
+            "id": "another-user",
+            "email_confirmed_at": current.isoformat(),
+        },
+    )
+    assert mismatched.authenticate(f"Bearer {token}")["email_verified"] is False
+
+
 def test_unique_username_avoids_untyped_null_parameter_for_postgres():
     app_module = importlib.import_module("backend.app")
     calls = []

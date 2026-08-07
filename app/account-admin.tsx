@@ -436,6 +436,20 @@ export function AccountCenter({
     }
   };
 
+  const resendCloudEmailConfirmation = async () => {
+    if (!user.email) return;
+    setBusy(true);
+    setError("");
+    try {
+      await authController.resendEmailConfirmation(user.email);
+      onMessage("验证邮件已重新发送，请在邮箱中打开最新的一封邮件完成验证。");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "验证邮件发送失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const requestSubmissionWithdrawal = (submission: MySubmission) => {
     const title = String(
       submission.snapshot?.title || submission.snapshot?.name || "未命名内容",
@@ -599,6 +613,11 @@ export function AccountCenter({
               ) : (
                 <div className="account-cloud-security">
                   <p className="account-guidance">邮箱验证和密码重置由 Supabase Auth 通过邮件完成。发送成功只表示邮件请求已受理，不会伪造邮箱已验证或已修改状态。</p>
+                  {!user.email_verified && (
+                    <button className="secondary-button" type="button" disabled={busy || !user.email} onClick={() => void resendCloudEmailConfirmation()}>
+                      重新发送当前邮箱验证邮件
+                    </button>
+                  )}
                   <form onSubmit={updateCloudEmail}>
                     <label>新邮箱<input type="email" required value={newEmail} onChange={(event) => setNewEmail(event.target.value)} /></label>
                     <button className="secondary-button" type="submit" disabled={busy || newEmail.trim() === user.email}>验证新邮箱</button>

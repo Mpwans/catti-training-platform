@@ -55,7 +55,15 @@ export type SupabaseLike = {
       email: string,
       options: { redirectTo?: string },
     ): Promise<{ error: CloudError }>;
-    updateUser(payload: { email: string }): Promise<{ error: CloudError }>;
+    resend(payload: {
+      type: "signup";
+      email: string;
+      options?: { emailRedirectTo?: string };
+    }): Promise<{ error: CloudError }>;
+    updateUser(
+      payload: { email: string },
+      options?: { emailRedirectTo?: string },
+    ): Promise<{ error: CloudError }>;
   };
 };
 
@@ -234,8 +242,23 @@ export function createAuthController(options: AuthControllerOptions) {
     const current = await ensureConfigured();
     if (current.auth_mode !== "supabase")
       throw new Error("本地账号邮箱不通过云端验证服务修改。");
-    const result = await supabase!.auth.updateUser({ email });
+    const result = await supabase!.auth.updateUser(
+      { email },
+      { emailRedirectTo: browserRedirectUrl() },
+    );
     authMessage(result.error, "验证新邮箱的邮件发送失败");
+  };
+
+  const resendEmailConfirmation = async (email: string) => {
+    const current = await ensureConfigured();
+    if (current.auth_mode !== "supabase")
+      throw new Error("本地账号不需要通过云端验证邮箱。");
+    const result = await supabase!.auth.resend({
+      type: "signup",
+      email,
+      options: { emailRedirectTo: browserRedirectUrl() },
+    });
+    authMessage(result.error, "验证邮件发送失败");
   };
 
   return {
@@ -246,6 +269,7 @@ export function createAuthController(options: AuthControllerOptions) {
     signOutAll,
     resetPassword,
     updateEmail,
+    resendEmailConfirmation,
     getMode: () => config?.auth_mode ?? null,
     dispose: () => {
       subscription?.unsubscribe();

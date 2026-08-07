@@ -1655,7 +1655,9 @@ def authenticate_cloud_bearer(credential: str) -> dict[str, Any] | None:
     if not SETTINGS.supabase_url:
         return None
     return SupabaseJWTAuthProvider(
-        SETTINGS.supabase_url, SETTINGS.supabase_jwt_audience
+        SETTINGS.supabase_url,
+        SETTINGS.supabase_jwt_audience,
+        supabase_anon_key=SETTINGS.supabase_anon_key,
     ).authenticate(credential)
 
 

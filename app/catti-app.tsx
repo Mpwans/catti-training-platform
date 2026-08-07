@@ -4846,6 +4846,24 @@ function AuthGate({
     }
   };
 
+  const resendEmailConfirmation = async () => {
+    if (!email.trim()) {
+      setError("请先填写邮箱地址。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await authController.resendEmailConfirmation(email.trim());
+      setNotice("验证邮件已重新发送，请在邮箱中打开最新的一封邮件完成验证。");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "验证邮件发送失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const cloud = authMode === "supabase";
   return (
     <main className="auth-shell">
@@ -4919,9 +4937,14 @@ function AuthGate({
           </button>
         )}
         {cloud && mode === "login" && (
-          <button className="text-button auth-switch" type="button" disabled={busy} onClick={() => void sendPasswordReset()}>
-            发送密码重置邮件
-          </button>
+          <>
+            <button className="text-button auth-switch" type="button" disabled={busy || !email.trim()} onClick={() => void resendEmailConfirmation()}>
+              重新发送验证邮件
+            </button>
+            <button className="text-button auth-switch" type="button" disabled={busy || !email.trim()} onClick={() => void sendPasswordReset()}>
+              发送密码重置邮件
+            </button>
+          </>
         )}
         <div className="auth-public-entry">
           <span>暂不登录也可以查看已审核发布的资料。</span>
