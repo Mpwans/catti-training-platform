@@ -381,11 +381,19 @@ def put_api_key(profile_id: str, api_key: str) -> str:
                 detail="云端模型密钥主密钥尚未配置",
             )
         connection = connect()
-        store = SQLiteEncryptedSecretStore(connection, SETTINGS.secret_master_key)
-        store.initialize()
-        reference = store.put(str(CURRENT_OWNER_ID.get()), f"provider:{profile_id}", api_key)
-        connection.close()
-        return reference
+        try:
+            store = SQLiteEncryptedSecretStore(connection, SETTINGS.secret_master_key)
+            store.initialize()
+            return store.put(
+                str(CURRENT_OWNER_ID.get()), f"provider:{profile_id}", api_key
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=503,
+                detail="云端模型密钥主密钥格式无效，请在部署平台重新生成 32 字节 URL-safe Base64 值",
+            ) from error
+        finally:
+            connection.close()
     try:
         keyring.set_password(KEYRING_SERVICE, profile_id, api_key)
     except KeyringError as error:
@@ -5040,7 +5048,7 @@ def save_practice_draft(material_id: str, payload: PracticeDraftInput) -> dict[s
 def create_provider(payload: ProviderInput) -> dict[str, Any]:
     provider_id = identifier("provider")
     if not payload.api_key or not payload.api_key.strip():
-        raise HTTPException(status_code=422, detail="真实模型必须填写 API Key；密钥只保存到 Windows 凭据库。")
+        raise HTTPException(status_code=422, detail="真实模型必须填写 API Key；密钥只保存到受保护的密钥存储。")
     base_url = normalized_provider_base(payload.provider_type, payload.base_url)
     if not base_url:
         raise HTTPException(status_code=422, detail="通用 OpenAI-compatible 模型必须填写 Base URL。")
@@ -5389,7 +5397,7 @@ async def test_provider(provider_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="未找到可测试的真实模型配置")
     api_key = get_api_key(provider)
     if not api_key:
-        raise HTTPException(status_code=422, detail="未能从 Windows 凭据库读取此模型的 API Key，请重新保存配置。")
+        raise HTTPException(status_code=422, detail="未能读取已保存的 API Key，请重新保存配置。")
     tested_at = now()
     try:
         await raw_chat_completion(provider, api_key, [{"role": "system", "content": "你是连接测试助手。"}, {"role": "user", "content": "只回复 OK"}], max_tokens=128)
@@ -5807,7 +5815,7 @@ async def call_provider(provider: dict[str, Any], prompt: str, source: str, targ
         return {"error": "模型尚未通过连接测试，未执行评阅。"}
     api_key = get_api_key(provider)
     if not api_key:
-        return {"error": "未能从 Windows 凭据库读取 API Key；请重新保存并测试该模型。"}
+        return {"error": "未能读取已保存的 API Key；请重新保存并测试该模型。"}
     body = build_review_body(language_pair, prompt, source, target, reference)
     messages = [{"role": "system", "content": "只输出符合给定 Schema 的 JSON，不要输出 Markdown 或思考过程。"}, {"role": "user", "content": body}]
     if provider.get("provider_type") == "deepseek":

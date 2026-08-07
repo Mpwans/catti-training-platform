@@ -1733,7 +1733,7 @@ export function CattiApp() {
   const deleteProvider = async (provider: Provider) => {
     if (
       !window.confirm(
-        `删除“${provider.label}”的模型配置吗？Windows 凭据库中的对应 API Key 也会一并移除。`,
+        `删除“${provider.label}”的模型配置吗？已保存的对应 API Key 也会一并移除。`,
       )
     )
       return;
@@ -3424,8 +3424,7 @@ export function CattiApp() {
               <p className="eyebrow">真实模型，真实失败提示</p>
               <h2>模型、密钥与评阅预设</h2>
               <p>
-                API Key 只保存至 Windows
-                凭据库，不会返回浏览器。新配置必须先通过“测试连接”，才能参与评阅；失败时不会制造评分或建议。
+                API Key 只会保存到受保护的密钥存储中，不会返回浏览器。新配置必须先通过“测试连接”，才能参与评阅；失败时不会制造评分或建议。
               </p>
             </div>
             <section className="surface-card">
@@ -3435,6 +3434,7 @@ export function CattiApp() {
                   <h2>真实模型配置</h2>
                 </div>
                 <button
+                  type="button"
                   className="secondary-button"
                   onClick={() => setShowAddProvider((value) => !value)}
                 >
@@ -3452,7 +3452,9 @@ export function CattiApp() {
                     await refresh(true);
                     setShowAddProvider(false);
                     setMessage(
-                      "模型配置已保存到 Windows 凭据库；请先点击测试连接。 ",
+                      auth.auth_mode === "supabase"
+                        ? "模型配置已加密保存到云端；请先点击测试连接。"
+                        : "模型配置已保存；请先点击测试连接。",
                     );
                   }}
                 />
@@ -6819,6 +6821,8 @@ function ProviderForm({
     "standard" | "low" | "high" | "max"
   >("standard");
   const [apiStyle, setApiStyle] = useState<"auto" | "responses" | "chat_completions">("auto");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
   const changeProvider = (
     next: "deepseek" | "openai" | "openai_compatible",
   ) => {
@@ -6839,17 +6843,26 @@ function ProviderForm({
   };
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    await onCreate({
-      label,
-      provider_type: providerType,
-      model,
-      base_url: baseUrl,
-      api_key: apiKey,
-      timeout_seconds: Number(timeout),
-      thinking_mode: thinkingMode,
-      reasoning_effort: reasoningEffort,
-      api_style: apiStyle,
-    });
+    if (submitting) return;
+    setError("");
+    setSubmitting(true);
+    try {
+      await onCreate({
+        label,
+        provider_type: providerType,
+        model,
+        base_url: baseUrl,
+        api_key: apiKey,
+        timeout_seconds: Number(timeout),
+        thinking_mode: thinkingMode,
+        reasoning_effort: reasoningEffort,
+        api_style: apiStyle,
+      });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "模型配置保存失败");
+    } finally {
+      setSubmitting(false);
+    }
   };
   return (
     <form
@@ -6971,7 +6984,7 @@ function ProviderForm({
           type="password"
           required
           autoComplete="off"
-          placeholder="仅保存到 Windows 凭据库"
+          placeholder="仅保存到受保护的密钥存储"
         />
       </label>
       <p className="form-note">
@@ -6979,8 +6992,13 @@ function ProviderForm({
         OpenAI Platform 独立创建的 API Key 和该项目可用的模型名；API 费用与
         ChatGPT 订阅分开。
       </p>
-      <button className="primary-button" type="submit">
-        保存并等待测试
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      <button className="primary-button" type="submit" disabled={submitting}>
+        {submitting ? "正在保存…" : "保存并等待测试"}
       </button>
     </form>
   );
@@ -7040,7 +7058,7 @@ function ProviderMaintenance({
                 </small>
                 <small>
                   {provider.key_present
-                    ? "API Key 已保存在 Windows 凭据库"
+                    ? "API Key 已安全保存（不会回显）"
                     : "未找到 API Key"}
                 </small>
               </div>
@@ -7232,7 +7250,7 @@ function ProviderProfileEditor({
           onChange={(event) => setApiKey(event.target.value)}
           type="password"
           autoComplete="new-password"
-          placeholder="留空则继续使用已保存的 Windows 凭据"
+          placeholder="留空则继续使用已保存的 API Key"
         />
       </label>
       <p className="form-note">
