@@ -10,7 +10,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 def _decode_master_key(value: str) -> bytes:
     try:
-        key = base64.urlsafe_b64decode(value.encode())
+        encoded = value.encode("ascii")
+        encoded += b"=" * (-len(encoded) % 4)
+        key = base64.urlsafe_b64decode(encoded)
     except Exception as error:
         raise ValueError("CATTI_SECRET_MASTER_KEY must be URL-safe base64") from error
     if len(key) != 32:

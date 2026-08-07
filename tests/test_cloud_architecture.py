@@ -1850,6 +1850,21 @@ def test_cloud_secret_store_encrypts_and_checks_owner(tmp_path):
     assert store.get("owner-b", reference) is None
 
 
+def test_cloud_secret_store_accepts_unpadded_master_key(tmp_path):
+    from backend.catti_api.secrets import SQLiteEncryptedSecretStore
+
+    import sqlite3
+
+    connection = sqlite3.connect(tmp_path / "unpadded-secrets.db")
+    connection.row_factory = sqlite3.Row
+    padded_key = base64.urlsafe_b64encode(b"u" * 32).decode()
+    store = SQLiteEncryptedSecretStore(connection, padded_key.rstrip("="))
+    store.initialize()
+    reference = store.put("owner-a", "profile-a", "sk-unpadded-value")
+
+    assert store.get("owner-a", reference) == "sk-unpadded-value"
+
+
 def test_cloud_provider_key_path_uses_encrypted_database_store(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     from dataclasses import replace
