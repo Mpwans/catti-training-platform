@@ -1,9 +1,19 @@
 import { resolveApiProxyOrigin } from "../../api-proxy";
 
+let cloudflareEnvPromise: Promise<Record<string, unknown> | null> | undefined;
+
+async function cloudflareApiOrigin(): Promise<string | undefined> {
+  cloudflareEnvPromise ??= import("cloudflare:workers")
+    .then(({ env }) => env as Record<string, unknown>)
+    .catch(() => null);
+  const value = (await cloudflareEnvPromise)?.CATTI_API_ORIGIN;
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
 async function proxy(request: Request, context: { params: Promise<{ path: string[] }> }) {
   const incoming = new URL(request.url);
   const apiOrigin = resolveApiProxyOrigin({
-    explicit: process.env.CATTI_API_ORIGIN,
+    explicit: (await cloudflareApiOrigin()) ?? process.env.CATTI_API_ORIGIN,
     nodeEnv: process.env.NODE_ENV,
     requestHostname: incoming.hostname,
   });
