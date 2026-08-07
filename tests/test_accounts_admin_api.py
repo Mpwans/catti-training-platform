@@ -348,6 +348,157 @@ def test_submission_review_uses_snapshot_and_records_decision(tmp_path, monkeypa
     assert decision.json()["reviewer_id"] == reviewer_user["id"]
 
 
+def test_translation_approval_ignores_evaluation_metadata_and_legacy_snapshot(
+    tmp_path, monkeypatch
+):
+    app_module = configure_app(tmp_path, monkeypatch)
+    owner, _ = register(app_module, "owner@example.test", "Owner")
+    refresh_csrf(owner)
+    material = create_material(owner, "Translation snapshot fixture")
+    translation = owner.post(
+        "/api/translations",
+        json={
+            "title": "Saved translation",
+            "text": "translated text",
+            "material_id": material["id"],
+            "revision_id": material["current_revision_id"],
+            "category": "general",
+            "tags": ["tag"],
+            "source_label": "practice",
+            "answer_mode": "full",
+            "segment_translations": [],
+            "reason": "fixture",
+        },
+    )
+    assert translation.status_code == 200, translation.text
+    translation_id = translation.json()["id"]
+    submitted = owner.post(
+        "/api/v1/submissions",
+        json={"resource_type": "translation", "resource_id": translation_id},
+    )
+    assert submitted.status_code == 200, submitted.text
+    submission_id = submitted.json()["id"]
+
+    # This mirrors snapshots written before the canonical field set was added.
+    connection = app_module.connect()
+    legacy_snapshot = json.loads(
+        connection.execute(
+            "SELECT snapshot_json FROM submissions WHERE id = ?", (submission_id,)
+        ).fetchone()[0]
+    )
+    legacy_snapshot.update(
+        {
+            "attempt_id": "attempt-after-submit",
+            "status": "draft",
+            "visibility": "private",
+            "updated_at": "a-later-update",
+        }
+    )
+    connection.execute(
+        "UPDATE submissions SET snapshot_json = ? WHERE id = ?",
+        (json.dumps(legacy_snapshot), submission_id),
+    )
+    connection.execute(
+        """INSERT INTO attempts
+        (id, material_id, revision_id, owner_id, text, duration_seconds,
+         created_at, answer_mode, segment_translations_json)
+        VALUES (?, ?, ?, ?, ?, 0, ?, 'full', '[]')""",
+        (
+            "attempt-after-submit",
+            material["id"],
+            material["current_revision_id"],
+            app_module.DEFAULT_OWNER_ID,
+            "translated text",
+            app_module.now(),
+        ),
+    )
+    connection.execute(
+        "UPDATE translation_records SET attempt_id = ?, updated_at = ? WHERE id = ?",
+        ("attempt-after-submit", "a-later-update", translation_id),
+    )
+    connection.commit()
+    connection.close()
+
+    decision = owner.post(
+        f"/api/v1/admin/submissions/{submission_id}/decision",
+        json={"decision": "approved", "reason": "fixture approval"},
+    )
+    assert decision.status_code == 200, decision.text
+    listed = next(
+        item
+        for item in owner.get("/api/v1/admin/content").json()["translations"]
+        if item["id"] == translation_id
+    )
+    assert listed["approved_submission"] is True
+    assert listed["approved_snapshot_current"] is True
+
+    published = owner.post(
+        f"/api/v1/admin/content/translations/{translation_id}/publish",
+        json={"reason": "fixture publication"},
+    )
+    assert published.status_code == 200, published.text
+
+
+def test_newer_withdrawn_translation_submission_supersedes_old_approval(
+    tmp_path, monkeypatch
+):
+    app_module = configure_app(tmp_path, monkeypatch)
+    owner, _ = register(app_module, "owner@example.test", "Owner")
+    refresh_csrf(owner)
+    material = create_material(owner, "Submission ordering fixture")
+    translation = owner.post(
+        "/api/translations",
+        json={
+            "title": "Saved translation",
+            "text": "translated text",
+            "material_id": material["id"],
+            "revision_id": material["current_revision_id"],
+            "source_label": "practice",
+        },
+    ).json()
+
+    first = owner.post(
+        "/api/v1/submissions",
+        json={"resource_type": "translation", "resource_id": translation["id"]},
+    ).json()
+    assert owner.post(
+        f"/api/v1/admin/submissions/{first['id']}/decision",
+        json={"decision": "approved", "reason": "first approval"},
+    ).status_code == 200
+    before_resubmission = next(
+        item
+        for item in owner.get("/api/v1/admin/content").json()["translations"]
+        if item["id"] == translation["id"]
+    )
+    assert before_resubmission["approved_snapshot_current"] is True
+
+    second = owner.post(
+        "/api/v1/submissions",
+        json={"resource_type": "translation", "resource_id": translation["id"]},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] != first["id"]
+    withdrawn = owner.post(
+        f"/api/v1/submissions/{second.json()['id']}/withdraw",
+        json={"reason": "withdraw newer submission"},
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+
+    after_withdrawal = next(
+        item
+        for item in owner.get("/api/v1/admin/content").json()["translations"]
+        if item["id"] == translation["id"]
+    )
+    assert after_withdrawal["approved_submission"] is False
+    assert after_withdrawal["approved_snapshot_current"] is False
+    denied = owner.post(
+        f"/api/v1/admin/content/translations/{translation['id']}/publish",
+        json={"reason": "must require a current submission"},
+    )
+    assert denied.status_code == 409
+    assert denied.json()["error"]["code"] == "approved_submission_required"
+
+
 def test_publication_rejects_resource_changed_after_snapshot_approval(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     owner, _ = register(app_module, "owner@example.test", "Owner")

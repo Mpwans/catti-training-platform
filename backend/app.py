@@ -3375,21 +3375,112 @@ def reject_audit_log_mutation(audit_id: str) -> None:
     raise HTTPException(status_code=405, detail="Audit logs are immutable")
 
 
+CONTENT_SNAPSHOT_FIELDS: dict[str, tuple[str, ...]] = {
+    "material": (
+        "id",
+        "title",
+        "text",
+        "revision_version",
+        "topic",
+        "language_pair",
+        "source_url",
+    ),
+    # Keep lifecycle timestamps, publication state, and evaluation linkage out
+    # of the approval contract. They can change without changing public text.
+    "translation": (
+        "id",
+        "owner_id",
+        "material_id",
+        "revision_id",
+        "title",
+        "text",
+        "category",
+        "tags_json",
+        "source_label",
+        "answer_mode",
+    ),
+    "reference": (
+        "id",
+        "owner_id",
+        "material_id",
+        "revision_id",
+        "text",
+        "source_label",
+        "source_url",
+        "kind",
+        "generation_result_id",
+    ),
+    "source": (
+        "id",
+        "owner_id",
+        "name",
+        "kind",
+        "base_url",
+        "trust_level",
+        "fetch_mode",
+        "rights_status",
+        "notes",
+    ),
+}
+
+
+def normalize_content_snapshot(
+    resource_type: str, snapshot: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Normalize current and legacy snapshots to the public content contract."""
+    if not isinstance(snapshot, dict):
+        return {}
+    defaults = {"tags_json": "[]", "answer_mode": "full"}
+    normalized: dict[str, Any] = {}
+    for field in CONTENT_SNAPSHOT_FIELDS.get(resource_type, ()):
+        value = snapshot.get(field, defaults.get(field))
+        if field == "tags_json":
+            if value is None:
+                value = "[]"
+            elif not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            else:
+                try:
+                    value = json.dumps(
+                        json.loads(value), ensure_ascii=False, sort_keys=True
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    pass
+        normalized[field] = value
+    return normalized
+
+
+def latest_submission_for_resource(
+    connection: Any, resource_type: str, resource_id: str
+) -> dict[str, Any] | None:
+    """Return the newest submission, including a newer pending/withdrawn one."""
+    return row(
+        connection,
+        """SELECT * FROM submissions
+        WHERE resource_type = ? AND resource_id = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (resource_type, resource_id),
+    )
+
+
 def submission_snapshot(connection: sqlite3.Connection, resource_type: str, resource_id: str) -> dict[str, Any] | None:
     if resource_type == "material":
         material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (resource_id, OWNER_ID))
         if not material:
             return None
         revision = row(connection, "SELECT text, version FROM material_revisions WHERE id = ?", (material.get("current_revision_id"),)) or {}
-        return {
-            "id": material["id"],
-            "title": material["title"],
-            "text": revision.get("text", ""),
-            "revision_version": revision.get("version"),
-            "topic": material.get("topic"),
-            "language_pair": material.get("language_pair"),
-            "source_url": material.get("source_url"),
-        }
+        return normalize_content_snapshot(
+            "material",
+            {
+                "id": material["id"],
+                "title": material["title"],
+                "text": revision.get("text", ""),
+                "revision_version": revision.get("version"),
+                "topic": material.get("topic"),
+                "language_pair": material.get("language_pair"),
+                "source_url": material.get("source_url"),
+            },
+        )
     table_map = {
         "translation": ("translation_records", "archived = 0"),
         "reference": ("reference_translations", "archived = 0"),
@@ -3399,8 +3490,7 @@ def submission_snapshot(connection: sqlite3.Connection, resource_type: str, reso
     item = row(connection, f"SELECT * FROM {table} WHERE id = ? AND owner_id = ? AND {predicate}", (resource_id, OWNER_ID))
     if not item:
         return None
-    excluded = {"password_hash", "encrypted_key", "secret_ref"}
-    return {key: value for key, value in item.items() if key not in excluded}
+    return normalize_content_snapshot(resource_type, item)
 
 
 def publication_snapshot(
@@ -3419,15 +3509,18 @@ def publication_snapshot(
             "SELECT text, version FROM material_revisions WHERE id = ?",
             (material.get("current_revision_id"),),
         ) or {}
-        return {
-            "id": material["id"],
-            "title": material["title"],
-            "text": revision.get("text", ""),
-            "revision_version": revision.get("version"),
-            "topic": material.get("topic"),
-            "language_pair": material.get("language_pair"),
-            "source_url": material.get("source_url"),
-        }
+        return normalize_content_snapshot(
+            "material",
+            {
+                "id": material["id"],
+                "title": material["title"],
+                "text": revision.get("text", ""),
+                "revision_version": revision.get("version"),
+                "topic": material.get("topic"),
+                "language_pair": material.get("language_pair"),
+                "source_url": material.get("source_url"),
+            },
+        )
     table_map = {
         "translation": ("translation_records", "archived = 0"),
         "reference": ("reference_translations", "archived = 0"),
@@ -3442,24 +3535,14 @@ def publication_snapshot(
         f"SELECT * FROM {table} WHERE id = ? AND {predicate}",
         (resource_id,),
     )
-    excluded = {"password_hash", "encrypted_key", "secret_ref"}
-    return (
-        {key: value for key, value in item.items() if key not in excluded}
-        if item
-        else None
-    )
+    return normalize_content_snapshot(resource_type, item) if item else None
 
 
 def require_approved_current_snapshot(
     connection: Any, resource_type: str, resource_id: str
 ) -> dict[str, Any]:
-    approved = row(
-        connection,
-        """SELECT * FROM submissions WHERE resource_type = ? AND resource_id = ?
-        AND status = 'approved' ORDER BY updated_at DESC LIMIT 1""",
-        (resource_type, resource_id),
-    )
-    if not approved:
+    latest = latest_submission_for_resource(connection, resource_type, resource_id)
+    if not latest or latest.get("status") != "approved":
         raise HTTPException(
             status_code=409,
             detail={
@@ -3468,11 +3551,13 @@ def require_approved_current_snapshot(
             },
         )
     try:
-        approved_snapshot = json.loads(approved.get("snapshot_json") or "{}")
+        approved_snapshot = json.loads(latest.get("snapshot_json") or "{}")
     except (TypeError, json.JSONDecodeError):
         approved_snapshot = {}
     current_snapshot = publication_snapshot(connection, resource_type, resource_id)
-    if not current_snapshot or approved_snapshot != current_snapshot:
+    if not current_snapshot or normalize_content_snapshot(
+        resource_type, approved_snapshot
+    ) != normalize_content_snapshot(resource_type, current_snapshot):
         raise HTTPException(
             status_code=409,
             detail={
@@ -3480,7 +3565,7 @@ def require_approved_current_snapshot(
                 "message": "内容在审核后发生变化，请重新投稿并审核当前版本",
             },
         )
-    return approved
+    return latest
 
 
 def begin_content_publication_write(
@@ -3852,11 +3937,11 @@ def list_admin_content(status: str = "") -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for resource_type, query in resource_queries.items():
         for item in rows(connection, query):
-            approved = row(
-                connection,
-                """SELECT id, snapshot_json FROM submissions WHERE resource_type = ? AND resource_id = ?
-                AND status = 'approved' ORDER BY updated_at DESC LIMIT 1""",
-                (singular[resource_type], item["id"]),
+            latest = latest_submission_for_resource(
+                connection, singular[resource_type], item["id"]
+            )
+            approved = (
+                latest if latest and latest.get("status") == "approved" else None
             )
             item["resource_type"] = resource_type
             item["approved_submission"] = approved is not None
@@ -3866,9 +3951,12 @@ def list_admin_content(status: str = "") -> dict[str, Any]:
                 approved_snapshot = {}
             item["approved_snapshot_current"] = bool(
                 approved
-                and approved_snapshot
-                == publication_snapshot(
-                    connection, singular[resource_type], item["id"]
+                and normalize_content_snapshot(singular[resource_type], approved_snapshot)
+                == normalize_content_snapshot(
+                    singular[resource_type],
+                    publication_snapshot(
+                        connection, singular[resource_type], item["id"]
+                    ),
                 )
             )
             items.append(item)
