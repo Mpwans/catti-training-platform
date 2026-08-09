@@ -6255,6 +6255,10 @@ def readable_model_error(error: Exception, timeout_seconds: int | None = None) -
         return "无法连接模型服务，请检查 Base URL、网络或代理设置"
     if isinstance(error, json.JSONDecodeError):
         return f"模型返回的内容不是有效 JSON（第 {error.lineno} 行第 {error.colno} 列）"
+    if is_reasoning_exhaustion(error):
+        return "模型把输出额度耗尽在推理内容中；已自动关闭推理并增加一次输出额度后仍未生成最终 JSON"
+    if is_responses_transport_fallback_error(error):
+        return "中转服务的 Responses API 网关不可用；已自动改用 Chat Completions 兼容接口后仍未成功"
     message = str(error).strip()
     normalized = message.lower()
     if "temperature" in normalized and any(
@@ -6295,6 +6299,7 @@ def build_reference_body(language_pair: str, prompt: str, source: str, user_tran
 
 
 GPT5_MODEL_PATTERN = re.compile(r"(?<![a-z0-9])gpt[-_]?5(?:[._-]|$)", re.IGNORECASE)
+REASONING_EXHAUSTION_RETRY_MAX_TOKENS = 16_384
 
 
 def is_gpt5_family(provider: dict[str, Any]) -> bool:
@@ -6535,13 +6540,30 @@ def is_structured_output_compatibility_error(error: Exception) -> bool:
     )
 
 
-def is_responses_endpoint_compatibility_error(error: Exception) -> bool:
+def is_responses_transport_fallback_error(error: Exception) -> bool:
+    """Whether an alternate Chat Completions request is worth one retry.
+
+    Many relay services expose an incomplete or overloaded Responses endpoint
+    while their legacy Chat Completions endpoint remains available.  A gateway
+    5xx response has no usable model result, so switching endpoint once is a
+    practical compatibility fallback without retrying a completed response.
+    """
+
     message = str(error).lower()
-    return (
-        "responses api http 404" in message
-        or "responses api http 405" in message
-        or ("/responses" in message and "not found" in message)
-    )
+    return any(
+        f"responses api http {status}" in message
+        for status in (404, 405, 502, 503, 504)
+    ) or ("/responses" in message and "not found" in message)
+
+
+def expanded_reasoning_retry_budget(max_tokens: int) -> int:
+    """Give a DeepSeek-style hidden reasoning pass room to reach final JSON.
+
+    A failed structured review receives only one expanded retry.  The cap keeps
+    the fallback bounded for providers with very high caller-supplied limits.
+    """
+
+    return max(max_tokens, min(max_tokens * 2, REASONING_EXHAUSTION_RETRY_MAX_TOKENS))
 
 
 def is_model_json_error(error: Exception) -> bool:
@@ -6570,16 +6592,19 @@ async def portable_json_completion(
     active_provider = dict(provider)
     active_messages = messages_with_json_instruction(messages)
     use_json_mode = True
-    seen_attempts: set[tuple[str, bool, bool, bool, bool]] = set()
+    active_max_tokens = max_tokens
+    seen_attempts: set[tuple[str, bool, bool, bool, bool, int, bool]] = set()
     last_error: Exception | None = None
 
-    for _ in range(7):
+    for _ in range(8):
         signature = (
             resolved_provider_api_style(active_provider),
             use_json_mode,
             bool(active_provider.get("_omit_temperature")),
             bool(active_provider.get("_omit_reasoning_effort")),
             bool(active_provider.get("_use_legacy_max_tokens")),
+            active_max_tokens,
+            bool(active_provider.get("_retried_reasoning_exhaustion")),
         )
         if signature in seen_attempts:
             break
@@ -6589,7 +6614,7 @@ async def portable_json_completion(
                 active_provider,
                 api_key,
                 active_messages,
-                max_tokens=max_tokens,
+                max_tokens=active_max_tokens,
                 json_mode=use_json_mode,
             )
             return normalizer(parse_model_json(message))
@@ -6614,15 +6639,22 @@ async def portable_json_completion(
                 continue
             if (
                 resolved_provider_api_style(active_provider) == "responses"
-                and is_responses_endpoint_compatibility_error(error)
+                and is_responses_transport_fallback_error(error)
             ):
                 active_provider["api_style"] = "chat_completions"
                 continue
-            if is_reasoning_exhaustion(error) and active_provider.get(
-                "thinking_mode"
-            ) != "disabled":
+            if is_reasoning_exhaustion(error) and not active_provider.get(
+                "_retried_reasoning_exhaustion"
+            ):
+                # Some relays ignore an already-saved `thinking: disabled`
+                # setting.  Force the safe settings again and reserve enough
+                # output for the final JSON rather than stopping at hidden
+                # reasoning content.
+                active_provider["_retried_reasoning_exhaustion"] = True
                 active_provider["thinking_mode"] = "disabled"
                 active_provider["reasoning_effort"] = "standard"
+                active_provider["_omit_reasoning_effort"] = True
+                active_max_tokens = expanded_reasoning_retry_budget(max_tokens)
                 continue
             if use_json_mode and (
                 is_structured_output_compatibility_error(error)
@@ -6685,7 +6717,7 @@ async def portable_text_completion(
                 continue
             if (
                 resolved_provider_api_style(active_provider) == "responses"
-                and is_responses_endpoint_compatibility_error(error)
+                and is_responses_transport_fallback_error(error)
             ):
                 active_provider["api_style"] = "chat_completions"
                 continue

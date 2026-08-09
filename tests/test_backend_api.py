@@ -396,6 +396,111 @@ def test_portable_json_completion_falls_back_from_responses_to_chat_completions(
     assert attempts == ["responses", "chat_completions"]
 
 
+def test_portable_json_completion_falls_back_from_responses_gateway_timeout(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **_kwargs):
+        attempts.append(app_module.resolved_provider_api_style(provider))
+        if app_module.resolved_provider_api_style(provider) == "responses":
+            raise ValueError("Responses API HTTP 504：Gateway Timeout")
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai",
+        "model": "gpt-relay-alias",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "responses",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert attempts == ["responses", "chat_completions"]
+
+
+def test_portable_text_completion_falls_back_from_responses_gateway_timeout(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **_kwargs):
+        attempts.append(app_module.resolved_provider_api_style(provider))
+        if app_module.resolved_provider_api_style(provider) == "responses":
+            raise ValueError("Responses API HTTP 504：Gateway Timeout")
+        return "OK"
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai",
+        "model": "gpt-relay-alias",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "responses",
+    }
+
+    result = asyncio.run(
+        app_module.portable_text_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "只回复 OK"}],
+        )
+    )
+
+    assert result == "OK"
+    assert attempts == ["responses", "chat_completions"]
+
+
+def test_portable_json_completion_retries_reasoning_exhaustion_when_thinking_is_disabled(
+    monkeypatch,
+):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **kwargs):
+        attempts.append({"provider": provider.copy(), "max_tokens": kwargs["max_tokens"]})
+        if len(attempts) == 1:
+            raise ValueError(
+                "模型未返回可用文本（finish_reason=length，响应包含字段：role, content, reasoning_content）"
+            )
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "deepseek",
+        "model": "deepseek-reasoner",
+        "base_url": "https://api.deepseek.com",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "deepseek-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert [attempt["max_tokens"] for attempt in attempts] == [8192, 16384]
+    assert attempts[1]["provider"]["thinking_mode"] == "disabled"
+    assert attempts[1]["provider"]["_omit_reasoning_effort"] is True
+
+
 def test_cloud_inline_task_mode_uses_embedded_durable_worker():
     app_module = importlib.import_module("backend.app")
 
