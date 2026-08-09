@@ -228,19 +228,21 @@ def test_anonymous_public_library_only_returns_published_content(tmp_path, monke
     anonymous = TestClient(app_module.app)
     listing = anonymous.get("/api/v1/public/materials")
     assert listing.status_code == 200
-    assert [item["id"] for item in listing.json()["items"]] == [
-        public_material["id"]
-    ]
-    assert "revision" not in listing.json()["items"][0]
-    assert "text" not in listing.json()["items"][0]
+    listed_items = listing.json()["items"]
+    assert len(listed_items) == 1
+    assert listed_items[0]["id"] != public_material["id"]
+    assert listed_items[0]["title"] == public_material["title"]
+    assert "revision" not in listed_items[0]
+    assert "text" not in listed_items[0]
     detail = anonymous.get(f"/api/v1/public/materials/{public_material['id']}")
     assert detail.status_code == 200
+    assert detail.json()["id"] == listed_items[0]["id"]
     assert detail.json()["revision"]["text"] == "地域社会との共生が重要だ。"
     hidden = anonymous.get(f"/api/v1/public/materials/{private_material['id']}")
     assert hidden.status_code == 404
 
 
-def test_editing_published_material_forces_unpublish_and_new_review(
+def test_editing_private_origin_does_not_mutate_frozen_public_snapshot(
     tmp_path, monkeypatch
 ):
     app_module = configure_app(tmp_path, monkeypatch)
@@ -258,13 +260,14 @@ def test_editing_published_material_forces_unpublish_and_new_review(
     assert changed.json()["status"] == "draft"
 
     anonymous = TestClient(app_module.app)
-    assert anonymous.get(f"/api/v1/public/materials/{material['id']}").status_code == 404
-    denied = owner.post(
+    public_detail = anonymous.get(f"/api/v1/public/materials/{material['id']}")
+    assert public_detail.status_code == 200
+    assert public_detail.json()["revision"]["text"] == "地域社会との共生が重要だ。"
+    republished = owner.post(
         f"/api/v1/admin/content/materials/{material['id']}/publish",
-        json={"reason": "must not reuse old approval"},
+        json={"reason": "keep approved frozen snapshot public"},
     )
-    assert denied.status_code == 409
-    assert denied.json()["error"]["code"] == "approved_snapshot_changed"
+    assert republished.status_code == 200
 
 
 def test_editing_published_reference_forces_unpublish_and_reverification(
@@ -427,13 +430,13 @@ def test_translation_approval_ignores_evaluation_metadata_and_legacy_snapshot(
     listed = next(
         item
         for item in owner.get("/api/v1/admin/content").json()["translations"]
-        if item["id"] == translation_id
+        if item["resource_id"] == translation_id
     )
     assert listed["approved_submission"] is True
     assert listed["approved_snapshot_current"] is True
 
     published = owner.post(
-        f"/api/v1/admin/content/translations/{translation_id}/publish",
+        f"/api/v1/admin/content/translations/{listed['id']}/publish",
         json={"reason": "fixture publication"},
     )
     assert published.status_code == 200, published.text
@@ -468,7 +471,7 @@ def test_newer_withdrawn_translation_submission_supersedes_old_approval(
     before_resubmission = next(
         item
         for item in owner.get("/api/v1/admin/content").json()["translations"]
-        if item["id"] == translation["id"]
+        if item["resource_id"] == translation["id"]
     )
     assert before_resubmission["approved_snapshot_current"] is True
 
@@ -484,13 +487,10 @@ def test_newer_withdrawn_translation_submission_supersedes_old_approval(
     )
     assert withdrawn.status_code == 200, withdrawn.text
 
-    after_withdrawal = next(
-        item
+    assert not any(
+        item["resource_id"] == translation["id"]
         for item in owner.get("/api/v1/admin/content").json()["translations"]
-        if item["id"] == translation["id"]
     )
-    assert after_withdrawal["approved_submission"] is False
-    assert after_withdrawal["approved_snapshot_current"] is False
     denied = owner.post(
         f"/api/v1/admin/content/translations/{translation['id']}/publish",
         json={"reason": "must require a current submission"},
@@ -499,7 +499,7 @@ def test_newer_withdrawn_translation_submission_supersedes_old_approval(
     assert denied.json()["error"]["code"] == "approved_submission_required"
 
 
-def test_publication_rejects_resource_changed_after_snapshot_approval(tmp_path, monkeypatch):
+def test_publication_uses_frozen_snapshot_after_private_resource_changes(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     owner, _ = register(app_module, "owner@example.test", "Owner")
     reviewer, reviewer_user = register(
@@ -523,16 +523,19 @@ def test_publication_rejects_resource_changed_after_snapshot_approval(tmp_path, 
     )
     assert changed.status_code == 200
     content = reviewer.get("/api/v1/admin/content").json()["items"]
-    listed = next(item for item in content if item["id"] == material["id"])
+    listed = next(item for item in content if item["resource_id"] == material["id"])
     assert listed["approved_submission"] is True
-    assert listed["approved_snapshot_current"] is False
+    assert listed["approved_snapshot_current"] is True
 
-    denied = reviewer.post(
+    published = reviewer.post(
         f"/api/v1/admin/content/materials/{material['id']}/publish",
-        json={"reason": "尝试发布"},
+        json={"reason": "发布已审核的冻结快照"},
     )
-    assert denied.status_code == 409
-    assert denied.json()["error"]["code"] == "approved_snapshot_changed"
+    assert published.status_code == 200
+    anonymous = TestClient(app_module.app)
+    detail = anonymous.get(f"/api/v1/public/materials/{material['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["revision"]["text"] == "地域社会との共生が重要だ。"
 
 
 def test_publication_locks_resource_before_validating_approved_snapshot(

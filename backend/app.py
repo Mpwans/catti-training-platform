@@ -619,6 +619,7 @@ CREATE TABLE IF NOT EXISTS materials (
   difficulty TEXT NOT NULL, catti_type TEXT NOT NULL, language_pair TEXT NOT NULL,
   visibility TEXT NOT NULL, status TEXT NOT NULL, source_url TEXT, content_hash TEXT NOT NULL,
   current_revision_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  is_public_snapshot INTEGER NOT NULL DEFAULT 0, public_content_id TEXT,
   FOREIGN KEY(source_id) REFERENCES sources(id)
 );
 CREATE TABLE IF NOT EXISTS material_revisions (
@@ -650,6 +651,7 @@ CREATE TABLE IF NOT EXISTS segments (
 CREATE TABLE IF NOT EXISTS reference_translations (
   id TEXT PRIMARY KEY, material_id TEXT NOT NULL, text TEXT NOT NULL, source_label TEXT NOT NULL,
   source_url TEXT, verification_status TEXT NOT NULL, created_at TEXT NOT NULL,
+  is_public_snapshot INTEGER NOT NULL DEFAULT 0, public_content_id TEXT,
   FOREIGN KEY(material_id) REFERENCES materials(id)
 );
 CREATE TABLE IF NOT EXISTS translation_records (
@@ -657,6 +659,8 @@ CREATE TABLE IF NOT EXISTS translation_records (
   title TEXT NOT NULL, text TEXT NOT NULL, category TEXT NOT NULL DEFAULT '未分类',
   tags_json TEXT NOT NULL DEFAULT '[]', source_label TEXT, visibility TEXT NOT NULL DEFAULT 'private',
   status TEXT NOT NULL DEFAULT 'draft', archived INTEGER NOT NULL DEFAULT 0,
+  source_snapshot TEXT, source_title_snapshot TEXT,
+  is_public_snapshot INTEGER NOT NULL DEFAULT 0, public_content_id TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   FOREIGN KEY(material_id) REFERENCES materials(id),
   FOREIGN KEY(revision_id) REFERENCES material_revisions(id),
@@ -766,6 +770,16 @@ CREATE TABLE IF NOT EXISTS submissions (
   decision_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   FOREIGN KEY(owner_id) REFERENCES users(id), FOREIGN KEY(reviewer_id) REFERENCES users(id)
 );
+CREATE TABLE IF NOT EXISTS public_content_records (
+  id TEXT PRIMARY KEY, submission_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL,
+  resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+  public_resource_type TEXT NOT NULL, public_resource_id TEXT NOT NULL,
+  title TEXT NOT NULL, topic TEXT, language_pair TEXT,
+  snapshot_json TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private',
+  status TEXT NOT NULL DEFAULT 'draft', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  published_at TEXT, deleted_at TEXT,
+  FOREIGN KEY(submission_id) REFERENCES submissions(id)
+);
 CREATE TABLE IF NOT EXISTS audit_logs (
   id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, action TEXT NOT NULL, target_type TEXT NOT NULL,
   target_id TEXT NOT NULL, reason TEXT NOT NULL, before_json TEXT, after_json TEXT,
@@ -798,6 +812,7 @@ CREATE INDEX IF NOT EXISTS idx_translation_revisions_record ON translation_revis
 CREATE INDEX IF NOT EXISTS idx_reference_generation_material ON reference_generation_runs(owner_id, material_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_reference_revisions_record ON reference_translation_revisions(reference_id, version);
 CREATE INDEX IF NOT EXISTS idx_submissions_status_created ON submissions(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_public_content_inventory ON public_content_records(public_resource_type, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
 """
 
@@ -1149,6 +1164,63 @@ def apply_schema_migrations(connection: sqlite3.Connection) -> None:
             "INSERT INTO schema_migrations VALUES (18, 'case insensitive unique user emails', ?)",
             (now(),),
         )
+    if 19 not in applied:
+        # Public content is a separate, immutable snapshot of an explicitly
+        # approved submission.  Private learning rows must never double as a
+        # public record merely because an administrator opens the inventory.
+        ensure_column(connection, "materials", "is_public_snapshot", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "materials", "public_content_id", "TEXT")
+        ensure_column(connection, "reference_translations", "is_public_snapshot", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "reference_translations", "public_content_id", "TEXT")
+        ensure_column(connection, "translation_records", "source_snapshot", "TEXT")
+        ensure_column(connection, "translation_records", "source_title_snapshot", "TEXT")
+        ensure_column(connection, "translation_records", "is_public_snapshot", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(connection, "translation_records", "public_content_id", "TEXT")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS public_content_records (
+            id TEXT PRIMARY KEY, submission_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL,
+            resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+            public_resource_type TEXT NOT NULL, public_resource_id TEXT NOT NULL,
+            title TEXT NOT NULL, topic TEXT, language_pair TEXT,
+            snapshot_json TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'private',
+            status TEXT NOT NULL DEFAULT 'draft', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            published_at TEXT, deleted_at TEXT,
+            FOREIGN KEY(submission_id) REFERENCES submissions(id))"""
+        )
+        # Keep the newest actionable PDF draft and make repeated clicks reuse
+        # it.  Older ready drafts are safe historical candidates, but are not
+        # allowed to block the idempotency index.
+        ready_by_asset: dict[tuple[str, str, str], bool] = {}
+        for draft in rows(
+            connection,
+            """SELECT id, material_id, asset_id, owner_id FROM extraction_drafts
+            WHERE status = 'ready' ORDER BY created_at DESC, id DESC""",
+        ):
+            key = (
+                str(draft.get("material_id") or ""),
+                str(draft.get("asset_id") or ""),
+                str(draft.get("owner_id") or ""),
+            )
+            if key in ready_by_asset:
+                connection.execute(
+                    "UPDATE extraction_drafts SET status = 'superseded' WHERE id = ?",
+                    (draft["id"],),
+                )
+            else:
+                ready_by_asset[key] = True
+        connection.execute(
+            """CREATE INDEX IF NOT EXISTS idx_public_content_inventory
+            ON public_content_records(public_resource_type, status, updated_at)"""
+        )
+        connection.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_extraction_drafts_ready_per_asset
+            ON extraction_drafts(material_id, asset_id, owner_id) WHERE status = 'ready'"""
+        )
+        backfill_translation_source_snapshots(connection)
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (19, 'frozen public submissions and translation source snapshots', ?)",
+            (now(),),
+        )
 
 
 def seed_prompt_templates(connection: sqlite3.Connection) -> None:
@@ -1369,6 +1441,11 @@ class TranslationInput(BaseModel):
     answer_mode: Literal["full", "segment"] = "full"
     segment_translations: list[dict[str, str]] = []
     reason: str = "手动保存译文"
+    # A saved translation must remain readable even after the source material is
+    # permanently removed.  When a material/revision is supplied these are
+    # filled from that revision unless the caller explicitly provides them.
+    source_snapshot: str | None = Field(default=None, max_length=2_000_000)
+    source_title_snapshot: str | None = Field(default=None, max_length=160)
 
 
 class TranslationUpdateInput(TranslationInput):
@@ -1552,9 +1629,35 @@ class AdminUserUpdateInput(BaseModel):
     reason: str = Field(min_length=2, max_length=500)
 
 
+class SubmissionSnapshotOverride(BaseModel):
+    """User-edited, whitelisted public copy submitted for moderation.
+
+    This intentionally contains no ownership, resource-id, lifecycle, or
+    provider fields.  It is the only content an administrator can later see
+    and the only content that may be published.
+    """
+
+    title: str | None = Field(default=None, max_length=160)
+    text: str | None = Field(default=None, max_length=2_000_000)
+    source_text: str | None = Field(default=None, max_length=2_000_000)
+    source_title: str | None = Field(default=None, max_length=160)
+    translation_text: str | None = Field(default=None, max_length=2_000_000)
+    reference_text: str | None = Field(default=None, max_length=2_000_000)
+    topic: str | None = Field(default=None, max_length=160)
+    category: str | None = Field(default=None, max_length=160)
+    difficulty: str | None = Field(default=None, max_length=80)
+    catti_type: str | None = Field(default=None, max_length=80)
+    language_pair: Literal["ja-zh", "zh-ja"] | None = None
+    source_url: str | None = Field(default=None, max_length=2048)
+    source_label: str | None = Field(default=None, max_length=160)
+    tags: list[str] | None = Field(default=None, max_length=60)
+    answer_mode: Literal["full", "segment"] | None = None
+
+
 class SubmissionInput(BaseModel):
-    resource_type: Literal["material", "translation", "reference", "source"]
+    resource_type: Literal["material", "translation", "reference"]
     resource_id: str = Field(min_length=1, max_length=100)
+    snapshot_override: SubmissionSnapshotOverride | None = None
 
 
 class SubmissionDecisionInput(BaseModel):
@@ -2617,13 +2720,23 @@ def prompt_for_operation(
 
 
 def can_read_material(material: dict[str, Any]) -> bool:
-    return material.get("owner_id") == str(CURRENT_OWNER_ID.get()) or (
-        material.get("visibility") == "public" and material.get("status") == "published"
+    is_public_snapshot = bool(material.get("is_public_snapshot"))
+    return (
+        material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+        and not is_public_snapshot
+    ) or (
+        is_public_snapshot
+        and material.get("visibility") == "public"
+        and material.get("status") == "published"
     )
 
 
 def accessible_material(connection: sqlite3.Connection, material_id: str) -> dict[str, Any] | None:
-    material = row(connection, "SELECT * FROM materials WHERE id = ? AND status != 'archived'", (material_id,))
+    material = row(
+        connection,
+        "SELECT * FROM materials WHERE id = ? AND status NOT IN ('archived', 'deleted')",
+        (material_id,),
+    )
     return material if material and can_read_material(material) else None
 
 
@@ -2674,7 +2787,11 @@ def reference_payload(connection: sqlite3.Connection, reference: dict[str, Any])
 
 def material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -> dict[str, Any]:
     revision = row(connection, "SELECT * FROM material_revisions WHERE id = ?", (material["current_revision_id"],))
-    is_owner = material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+    is_public_snapshot = bool(material.get("is_public_snapshot"))
+    is_owner = (
+        material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+        and not is_public_snapshot
+    )
     if is_owner:
         references = rows(connection, "SELECT * FROM reference_translations WHERE material_id = ? AND archived = 0 AND (revision_id = ? OR revision_id IS NULL) ORDER BY created_at", (material["id"], material["current_revision_id"]))
     else:
@@ -2685,6 +2802,7 @@ def material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -
     material["current_text"] = revision["text"] if revision else ""
     material["revision"] = revision
     material["references"] = [reference_payload(connection, item) for item in references]
+    material["is_public_snapshot"] = is_public_snapshot
     material["is_owner"] = is_owner
     material["can_edit"] = is_owner
     material["ai_references"] = rows(connection, """
@@ -2713,7 +2831,10 @@ def material_summary_payload(
         FROM material_revisions WHERE id = ?""",
         (material["current_revision_id"],),
     )
-    is_owner = material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+    is_owner = (
+        material.get("owner_id") == str(CURRENT_OWNER_ID.get())
+        and not bool(material.get("is_public_snapshot"))
+    )
     source = (
         row(connection, "SELECT name FROM sources WHERE id = ?", (material["source_id"],))
         if material.get("source_id")
@@ -2943,9 +3064,84 @@ def workspace(section: str = "home") -> dict[str, Any]:
         connection.close()
 
 
+def recovered_translation_source_snapshot(
+    connection: sqlite3.Connection, translation: dict[str, Any]
+) -> tuple[str | None, str | None, str | None]:
+    """Recover a durable source snapshot for legacy translation rows.
+
+    New writes always persist these fields.  The fallback preserves older
+    records by reading their revision first and an evaluation snapshot second.
+    It never reads a different user's live material content.
+    """
+
+    source_text = str(translation.get("source_snapshot") or "").strip() or None
+    source_title = (
+        str(translation.get("source_title_snapshot") or "").strip() or None
+    )
+    material_id = translation.get("material_id")
+    revision_id = translation.get("revision_id")
+    material = (
+        row(connection, "SELECT title, current_revision_id FROM materials WHERE id = ?", (material_id,))
+        if material_id
+        else None
+    )
+    if material and not source_title:
+        source_title = str(material.get("title") or "").strip() or None
+    if not source_text:
+        revision = row(
+            connection,
+            "SELECT text FROM material_revisions WHERE id = ?",
+            (revision_id or (material or {}).get("current_revision_id"),),
+        )
+        source_text = str((revision or {}).get("text") or "").strip() or None
+    if not source_text and translation.get("attempt_id"):
+        evaluation = row(
+            connection,
+            """SELECT snapshot_json FROM evaluation_runs WHERE attempt_id = ?
+            ORDER BY created_at DESC LIMIT 1""",
+            (translation["attempt_id"],),
+        )
+        try:
+            source_text = str(
+                json.loads((evaluation or {}).get("snapshot_json") or "{}").get(
+                    "source"
+                )
+                or ""
+            ).strip() or None
+        except (TypeError, json.JSONDecodeError):
+            pass
+    return source_text, source_title, str(revision_id) if revision_id else None
+
+
+def backfill_translation_source_snapshots(connection: sqlite3.Connection) -> None:
+    for translation in rows(
+        connection,
+        """SELECT * FROM translation_records
+        WHERE source_snapshot IS NULL OR trim(source_snapshot) = ''
+           OR source_title_snapshot IS NULL OR trim(source_title_snapshot) = ''""",
+    ):
+        source_text, source_title, _ = recovered_translation_source_snapshot(
+            connection, translation
+        )
+        if source_text or source_title:
+            connection.execute(
+                """UPDATE translation_records
+                SET source_snapshot = COALESCE(NULLIF(source_snapshot, ''), ?),
+                    source_title_snapshot = COALESCE(NULLIF(source_title_snapshot, ''), ?)
+                WHERE id = ?""",
+                (source_text, source_title, translation["id"]),
+            )
+
+
 def translation_payload(connection: sqlite3.Connection, translation: dict[str, Any]) -> dict[str, Any]:
+    source_snapshot, source_title_snapshot, _ = recovered_translation_source_snapshot(
+        connection, translation
+    )
     material = row(connection, "SELECT title FROM materials WHERE id = ?", (translation.get("material_id"),)) if translation.get("material_id") else None
-    translation["material_title"] = material["title"] if material else None
+    translation["source_snapshot"] = source_snapshot
+    translation["source_title_snapshot"] = source_title_snapshot
+    translation["material_title"] = material["title"] if material else source_title_snapshot
+    translation["source_available"] = bool(source_snapshot)
     current = None
     if translation.get("current_translation_revision_id"):
         current = row(connection, "SELECT * FROM translation_revisions WHERE id = ?", (translation["current_translation_revision_id"],))
@@ -2958,6 +3154,12 @@ def translation_payload(connection: sqlite3.Connection, translation: dict[str, A
         translation["attempt_id"] = current.get("attempt_id") or translation.get("attempt_id")
         translation["translation_revision"] = current
     translation["version_count"] = connection.execute("SELECT COUNT(*) FROM translation_revisions WHERE translation_id = ?", (translation["id"],)).fetchone()[0]
+    is_public_snapshot = bool(translation.get("is_public_snapshot"))
+    translation["is_owner"] = (
+        translation.get("owner_id") == str(CURRENT_OWNER_ID.get())
+        and not is_public_snapshot
+    )
+    translation["can_edit"] = translation["is_owner"]
     return translation
 
 
@@ -3928,8 +4130,27 @@ def persist_material(
     connection = connect()
     try:
         connection.execute(
-            "INSERT INTO materials VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (material_id, OWNER_ID, payload.source_id or None, payload.title, payload.topic, payload.difficulty, payload.catti_type, payload.language_pair, "private", "draft", payload.source_url or None, hashlib.sha256(payload.text.encode()).hexdigest(), revision_id, created, created),
+            """INSERT INTO materials
+            (id, owner_id, source_id, title, topic, difficulty, catti_type,
+             language_pair, visibility, status, source_url, content_hash,
+             current_revision_id, created_at, updated_at, is_public_snapshot,
+             public_content_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'private', 'draft', ?, ?, ?, ?, ?, 0, NULL)""",
+            (
+                material_id,
+                OWNER_ID,
+                payload.source_id or None,
+                payload.title,
+                payload.topic,
+                payload.difficulty,
+                payload.catti_type,
+                payload.language_pair,
+                payload.source_url or None,
+                hashlib.sha256(payload.text.encode()).hexdigest(),
+                revision_id,
+                created,
+                created,
+            ),
         )
         connection.execute(
             "INSERT INTO material_revisions VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -3980,13 +4201,20 @@ def bootstrap() -> dict[str, Any]:
     owner = current_user(connection)
     materials = [material_payload(connection, item) for item in rows(connection, """
         SELECT * FROM materials
-        WHERE status != 'archived' AND (owner_id = ? OR (visibility = 'public' AND status = 'published'))
-        ORDER BY CASE WHEN owner_id = ? THEN 0 ELSE 1 END, updated_at DESC
+        WHERE status NOT IN ('archived', 'deleted')
+          AND ((owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0)
+               OR (COALESCE(is_public_snapshot, 0) = 1
+                   AND visibility = 'public' AND status = 'published'))
+        ORDER BY CASE WHEN owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0 THEN 0 ELSE 1 END,
+                 updated_at DESC
     """, (OWNER_ID, OWNER_ID))]
     source_rows = rows(connection, "SELECT * FROM sources WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC", (OWNER_ID,))
     providers = rows(connection, "SELECT id, owner_id, label, provider_type, model, base_url, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, connection_status, last_test_at, last_error FROM provider_profiles WHERE owner_id = ? AND is_demo = 0 ORDER BY created_at", (OWNER_ID,))
     terms = [term_payload(item) for item in rows(connection, "SELECT * FROM terms WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
-    translations = [translation_payload(connection, item) for item in rows(connection, "SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
+    translations = [translation_payload(connection, item) for item in rows(connection, """
+        SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0
+          AND COALESCE(is_public_snapshot, 0) = 0
+        ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,))]
     reviews = rows(connection, "SELECT * FROM review_items WHERE owner_id = ? AND merged_into IS NULL AND archived = 0 ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'learning' THEN 1 WHEN 'mastered' THEN 2 ELSE 3 END, next_review_at", (OWNER_ID,))
     for review in reviews:
         review["events"] = rows(connection, "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC", (review["id"],))
@@ -4027,7 +4255,8 @@ def public_material_payload(connection: sqlite3.Connection, material: dict[str, 
         """SELECT id, source_label, text, verification_status, updated_at
         FROM reference_translations WHERE material_id = ? AND archived = 0
           AND visibility = 'public' AND status = 'published'
-          AND verification_status = 'verified' ORDER BY updated_at DESC""",
+          AND verification_status = 'verified'
+          AND COALESCE(is_public_snapshot, 0) = 1 ORDER BY updated_at DESC""",
         (material["id"],),
     )
     return {
@@ -4065,8 +4294,13 @@ def list_public_materials() -> dict[str, Any]:
         raise HTTPException(status_code=403, detail="公共资料浏览当前已暂停")
     materials = rows(
         connection,
-        """SELECT * FROM materials WHERE visibility = 'public' AND status = 'published'
-        ORDER BY updated_at DESC""",
+        """SELECT materials.* FROM materials
+        JOIN public_content_records ON public_content_records.public_resource_id = materials.id
+        WHERE materials.visibility = 'public' AND materials.status = 'published'
+          AND COALESCE(materials.is_public_snapshot, 0) = 1
+          AND public_content_records.public_resource_type = 'material'
+          AND public_content_records.status = 'published'
+        ORDER BY materials.updated_at DESC""",
     )
     result = [public_material_summary(material) for material in materials]
     connection.close()
@@ -4081,13 +4315,108 @@ def get_public_material(material_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail="公共资料浏览当前已暂停")
     material = row(
         connection,
-        "SELECT * FROM materials WHERE id = ? AND visibility = 'public' AND status = 'published'",
-        (material_id,),
+        """SELECT materials.* FROM materials
+        JOIN public_content_records ON public_content_records.public_resource_id = materials.id
+        WHERE (materials.id = ? OR public_content_records.id = ?
+               OR public_content_records.resource_id = ?)
+          AND materials.visibility = 'public' AND materials.status = 'published'
+          AND COALESCE(materials.is_public_snapshot, 0) = 1
+          AND public_content_records.public_resource_type = 'material'
+          AND public_content_records.status = 'published'
+        ORDER BY public_content_records.created_at DESC LIMIT 1""",
+        (material_id, material_id, material_id),
     )
     if not material:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到公共材料")
     result = public_material_payload(connection, material)
+    connection.close()
+    return result
+
+
+def public_translation_payload(
+    connection: sqlite3.Connection, translation: dict[str, Any]
+) -> dict[str, Any]:
+    revision = row(
+        connection,
+        """SELECT text, answer_mode FROM translation_revisions
+        WHERE id = ?""",
+        (translation.get("current_translation_revision_id"),),
+    ) or row(
+        connection,
+        """SELECT text, answer_mode FROM translation_revisions
+        WHERE translation_id = ? ORDER BY version DESC LIMIT 1""",
+        (translation["id"],),
+    ) or {}
+    source_text, source_title, _ = recovered_translation_source_snapshot(
+        connection, translation
+    )
+    return {
+        "id": translation["id"],
+        "title": translation.get("title"),
+        "category": translation.get("category"),
+        "tags": snapshot_tags(translation.get("tags_json")),
+        "source_label": translation.get("source_label"),
+        "source_title": source_title,
+        "source_text": source_text,
+        "translation_text": revision.get("text") or translation.get("text"),
+        "text": revision.get("text") or translation.get("text"),
+        "answer_mode": revision.get("answer_mode") or translation.get("answer_mode") or "full",
+        "updated_at": translation.get("updated_at"),
+        "public_content_id": translation.get("public_content_id"),
+    }
+
+
+@app.get("/api/v1/public/translations")
+def list_public_translations() -> dict[str, Any]:
+    connection = connect()
+    if not platform_settings(connection)["anonymous_library_enabled"]:
+        connection.close()
+        raise HTTPException(status_code=403, detail="公共译文浏览当前已暂停")
+    translations = rows(
+        connection,
+        """SELECT translation_records.* FROM translation_records
+        JOIN public_content_records
+          ON public_content_records.public_resource_id = translation_records.id
+        WHERE translation_records.visibility = 'public'
+          AND translation_records.status = 'published'
+          AND translation_records.archived = 0
+          AND COALESCE(translation_records.is_public_snapshot, 0) = 1
+          AND public_content_records.public_resource_type = 'translation'
+          AND public_content_records.status = 'published'
+        ORDER BY translation_records.updated_at DESC""",
+    )
+    result = [public_translation_payload(connection, item) for item in translations]
+    connection.close()
+    return {"items": result, "total": len(result)}
+
+
+@app.get("/api/v1/public/translations/{translation_id}")
+def get_public_translation(translation_id: str) -> dict[str, Any]:
+    connection = connect()
+    if not platform_settings(connection)["anonymous_library_enabled"]:
+        connection.close()
+        raise HTTPException(status_code=403, detail="公共译文浏览当前已暂停")
+    translation = row(
+        connection,
+        """SELECT translation_records.* FROM translation_records
+        JOIN public_content_records
+          ON public_content_records.public_resource_id = translation_records.id
+        WHERE (translation_records.id = ? OR public_content_records.id = ?
+               OR public_content_records.resource_id = ?)
+          AND translation_records.visibility = 'public'
+          AND translation_records.status = 'published'
+          AND translation_records.archived = 0
+          AND COALESCE(translation_records.is_public_snapshot, 0) = 1
+          AND public_content_records.public_resource_type = 'translation'
+          AND public_content_records.status = 'published'
+        ORDER BY public_content_records.created_at DESC LIMIT 1""",
+        (translation_id, translation_id, translation_id),
+    )
+    if not translation:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到公共译文")
+    result = public_translation_payload(connection, translation)
     connection.close()
     return result
 
@@ -4310,34 +4639,263 @@ def latest_submission_for_resource(
     )
 
 
-def submission_snapshot(connection: sqlite3.Connection, resource_type: str, resource_id: str) -> dict[str, Any] | None:
+SUBMISSION_RESOURCE_TYPES = frozenset({"material", "translation", "reference"})
+
+
+def snapshot_text(value: Any, *, required: bool = False) -> str | None:
+    """Return a normalised public text field without leaking implementation data."""
+
+    text = str(value or "").strip()
+    if text:
+        return text
+    return "" if required else None
+
+
+def snapshot_tags(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, json.JSONDecodeError):
+            value = [value]
+    if not isinstance(value, list):
+        return []
+    tags: list[str] = []
+    for item in value:
+        tag = str(item or "").strip()
+        if tag and tag not in tags:
+            tags.append(tag)
+    return tags[:60]
+
+
+def canonical_submission_snapshot(
+    resource_type: str, snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep exactly the frozen, displayable fields used by moderation/publication."""
+
     if resource_type == "material":
-        material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (resource_id, OWNER_ID))
+        return {
+            "kind": "material",
+            "title": snapshot_text(snapshot.get("title"), required=True),
+            "text": snapshot_text(snapshot.get("text"), required=True),
+            "topic": snapshot_text(snapshot.get("topic")),
+            "difficulty": snapshot_text(snapshot.get("difficulty")),
+            "catti_type": snapshot_text(snapshot.get("catti_type")),
+            "language_pair": snapshot_text(snapshot.get("language_pair")) or "ja-zh",
+            "source_url": snapshot_text(snapshot.get("source_url")),
+        }
+    if resource_type == "translation":
+        return {
+            "kind": "translation",
+            "title": snapshot_text(snapshot.get("title"), required=True),
+            "source_title": snapshot_text(snapshot.get("source_title")),
+            "source_text": snapshot_text(snapshot.get("source_text"), required=True),
+            "translation_text": snapshot_text(
+                snapshot.get("translation_text"), required=True
+            ),
+            "category": snapshot_text(snapshot.get("category")),
+            "tags": snapshot_tags(snapshot.get("tags")),
+            "source_label": snapshot_text(snapshot.get("source_label")),
+            "answer_mode": snapshot_text(snapshot.get("answer_mode")) or "full",
+            "language_pair": snapshot_text(snapshot.get("language_pair")),
+        }
+    if resource_type == "reference":
+        return {
+            "kind": "reference",
+            "title": snapshot_text(snapshot.get("title"), required=True),
+            "source_text": snapshot_text(snapshot.get("source_text"), required=True),
+            "reference_text": snapshot_text(snapshot.get("reference_text"), required=True),
+            "topic": snapshot_text(snapshot.get("topic")),
+            "difficulty": snapshot_text(snapshot.get("difficulty")),
+            "catti_type": snapshot_text(snapshot.get("catti_type")),
+            "language_pair": snapshot_text(snapshot.get("language_pair")) or "ja-zh",
+            "source_url": snapshot_text(snapshot.get("source_url")),
+            "source_label": snapshot_text(snapshot.get("source_label")),
+        }
+    raise HTTPException(status_code=422, detail="不支持的投稿类型")
+
+
+def submission_snapshot(
+    connection: sqlite3.Connection, resource_type: str, resource_id: str
+) -> dict[str, Any] | None:
+    """Read a private resource once and turn it into a safe frozen submission copy."""
+
+    if resource_type == "material":
+        material = row(
+            connection,
+            """SELECT * FROM materials
+            WHERE id = ? AND owner_id = ? AND status NOT IN ('archived', 'deleted')
+              AND COALESCE(is_public_snapshot, 0) = 0""",
+            (resource_id, OWNER_ID),
+        )
         if not material:
             return None
-        revision = row(connection, "SELECT text, version FROM material_revisions WHERE id = ?", (material.get("current_revision_id"),)) or {}
-        return normalize_content_snapshot(
+        revision = row(
+            connection,
+            "SELECT text FROM material_revisions WHERE id = ?",
+            (material.get("current_revision_id"),),
+        ) or {}
+        return canonical_submission_snapshot(
             "material",
             {
-                "id": material["id"],
-                "title": material["title"],
-                "text": revision.get("text", ""),
-                "revision_version": revision.get("version"),
+                "title": material.get("title"),
+                "text": revision.get("text"),
                 "topic": material.get("topic"),
+                "difficulty": material.get("difficulty"),
+                "catti_type": material.get("catti_type"),
                 "language_pair": material.get("language_pair"),
                 "source_url": material.get("source_url"),
             },
         )
-    table_map = {
-        "translation": ("translation_records", "archived = 0"),
-        "reference": ("reference_translations", "archived = 0"),
-        "source": ("sources", "status != 'archived'"),
+    if resource_type == "translation":
+        translation = row(
+            connection,
+            """SELECT * FROM translation_records
+            WHERE id = ? AND owner_id = ? AND archived = 0
+              AND COALESCE(is_public_snapshot, 0) = 0""",
+            (resource_id, OWNER_ID),
+        )
+        if not translation:
+            return None
+        source_text, source_title, _ = recovered_translation_source_snapshot(
+            connection, translation
+        )
+        current = row(
+            connection,
+            """SELECT text, answer_mode FROM translation_revisions
+            WHERE id = ?""",
+            (translation.get("current_translation_revision_id"),),
+        ) or row(
+            connection,
+            """SELECT text, answer_mode FROM translation_revisions
+            WHERE translation_id = ? ORDER BY version DESC LIMIT 1""",
+            (translation["id"],),
+        ) or {}
+        material = (
+            row(
+                connection,
+                "SELECT language_pair FROM materials WHERE id = ?",
+                (translation.get("material_id"),),
+            )
+            if translation.get("material_id")
+            else None
+        )
+        return canonical_submission_snapshot(
+            "translation",
+            {
+                "title": translation.get("title"),
+                "source_title": source_title,
+                "source_text": source_text,
+                "translation_text": current.get("text") or translation.get("text"),
+                "category": translation.get("category"),
+                "tags": translation.get("tags_json"),
+                "source_label": translation.get("source_label"),
+                "answer_mode": current.get("answer_mode") or translation.get("answer_mode"),
+                "language_pair": (material or {}).get("language_pair"),
+            },
+        )
+    if resource_type == "reference":
+        reference = row(
+            connection,
+            """SELECT * FROM reference_translations
+            WHERE id = ? AND owner_id = ? AND archived = 0
+              AND COALESCE(is_public_snapshot, 0) = 0""",
+            (resource_id, OWNER_ID),
+        )
+        if not reference:
+            return None
+        material = row(
+            connection,
+            """SELECT * FROM materials
+            WHERE id = ? AND owner_id = ? AND status NOT IN ('archived', 'deleted')
+              AND COALESCE(is_public_snapshot, 0) = 0""",
+            (reference.get("material_id"), OWNER_ID),
+        )
+        if not material:
+            return None
+        revision = row(
+            connection,
+            "SELECT text FROM material_revisions WHERE id = ?",
+            (reference.get("revision_id") or material.get("current_revision_id"),),
+        ) or {}
+        reference_content = reference_payload(connection, reference)
+        return canonical_submission_snapshot(
+            "reference",
+            {
+                "title": material.get("title"),
+                "source_text": revision.get("text"),
+                "reference_text": reference_content.get("text"),
+                "topic": material.get("topic"),
+                "difficulty": material.get("difficulty"),
+                "catti_type": material.get("catti_type"),
+                "language_pair": material.get("language_pair"),
+                "source_url": material.get("source_url"),
+                "source_label": reference.get("source_label"),
+            },
+        )
+    return None
+
+
+def apply_submission_snapshot_override(
+    resource_type: str,
+    snapshot: dict[str, Any],
+    override: SubmissionSnapshotOverride | None,
+) -> dict[str, Any]:
+    """Overlay only whitelisted editor values then re-normalise the frozen copy."""
+
+    if override is None:
+        return canonical_submission_snapshot(resource_type, snapshot)
+    values = override.model_dump(exclude_none=True)
+    merged = dict(snapshot)
+    if resource_type == "material":
+        allowed = {
+            "title", "text", "topic", "difficulty", "catti_type",
+            "language_pair", "source_url",
+        }
+        if "source_text" in values and "text" not in values:
+            values["text"] = values["source_text"]
+    elif resource_type == "translation":
+        allowed = {
+            "title", "source_title", "source_text", "translation_text",
+            "category", "tags", "source_label", "answer_mode", "language_pair",
+        }
+        if "text" in values and "translation_text" not in values:
+            values["translation_text"] = values["text"]
+    else:
+        allowed = {
+            "title", "source_text", "reference_text", "topic", "difficulty",
+            "catti_type", "language_pair", "source_url", "source_label",
+        }
+        if "text" in values and "reference_text" not in values:
+            values["reference_text"] = values["text"]
+    for key, value in values.items():
+        if key in allowed:
+            merged[key] = value
+    return canonical_submission_snapshot(resource_type, merged)
+
+
+def validate_submission_snapshot(
+    resource_type: str, snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    required_by_type = {
+        "material": ("title", "text"),
+        "translation": ("title", "source_text", "translation_text"),
+        "reference": ("title", "source_text", "reference_text"),
     }
-    table, predicate = table_map[resource_type]
-    item = row(connection, f"SELECT * FROM {table} WHERE id = ? AND owner_id = ? AND {predicate}", (resource_id, OWNER_ID))
-    if not item:
-        return None
-    return normalize_content_snapshot(resource_type, item)
+    missing = [
+        field
+        for field in required_by_type[resource_type]
+        if not str(snapshot.get(field) or "").strip()
+    ]
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "submission_snapshot_incomplete",
+                "message": "投稿前请补齐标题及必要的原文/译文内容",
+                "fields": missing,
+            },
+        )
+    return snapshot
 
 
 def publication_snapshot(
@@ -4441,11 +4999,439 @@ def submission_payload(item: dict[str, Any]) -> dict[str, Any]:
         result["snapshot"] = json.loads(result.pop("snapshot_json") or "{}")
     except (TypeError, json.JSONDecodeError):
         result["snapshot"] = {}
+    snapshot = result["snapshot"]
+    result["review"] = {
+        "title": snapshot.get("title") or "未命名投稿",
+        "resource_type": result.get("resource_type"),
+        "metadata": {
+            key: snapshot.get(key)
+            for key in (
+                "topic",
+                "category",
+                "difficulty",
+                "catti_type",
+                "language_pair",
+                "source_label",
+                "tags",
+            )
+            if snapshot.get(key) not in (None, "", [])
+        },
+        "snapshot": snapshot,
+    }
     return result
 
 
+def public_content_record_snapshot(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        snapshot = json.loads(record.get("snapshot_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        snapshot = {}
+    return snapshot if isinstance(snapshot, dict) else {}
+
+
+def public_content_record_payload(record: dict[str, Any]) -> dict[str, Any]:
+    snapshot = public_content_record_snapshot(record)
+    result = {
+        key: record.get(key)
+        for key in (
+            "id",
+            "submission_id",
+            "owner_id",
+            "resource_type",
+            "resource_id",
+            "public_resource_type",
+            "public_resource_id",
+            "title",
+            "topic",
+            "language_pair",
+            "visibility",
+            "status",
+            "created_at",
+            "updated_at",
+            "published_at",
+            "deleted_at",
+        )
+    }
+    result["origin_resource_type"] = record.get("resource_type")
+    # The management UI works with inventory buckets, not the originating
+    # private object type.  A reference submission becomes a material item.
+    result["resource_type"] = f"{record.get('public_resource_type')}s"
+    result["has_reference"] = record.get("resource_type") == "reference"
+    result["snapshot"] = snapshot
+    return result
+
+
+def find_public_content_record(
+    connection: sqlite3.Connection, resource_id: str, *, include_deleted: bool = False
+) -> dict[str, Any] | None:
+    """Resolve a public inventory item by inventory id, public clone id, or legacy source id."""
+
+    predicate = "" if include_deleted else "AND status IN ('draft', 'published')"
+    return row(
+        connection,
+        f"""SELECT * FROM public_content_records
+        WHERE (id = ? OR public_resource_id = ? OR resource_id = ?) {predicate}
+        ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (resource_id, resource_id, resource_id),
+    )
+
+
+def create_public_material_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    content_id: str,
+    owner_id: str,
+    snapshot: dict[str, Any],
+    reference_text: str | None = None,
+    reference_label: str | None = None,
+) -> tuple[str, str | None]:
+    """Create an independent material copy which can safely outlive private rows."""
+
+    material_id = identifier("public_material")
+    revision_id = identifier("public_revision")
+    created = now()
+    source_text = str(snapshot.get("text") or snapshot.get("source_text") or "")
+    connection.execute(
+        """INSERT INTO materials
+        (id, owner_id, source_id, title, topic, difficulty, catti_type,
+         language_pair, visibility, status, source_url, content_hash,
+         current_revision_id, created_at, updated_at, is_public_snapshot,
+         public_content_id)
+        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'private', 'draft', ?, ?, ?, ?, ?, 1, ?)""",
+        (
+            material_id,
+            owner_id,
+            str(snapshot.get("title") or "未命名资料"),
+            snapshot.get("topic"),
+            str(snapshot.get("difficulty") or "未分类"),
+            str(snapshot.get("catti_type") or "日译中"),
+            str(snapshot.get("language_pair") or "ja-zh"),
+            snapshot.get("source_url"),
+            hashlib.sha256(source_text.encode("utf-8")).hexdigest(),
+            revision_id,
+            created,
+            created,
+            content_id,
+        ),
+    )
+    connection.execute(
+        """INSERT INTO material_revisions
+        (id, material_id, version, text, extraction_method, reason, created_at)
+        VALUES (?, ?, 1, ?, 'submission_snapshot', '审核通过的冻结投稿快照', ?)""",
+        (revision_id, material_id, source_text, created),
+    )
+    replace_segments(connection, material_id, revision_id, owner_id, source_text)
+    if not reference_text:
+        return material_id, None
+    reference_id = identifier("public_reference")
+    reference_revision_id = identifier("public_reference_revision")
+    reference_content = str(reference_text)
+    connection.execute(
+        """INSERT INTO reference_translations
+        (id, material_id, text, source_label, source_url, verification_status,
+         created_at, owner_id, kind, generation_result_id, revision_id,
+         current_reference_revision_id, visibility, status, archived, updated_at,
+         is_public_snapshot, public_content_id)
+        VALUES (?, ?, ?, ?, ?, 'verified', ?, ?, 'submission_snapshot', NULL, ?,
+                ?, 'private', 'draft', 0, ?, 1, ?)""",
+        (
+            reference_id,
+            material_id,
+            reference_content,
+            str(reference_label or "已核验参考译文"),
+            snapshot.get("source_url"),
+            created,
+            owner_id,
+            revision_id,
+            reference_revision_id,
+            created,
+            content_id,
+        ),
+    )
+    connection.execute(
+        """INSERT INTO reference_translation_revisions
+        (id, reference_id, owner_id, version, text, segments_json, reason, created_at)
+        VALUES (?, ?, ?, 1, ?, ?, '审核通过的冻结投稿快照', ?)""",
+        (
+            reference_revision_id,
+            reference_id,
+            owner_id,
+            reference_content,
+            json.dumps(
+                align_reference_segments(connection, revision_id, reference_content),
+                ensure_ascii=False,
+            ),
+            created,
+        ),
+    )
+    return material_id, reference_id
+
+
+def create_public_translation_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    content_id: str,
+    owner_id: str,
+    snapshot: dict[str, Any],
+) -> str:
+    translation_id = identifier("public_translation")
+    revision_id = identifier("public_translation_revision")
+    created = now()
+    translation_text = str(snapshot.get("translation_text") or "")
+    connection.execute(
+        """INSERT INTO translation_records
+        (id, owner_id, material_id, revision_id, attempt_id, title, text, category,
+         tags_json, source_label, visibility, status, archived, source_snapshot,
+         source_title_snapshot, is_public_snapshot, public_content_id, created_at,
+         updated_at, answer_mode)
+        VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, 'private', 'draft', 0,
+                ?, ?, 1, ?, ?, ?, ?)""",
+        (
+            translation_id,
+            owner_id,
+            str(snapshot.get("title") or "未命名译文"),
+            translation_text,
+            str(snapshot.get("category") or "未分类"),
+            json.dumps(snapshot_tags(snapshot.get("tags")), ensure_ascii=False),
+            snapshot.get("source_label"),
+            str(snapshot.get("source_text") or ""),
+            snapshot.get("source_title") or snapshot.get("title"),
+            content_id,
+            created,
+            created,
+            str(snapshot.get("answer_mode") or "full"),
+        ),
+    )
+    connection.execute(
+        """INSERT INTO translation_revisions
+        (id, translation_id, owner_id, version, text, answer_mode,
+         segment_translations_json, attempt_id, reason, created_at)
+        VALUES (?, ?, ?, 1, ?, ?, '[]', NULL, '审核通过的冻结投稿快照', ?)""",
+        (
+            revision_id,
+            translation_id,
+            owner_id,
+            translation_text,
+            str(snapshot.get("answer_mode") or "full"),
+            created,
+        ),
+    )
+    connection.execute(
+        """UPDATE translation_records SET current_translation_revision_id = ?
+        WHERE id = ?""",
+        (revision_id, translation_id),
+    )
+    return translation_id
+
+
+def create_public_content_record_from_submission(
+    connection: sqlite3.Connection, submission: dict[str, Any]
+) -> dict[str, Any]:
+    existing = row(
+        connection,
+        "SELECT * FROM public_content_records WHERE submission_id = ?",
+        (submission["id"],),
+    )
+    if existing:
+        return existing
+    resource_type = str(submission.get("resource_type") or "")
+    if resource_type not in SUBMISSION_RESOURCE_TYPES:
+        raise HTTPException(status_code=422, detail="该历史投稿类型不能进入新版公共内容库")
+    snapshot = validate_submission_snapshot(
+        resource_type,
+        canonical_submission_snapshot(
+            resource_type, public_content_record_snapshot(submission)
+        ),
+    )
+    content_id = identifier("public_content")
+    if resource_type == "translation":
+        public_resource_type = "translation"
+        public_resource_id = create_public_translation_snapshot(
+            connection,
+            content_id=content_id,
+            owner_id=str(submission["owner_id"]),
+            snapshot=snapshot,
+        )
+    elif resource_type == "reference":
+        # A reference translation is deliberately represented as a material
+        # carrying a verified reference, never as a second public translation card.
+        public_resource_type = "material"
+        public_resource_id, _ = create_public_material_snapshot(
+            connection,
+            content_id=content_id,
+            owner_id=str(submission["owner_id"]),
+            snapshot=snapshot,
+            reference_text=str(snapshot.get("reference_text") or ""),
+            reference_label=snapshot.get("source_label"),
+        )
+    else:
+        public_resource_type = "material"
+        public_resource_id, _ = create_public_material_snapshot(
+            connection,
+            content_id=content_id,
+            owner_id=str(submission["owner_id"]),
+            snapshot=snapshot,
+        )
+    created = now()
+    connection.execute(
+        """INSERT INTO public_content_records
+        (id, submission_id, owner_id, resource_type, resource_id,
+         public_resource_type, public_resource_id, title, topic, language_pair,
+         snapshot_json, visibility, status, created_at, updated_at, published_at,
+         deleted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'private', 'draft', ?, ?, NULL, NULL)""",
+        (
+            content_id,
+            submission["id"],
+            submission["owner_id"],
+            resource_type,
+            submission["resource_id"],
+            public_resource_type,
+            public_resource_id,
+            str(snapshot.get("title") or "未命名投稿"),
+            snapshot.get("topic") or snapshot.get("category"),
+            snapshot.get("language_pair"),
+            json.dumps(snapshot, ensure_ascii=False),
+            created,
+            created,
+        ),
+    )
+    return row(
+        connection, "SELECT * FROM public_content_records WHERE id = ?", (content_id,)
+    ) or {}
+
+
+def set_public_content_record_publication(
+    connection: sqlite3.Connection,
+    record: dict[str, Any],
+    *,
+    published: bool,
+) -> dict[str, Any]:
+    """Publish/unpublish only the public snapshot clone, never its private origin."""
+
+    timestamp = now()
+    visibility = "public" if published else "private"
+    status = "published" if published else "draft"
+    if record["public_resource_type"] == "material":
+        material = row(
+            connection,
+            """SELECT * FROM materials WHERE id = ?
+            AND COALESCE(is_public_snapshot, 0) = 1""",
+            (record["public_resource_id"],),
+        )
+        if not material:
+            raise HTTPException(status_code=409, detail="公共资料快照已损坏")
+        connection.execute(
+            """UPDATE materials SET visibility = ?, status = ?, updated_at = ?
+            WHERE id = ?""",
+            (visibility, status, timestamp, material["id"]),
+        )
+        connection.execute(
+            """UPDATE reference_translations
+            SET visibility = ?, status = ?, verification_status = 'verified', updated_at = ?
+            WHERE material_id = ? AND COALESCE(is_public_snapshot, 0) = 1
+              AND archived = 0""",
+            (visibility, status, timestamp, material["id"]),
+        )
+    elif record["public_resource_type"] == "translation":
+        translation = row(
+            connection,
+            """SELECT * FROM translation_records WHERE id = ?
+            AND COALESCE(is_public_snapshot, 0) = 1""",
+            (record["public_resource_id"],),
+        )
+        if not translation:
+            raise HTTPException(status_code=409, detail="公共译文快照已损坏")
+        connection.execute(
+            """UPDATE translation_records SET visibility = ?, status = ?, updated_at = ?
+            WHERE id = ?""",
+            (visibility, status, timestamp, translation["id"]),
+        )
+    else:
+        raise HTTPException(status_code=409, detail="未知的公共内容快照类型")
+    connection.execute(
+        """UPDATE public_content_records
+        SET visibility = ?, status = ?, updated_at = ?,
+            published_at = CASE WHEN ? THEN ? ELSE published_at END
+        WHERE id = ?""",
+        (visibility, status, timestamp, 1 if published else 0, timestamp, record["id"]),
+    )
+    return row(
+        connection, "SELECT * FROM public_content_records WHERE id = ?", (record["id"],)
+    ) or record
+
+
+def delete_public_content_record(
+    connection: sqlite3.Connection, record: dict[str, Any]
+) -> dict[str, Any]:
+    timestamp = now()
+    if record["public_resource_type"] == "material":
+        connection.execute(
+            """UPDATE materials SET visibility = 'private', status = 'archived',
+            updated_at = ? WHERE id = ? AND COALESCE(is_public_snapshot, 0) = 1""",
+            (timestamp, record["public_resource_id"]),
+        )
+        connection.execute(
+            """UPDATE reference_translations SET visibility = 'private', status = 'draft',
+            archived = 1, updated_at = ? WHERE material_id = ?
+              AND COALESCE(is_public_snapshot, 0) = 1""",
+            (timestamp, record["public_resource_id"]),
+        )
+    elif record["public_resource_type"] == "translation":
+        connection.execute(
+            """UPDATE translation_records SET visibility = 'private', status = 'draft',
+            archived = 1, updated_at = ? WHERE id = ?
+              AND COALESCE(is_public_snapshot, 0) = 1""",
+            (timestamp, record["public_resource_id"]),
+        )
+    connection.execute(
+        """UPDATE public_content_records
+        SET visibility = 'private', status = 'deleted', deleted_at = ?, updated_at = ?
+        WHERE id = ?""",
+        (timestamp, timestamp, record["id"]),
+    )
+    return row(
+        connection, "SELECT * FROM public_content_records WHERE id = ?", (record["id"],)
+    ) or record
+
+
+def supersede_public_content_for_resubmission(
+    connection: sqlite3.Connection,
+    *,
+    owner_id: str,
+    resource_type: str,
+    resource_id: str,
+) -> list[dict[str, Any]]:
+    """Retire prior public snapshots when a newer submission takes priority.
+
+    A user may submit a newer version of the same private resource.  Its
+    pending/withdrawn state must not silently leave an older approval eligible
+    for publication.  The old frozen clone stays in storage for auditability,
+    but is removed from the active inventory and public routes.
+    """
+
+    records = rows(
+        connection,
+        """SELECT * FROM public_content_records
+        WHERE owner_id = ? AND resource_type = ? AND resource_id = ?
+          AND status IN ('draft', 'published')
+        ORDER BY created_at DESC, id DESC""",
+        (owner_id, resource_type, resource_id),
+    )
+    timestamp = now()
+    for record in records:
+        set_public_content_record_publication(connection, record, published=False)
+        connection.execute(
+            """UPDATE public_content_records
+            SET visibility = 'private', status = 'superseded', updated_at = ?
+            WHERE id = ?""",
+            (timestamp, record["id"]),
+        )
+    return records
+
+
 @app.post("/api/v1/submissions")
-def create_submission(payload: SubmissionInput) -> dict[str, Any]:
+def create_submission(payload: SubmissionInput, request: Request) -> dict[str, Any]:
     require_permission("submissions.create")
     connection = connect()
     if not platform_settings(connection)["submissions_enabled"]:
@@ -4455,12 +5441,26 @@ def create_submission(payload: SubmissionInput) -> dict[str, Any]:
     if existing:
         connection.close()
         return submission_payload(existing)
-    snapshot = submission_snapshot(connection, payload.resource_type, payload.resource_id)
-    if not snapshot:
+    base_snapshot = submission_snapshot(
+        connection, payload.resource_type, payload.resource_id
+    )
+    if not base_snapshot:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到可投稿的内容")
+    snapshot = validate_submission_snapshot(
+        payload.resource_type,
+        apply_submission_snapshot_override(
+            payload.resource_type, base_snapshot, payload.snapshot_override
+        ),
+    )
     submission_id = identifier("submission")
     created = now()
+    superseded_records = supersede_public_content_for_resubmission(
+        connection,
+        owner_id=OWNER_ID,
+        resource_type=payload.resource_type,
+        resource_id=payload.resource_id,
+    )
     connection.execute(
         """INSERT INTO submissions
         (id, owner_id, resource_type, resource_id, snapshot_json, status,
@@ -4468,6 +5468,20 @@ def create_submission(payload: SubmissionInput) -> dict[str, Any]:
         VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)""",
         (submission_id, OWNER_ID, payload.resource_type, payload.resource_id, json.dumps(snapshot, ensure_ascii=False), created, created),
     )
+    for record in superseded_records:
+        audit_log(
+            connection,
+            "content.superseded",
+            "public_content",
+            record["id"],
+            "已提交同一内容的较新投稿版本",
+            before={
+                "visibility": record.get("visibility"),
+                "status": record.get("status"),
+            },
+            after={"visibility": "private", "status": "superseded"},
+            request_id=request_id_for(request),
+        )
     connection.commit()
     result = row(connection, "SELECT * FROM submissions WHERE id = ?", (submission_id,)) or {}
     connection.close()
@@ -4480,7 +5494,9 @@ def list_my_submissions(status: str = "") -> dict[str, Any]:
     connection = connect()
     items = rows(
         connection,
-        "SELECT * FROM submissions WHERE owner_id = ? ORDER BY created_at DESC",
+        """SELECT * FROM submissions WHERE owner_id = ?
+        AND resource_type IN ('material', 'translation', 'reference')
+        ORDER BY created_at DESC""",
         (OWNER_ID,),
     )
     connection.close()
@@ -4540,7 +5556,12 @@ def withdraw_my_submission(
 def list_admin_submissions(status: str = "pending", resource_type: str = "") -> dict[str, Any]:
     require_permission("moderation.review")
     connection = connect()
-    items = rows(connection, "SELECT * FROM submissions ORDER BY created_at DESC")
+    items = rows(
+        connection,
+        """SELECT * FROM submissions
+        WHERE resource_type IN ('material', 'translation', 'reference')
+        ORDER BY created_at DESC""",
+    )
     connection.close()
     result = [
         submission_payload(item) for item in items
@@ -4573,6 +5594,16 @@ def decide_submission(submission_id: str, payload: SubmissionDecisionInput, requ
         connection.rollback()
         connection.close()
         raise HTTPException(status_code=409, detail="Submission is no longer pending")
+    public_record: dict[str, Any] | None = None
+    if payload.decision == "approved":
+        try:
+            public_record = create_public_content_record_from_submission(
+                connection, submission
+            )
+        except Exception:
+            connection.rollback()
+            connection.close()
+            raise
     audit_log(
         connection,
         f"submission.{payload.decision}",
@@ -4580,13 +5611,19 @@ def decide_submission(submission_id: str, payload: SubmissionDecisionInput, requ
         submission_id,
         payload.reason,
         before={"status": submission["status"]},
-        after={"status": payload.decision},
+        after={
+            "status": payload.decision,
+            "public_content_id": (public_record or {}).get("id"),
+        },
         request_id=request_id_for(request),
     )
     connection.commit()
     result = row(connection, "SELECT * FROM submissions WHERE id = ?", (submission_id,)) or submission
     connection.close()
-    return submission_payload(result)
+    response = submission_payload(result)
+    if public_record:
+        response["public_content"] = public_content_record_payload(public_record)
+    return response
 
 
 @app.get("/api/v1/admin/dashboard")
@@ -4596,7 +5633,9 @@ def admin_dashboard() -> dict[str, Any]:
     users = {item["role"]: item["count"] for item in rows(connection, "SELECT role, COUNT(*) AS count FROM users GROUP BY role")}
     submissions = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM submissions GROUP BY status")}
     jobs = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM processing_tasks GROUP BY status")}
-    public_content = connection.execute("SELECT COUNT(*) FROM materials WHERE visibility = 'public' AND status = 'published'").fetchone()[0]
+    public_content = connection.execute(
+        "SELECT COUNT(*) FROM public_content_records WHERE status = 'published'"
+    ).fetchone()[0]
     connection.close()
     return {"users": users, "submissions": submissions, "jobs": jobs, "public_content": public_content}
 
@@ -4764,59 +5803,81 @@ def migration_dry_run(payload: MigrationDryRunInput) -> dict[str, Any]:
 def list_admin_content(status: str = "") -> dict[str, Any]:
     require_permission("content.publish")
     connection = connect()
-    resource_queries = {
-        "materials": """SELECT id, owner_id, title, topic, language_pair,
-            visibility, status, updated_at FROM materials WHERE status != 'archived'""",
-        "translations": """SELECT id, owner_id, title, category AS topic, NULL AS language_pair,
-            visibility, status, updated_at FROM translation_records WHERE archived = 0""",
-        "references": """SELECT id, owner_id, source_label AS title, material_id AS topic,
-            NULL AS language_pair, visibility, status, updated_at
-            FROM reference_translations WHERE archived = 0""",
-        "sources": """SELECT id, owner_id, name AS title, kind AS topic, NULL AS language_pair,
-            visibility, status, created_at AS updated_at FROM sources WHERE status != 'archived'""",
-    }
-    singular = {
-        "materials": "material",
-        "translations": "translation",
-        "references": "reference",
-        "sources": "source",
-    }
-    items: list[dict[str, Any]] = []
-    for resource_type, query in resource_queries.items():
-        for item in rows(connection, query):
-            latest = latest_submission_for_resource(
-                connection, singular[resource_type], item["id"]
-            )
-            approved = (
-                latest if latest and latest.get("status") == "approved" else None
-            )
-            item["resource_type"] = resource_type
-            item["approved_submission"] = approved is not None
-            try:
-                approved_snapshot = json.loads((approved or {}).get("snapshot_json") or "{}")
-            except (TypeError, json.JSONDecodeError):
-                approved_snapshot = {}
-            item["approved_snapshot_current"] = bool(
-                approved
-                and normalize_content_snapshot(singular[resource_type], approved_snapshot)
-                == normalize_content_snapshot(
-                    singular[resource_type],
-                    publication_snapshot(
-                        connection, singular[resource_type], item["id"]
-                    ),
-                )
-            )
-            items.append(item)
+    records = rows(
+        connection,
+        """SELECT * FROM public_content_records
+        WHERE status IN ('draft', 'published')
+        ORDER BY updated_at DESC, created_at DESC""",
+    )
     connection.close()
-    filtered = [item for item in items if not status or item["status"] == status]
-    filtered.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    filtered = [
+        public_content_record_payload(record)
+        for record in records
+        if not status or record["status"] == status
+    ]
+    for item in filtered:
+        item["inventory_type"] = f"{item['public_resource_type']}s"
+        item["approved_submission"] = True
+        item["approved_snapshot_current"] = True
     grouped = {
-        resource_type: [
-            item for item in filtered if item["resource_type"] == resource_type
-        ]
-        for resource_type in resource_queries
+        "materials": [
+            item for item in filtered if item["public_resource_type"] == "material"
+        ],
+        "translations": [
+            item for item in filtered if item["public_resource_type"] == "translation"
+        ],
+        # Kept for response-shape compatibility.  New reference submissions
+        # appear in materials with has_reference=true by design.
+        "references": [],
+        "sources": [],
     }
     return {**grouped, "items": filtered, "total": len(filtered)}
+
+
+def set_public_content_publication(
+    resource_id: str,
+    *,
+    published: bool,
+    reason: str,
+    request: Request,
+) -> dict[str, Any]:
+    require_permission("content.publish")
+    connection = connect()
+    try:
+        record = find_public_content_record(connection, resource_id)
+        if not record:
+            # A caller can name a real private material here, but it is not a
+            # publishable inventory item until a submission has been approved.
+            # Report that state as a conflict rather than pretending the
+            # private resource does not exist.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "approved_submission_required",
+                    "message": "内容尚未经过审核批准，不能发布或下架",
+                },
+            )
+        before = {"visibility": record["visibility"], "status": record["status"]}
+        updated = set_public_content_record_publication(
+            connection, record, published=published
+        )
+        audit_log(
+            connection,
+            "content.published" if published else "content.unpublished",
+            "public_content",
+            record["id"],
+            reason,
+            before=before,
+            after={"visibility": updated["visibility"], "status": updated["status"]},
+            request_id=request_id_for(request),
+        )
+        connection.commit()
+        return public_content_record_payload(updated)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def set_material_publication(
@@ -4826,46 +5887,9 @@ def set_material_publication(
     reason: str,
     request: Request,
 ) -> dict[str, Any]:
-    require_permission("content.publish")
-    connection = connect()
-    begin_content_publication_write(connection, "material", material_id)
-    material = row(
-        connection,
-        "SELECT * FROM materials WHERE id = ? AND status != 'archived'",
-        (material_id,),
+    return set_public_content_publication(
+        material_id, published=published, reason=reason, request=request
     )
-    if not material:
-        connection.close()
-        raise HTTPException(status_code=404, detail="未找到材料")
-    if published:
-        try:
-            require_approved_current_snapshot(connection, "material", material_id)
-        except HTTPException:
-            connection.close()
-            raise
-    visibility = "public" if published else "private"
-    status = "published" if published else "draft"
-    connection.execute(
-        "UPDATE materials SET visibility = ?, status = ?, updated_at = ? WHERE id = ?",
-        (visibility, status, now(), material_id),
-    )
-    audit_log(
-        connection,
-        "content.published" if published else "content.unpublished",
-        "material",
-        material_id,
-        reason,
-        before={"visibility": material["visibility"], "status": material["status"]},
-        after={"visibility": visibility, "status": status},
-        request_id=request_id_for(request),
-    )
-    connection.commit()
-    result = material_payload(
-        connection,
-        row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {},
-    )
-    connection.close()
-    return result
 
 
 @app.post("/api/v1/admin/content/materials/{material_id}/publish")
@@ -4894,80 +5918,11 @@ def set_other_content_publication(
     reason: str,
     request: Request,
 ) -> dict[str, Any]:
-    require_permission("content.publish")
-    config = {
-        "translations": ("translation", "translation_records", "archived = 0"),
-        "references": ("reference", "reference_translations", "archived = 0"),
-        "sources": ("source", "sources", "status != 'archived'"),
-    }.get(resource_type)
-    if not config:
-        raise HTTPException(status_code=404, detail="不支持的公共内容类型")
-    singular, table, active_predicate = config
-    connection = connect()
-    begin_content_publication_write(connection, singular, resource_id)
-    item = row(
-        connection,
-        f"SELECT * FROM {table} WHERE id = ? AND {active_predicate}",
-        (resource_id,),
+    if resource_type not in {"translations", "translation", "references", "reference"}:
+        raise HTTPException(status_code=404, detail="新版公共内容库不支持该类型")
+    return set_public_content_publication(
+        resource_id, published=published, reason=reason, request=request
     )
-    if not item:
-        connection.close()
-        raise HTTPException(status_code=404, detail="未找到可管理的内容")
-    if published:
-        try:
-            require_approved_current_snapshot(connection, singular, resource_id)
-        except HTTPException:
-            connection.close()
-            raise
-        if singular == "reference":
-            material = row(
-                connection,
-                "SELECT visibility, status FROM materials WHERE id = ?",
-                (item.get("material_id"),),
-            )
-            if not material or material["visibility"] != "public" or material["status"] != "published":
-                connection.close()
-                raise HTTPException(status_code=422, detail="请先发布关联材料")
-    visibility = "public" if published else "private"
-    status = "published" if published else ("verified" if singular == "source" else "draft")
-    timestamp = now()
-    if singular == "source":
-        connection.execute(
-            "UPDATE sources SET visibility = ?, status = ? WHERE id = ?",
-            (visibility, status, resource_id),
-        )
-    elif singular == "reference":
-        connection.execute(
-            """UPDATE reference_translations SET visibility = ?, status = ?,
-            verification_status = CASE WHEN ? THEN 'verified' ELSE verification_status END,
-            updated_at = ? WHERE id = ?""",
-            (visibility, status, 1 if published else 0, timestamp, resource_id),
-        )
-    else:
-        connection.execute(
-            f"UPDATE {table} SET visibility = ?, status = ?, updated_at = ? WHERE id = ?",
-            (visibility, status, timestamp, resource_id),
-        )
-    audit_log(
-        connection,
-        "content.published" if published else "content.unpublished",
-        singular,
-        resource_id,
-        reason,
-        before={"visibility": item.get("visibility"), "status": item.get("status")},
-        after={"visibility": visibility, "status": status},
-        request_id=request_id_for(request),
-    )
-    connection.commit()
-    updated = row(connection, f"SELECT * FROM {table} WHERE id = ?", (resource_id,)) or item
-    if singular == "translation":
-        result = translation_payload(connection, updated)
-    elif singular == "reference":
-        result = reference_payload(connection, updated)
-    else:
-        result = updated
-    connection.close()
-    return result
 
 
 @app.post("/api/v1/admin/content/{resource_type}/{resource_id}/publish")
@@ -4992,6 +5947,73 @@ def v1_unpublish_other_content(
     return set_other_content_publication(
         resource_type, resource_id, published=False, reason=payload.reason, request=request
     )
+
+
+@app.get("/api/v1/admin/content/{resource_type}/{resource_id}")
+def get_v1_admin_content_detail(resource_type: str, resource_id: str) -> dict[str, Any]:
+    require_permission("content.publish")
+    if resource_type not in {"materials", "material", "translations", "translation", "references", "reference"}:
+        raise HTTPException(status_code=404, detail="新版公共内容库不支持该类型")
+    connection = connect()
+    record = find_public_content_record(connection, resource_id)
+    connection.close()
+    if not record:
+        raise HTTPException(status_code=404, detail="未找到公共内容库存项")
+    item = public_content_record_payload(record)
+    snapshot = item["snapshot"]
+    item["inspection"] = {
+        "title": snapshot.get("title"),
+        "source_text": snapshot.get("text") or snapshot.get("source_text"),
+        "translation_text": snapshot.get("translation_text"),
+        "reference_text": snapshot.get("reference_text"),
+        "metadata": {
+            key: snapshot.get(key)
+            for key in (
+                "topic", "category", "difficulty", "catti_type", "language_pair",
+                "source_url", "source_label", "tags", "answer_mode",
+            )
+            if snapshot.get(key) not in (None, "", [])
+        },
+    }
+    return item
+
+
+@app.delete("/api/v1/admin/content/{resource_type}/{resource_id}")
+def delete_v1_admin_content(
+    resource_type: str,
+    resource_id: str,
+    payload: AdminReasonInput,
+    request: Request,
+) -> dict[str, Any]:
+    actor = require_permission("content.publish")
+    if actor.get("role") not in {"admin", "owner"}:
+        raise HTTPException(status_code=403, detail="只有管理员或所有者可以删除公共内容")
+    if resource_type not in {"materials", "material", "translations", "translation", "references", "reference"}:
+        raise HTTPException(status_code=404, detail="新版公共内容库不支持该类型")
+    connection = connect()
+    try:
+        record = find_public_content_record(connection, resource_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="未找到公共内容库存项")
+        before = {"visibility": record["visibility"], "status": record["status"]}
+        deleted = delete_public_content_record(connection, record)
+        audit_log(
+            connection,
+            "content.deleted",
+            "public_content",
+            record["id"],
+            payload.reason,
+            before=before,
+            after={"visibility": deleted["visibility"], "status": deleted["status"]},
+            request_id=request_id_for(request),
+        )
+        connection.commit()
+        return public_content_record_payload(deleted)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 @app.post("/api/sources")
@@ -5153,7 +6175,9 @@ def get_material(material_id: str) -> dict[str, Any]:
 @app.put("/api/materials/{material_id}")
 def update_material_metadata(material_id: str, payload: MaterialMetadataInput) -> dict[str, Any]:
     connection = connect()
-    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (material_id, OWNER_ID))
+    material = row(connection, """SELECT * FROM materials
+        WHERE id = ? AND owner_id = ? AND status NOT IN ('archived', 'deleted')
+          AND COALESCE(is_public_snapshot, 0) = 0""", (material_id, OWNER_ID))
     if not material:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到可编辑的材料")
@@ -5179,7 +6203,9 @@ def update_material_metadata(material_id: str, payload: MaterialMetadataInput) -
 @app.delete("/api/materials/{material_id}")
 def archive_material(material_id: str) -> dict[str, bool]:
     connection = connect()
-    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status != 'archived'", (material_id, OWNER_ID))
+    material = row(connection, """SELECT * FROM materials
+        WHERE id = ? AND owner_id = ? AND status NOT IN ('archived', 'deleted')
+          AND COALESCE(is_public_snapshot, 0) = 0""", (material_id, OWNER_ID))
     if not material:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到材料")
@@ -5191,45 +6217,146 @@ def archive_material(material_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
-def validate_translation_links(connection: sqlite3.Connection, payload: TranslationInput) -> None:
+def translation_source_snapshot_for_write(
+    connection: sqlite3.Connection,
+    payload: TranslationInput,
+    existing: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate links and freeze the source visible with a translation."""
+
+    explicit_source = str(payload.source_snapshot or "").strip() or None
+    explicit_title = str(payload.source_title_snapshot or "").strip() or None
     if not payload.material_id:
         if payload.revision_id or payload.attempt_id:
             raise HTTPException(status_code=422, detail="关联原文版本或练习记录时，必须同时选择材料")
-        return
-    material = row(connection, "SELECT id FROM materials WHERE id = ? AND owner_id = ?", (payload.material_id, OWNER_ID))
+        return (
+            explicit_source
+            or (str((existing or {}).get("source_snapshot") or "").strip() or None),
+            explicit_title
+            or (
+                str((existing or {}).get("source_title_snapshot") or "").strip()
+                or None
+            ),
+            None,
+        )
+    material = row(
+        connection,
+        """SELECT id, title, current_revision_id FROM materials
+        WHERE id = ? AND owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0""",
+        (payload.material_id, OWNER_ID),
+    )
     if not material:
         raise HTTPException(status_code=422, detail="关联材料不存在，或不属于当前账号")
+    resolved_revision_id = payload.revision_id or material.get("current_revision_id")
+    revision = None
     if payload.revision_id:
-        revision = row(connection, "SELECT id FROM material_revisions WHERE id = ? AND material_id = ?", (payload.revision_id, payload.material_id))
+        revision = row(connection, "SELECT id, text FROM material_revisions WHERE id = ? AND material_id = ?", (payload.revision_id, payload.material_id))
         if not revision:
             raise HTTPException(status_code=422, detail="关联的原文版本不属于该材料")
+    else:
+        revision = row(
+            connection,
+            "SELECT id, text FROM material_revisions WHERE id = ? AND material_id = ?",
+            (resolved_revision_id, payload.material_id),
+        )
     if payload.attempt_id:
         attempt = row(connection, "SELECT id FROM attempts WHERE id = ? AND material_id = ? AND owner_id = ?", (payload.attempt_id, payload.material_id, OWNER_ID))
         if not attempt:
             raise HTTPException(status_code=422, detail="关联的练习记录不属于该材料")
+    return (
+        explicit_source or str((revision or {}).get("text") or "").strip() or None,
+        explicit_title or str(material.get("title") or "").strip() or None,
+        str(resolved_revision_id) if resolved_revision_id else None,
+    )
+
+
+def validate_translation_links(connection: sqlite3.Connection, payload: TranslationInput) -> None:
+    """Compatibility wrapper retained for callers that only need validation."""
+
+    translation_source_snapshot_for_write(connection, payload)
 
 
 @app.get("/api/translations")
 def list_translations() -> list[dict[str, Any]]:
     connection = connect()
-    result = [translation_payload(connection, item) for item in rows(connection, "SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
+    result = [translation_payload(connection, item) for item in rows(connection, """
+        SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0
+          AND COALESCE(is_public_snapshot, 0) = 0
+        ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,))]
     connection.close()
     return result
+
+
+@app.get("/api/translations/{translation_id}/practice-context")
+def translation_practice_context(translation_id: str) -> dict[str, Any]:
+    """Open a saved translation even if its original material was deleted."""
+
+    connection = connect()
+    translation = row(
+        connection,
+        "SELECT * FROM translation_records WHERE id = ? AND archived = 0",
+        (translation_id,),
+    )
+    if not translation:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到译文记录")
+    is_public = bool(translation.get("is_public_snapshot")) and (
+        translation.get("visibility") == "public"
+        and translation.get("status") == "published"
+    )
+    is_owner = (
+        translation.get("owner_id") == str(CURRENT_OWNER_ID.get())
+        and not bool(translation.get("is_public_snapshot"))
+    )
+    if not is_public and not is_owner:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到译文记录")
+    source_text, source_title, _ = recovered_translation_source_snapshot(
+        connection, translation
+    )
+    payload = (
+        public_translation_payload(connection, translation)
+        if is_public
+        else translation_payload(connection, translation)
+    )
+    material = None
+    if is_owner and translation.get("material_id"):
+        live = accessible_material(connection, str(translation["material_id"]))
+        if live and not bool(live.get("is_public_snapshot")):
+            material = material_payload(connection, live)
+    connection.close()
+    return {
+        "translation": payload,
+        "source_snapshot": source_text,
+        "source_title_snapshot": source_title,
+        "material": material,
+        "detached": material is None,
+        "is_public": is_public,
+    }
 
 
 @app.post("/api/translations")
 def create_translation(payload: TranslationInput) -> dict[str, Any]:
     connection = connect()
     try:
-        validate_translation_links(connection, payload)
+        source_snapshot, source_title_snapshot, resolved_revision_id = (
+            translation_source_snapshot_for_write(connection, payload)
+        )
         translation_id = identifier("translation")
         created = now()
         tags = [tag.strip() for tag in payload.tags if tag.strip()]
         connection.execute(
             """INSERT INTO translation_records
-            (id, owner_id, material_id, revision_id, attempt_id, title, text, category, tags_json, source_label, visibility, status, archived, created_at, updated_at, answer_mode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'private', 'draft', 0, ?, ?, ?)""",
-            (translation_id, OWNER_ID, payload.material_id or None, payload.revision_id or None, payload.attempt_id or None, payload.title.strip(), payload.text.strip(), payload.category.strip() or "未分类", json.dumps(tags, ensure_ascii=False), payload.source_label.strip() or "手动保存译文", created, created, payload.answer_mode),
+            (id, owner_id, material_id, revision_id, attempt_id, title, text, category,
+             tags_json, source_label, visibility, status, archived, source_snapshot,
+             source_title_snapshot, is_public_snapshot, public_content_id, created_at,
+             updated_at, answer_mode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'private', 'draft', 0, ?, ?, 0, NULL, ?, ?, ?)""",
+            (translation_id, OWNER_ID, payload.material_id or None, resolved_revision_id,
+             payload.attempt_id or None, payload.title.strip(), payload.text.strip(),
+             payload.category.strip() or "未分类", json.dumps(tags, ensure_ascii=False),
+             payload.source_label.strip() or "手动保存译文", source_snapshot,
+             source_title_snapshot, created, created, payload.answer_mode),
         )
         translation_revision_id = create_translation_revision(connection, translation_id, str(CURRENT_OWNER_ID.get()), payload)
         connection.execute("UPDATE translation_records SET current_translation_revision_id = ? WHERE id = ?", (translation_revision_id, translation_id))
@@ -5246,18 +6373,27 @@ def create_translation(payload: TranslationInput) -> dict[str, Any]:
 def update_translation(translation_id: str, payload: TranslationUpdateInput) -> dict[str, Any]:
     connection = connect()
     try:
-        translation = row(connection, "SELECT * FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 0", (translation_id, OWNER_ID))
+        translation = row(connection, """SELECT * FROM translation_records
+            WHERE id = ? AND owner_id = ? AND archived = 0
+              AND COALESCE(is_public_snapshot, 0) = 0""", (translation_id, OWNER_ID))
         if not translation:
             raise HTTPException(status_code=404, detail="未找到可编辑的译文")
-        validate_translation_links(connection, payload)
+        source_snapshot, source_title_snapshot, resolved_revision_id = (
+            translation_source_snapshot_for_write(connection, payload, translation)
+        )
         tags = [tag.strip() for tag in payload.tags if tag.strip()]
         translation_revision_id = create_translation_revision(connection, translation_id, translation["owner_id"], payload)
         connection.execute(
             """UPDATE translation_records
             SET material_id = ?, revision_id = ?, attempt_id = ?, title = ?, text = ?, category = ?, tags_json = ?, source_label = ?, updated_at = ?,
-                current_translation_revision_id = ?, answer_mode = ?, visibility = 'private', status = 'draft'
+                current_translation_revision_id = ?, answer_mode = ?, source_snapshot = ?,
+                source_title_snapshot = ?, visibility = 'private', status = 'draft'
             WHERE id = ?""",
-            (payload.material_id or None, payload.revision_id or None, payload.attempt_id or None, payload.title.strip(), payload.text.strip(), payload.category.strip() or "未分类", json.dumps(tags, ensure_ascii=False), payload.source_label.strip() or "手动保存译文", now(), translation_revision_id, payload.answer_mode, translation_id),
+            (payload.material_id or None, resolved_revision_id, payload.attempt_id or None,
+             payload.title.strip(), payload.text.strip(), payload.category.strip() or "未分类",
+             json.dumps(tags, ensure_ascii=False), payload.source_label.strip() or "手动保存译文",
+             now(), translation_revision_id, payload.answer_mode, source_snapshot,
+             source_title_snapshot, translation_id),
         )
         connection.commit()
         return translation_payload(connection, row(connection, "SELECT * FROM translation_records WHERE id = ?", (translation_id,)) or {})
@@ -5271,7 +6407,9 @@ def update_translation(translation_id: str, payload: TranslationUpdateInput) -> 
 @app.delete("/api/translations/{translation_id}")
 def archive_translation(translation_id: str) -> dict[str, bool]:
     connection = connect()
-    translation = row(connection, "SELECT * FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 0", (translation_id, OWNER_ID))
+    translation = row(connection, """SELECT * FROM translation_records
+        WHERE id = ? AND owner_id = ? AND archived = 0
+          AND COALESCE(is_public_snapshot, 0) = 0""", (translation_id, OWNER_ID))
     if not translation:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到译文")
@@ -5417,7 +6555,8 @@ async def upload_material(
             connection.close()
         except HTTPException:
             # A broken/scanned PDF may still be edited manually; OCR failure is
-            # recorded on its processing task rather than blocking the upload.
+            # returned to the current import flow rather than creating a hidden
+            # task-center entry or blocking the initial upload.
             pass
     return material
 
@@ -5684,7 +6823,8 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
     connection = connect()
     material = row(
         connection,
-        "SELECT * FROM materials WHERE id = ? AND owner_id = ?",
+        """SELECT * FROM materials WHERE id = ? AND owner_id = ?
+        AND COALESCE(is_public_snapshot, 0) = 0""",
         (material_id, owner_id),
     )
     asset = row(
@@ -5699,13 +6839,13 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
         connection.close()
         raise ValueError("当前仅支持对已上传的 PDF 重新进行版面识别")
     try:
-        draft_id = processing_identifier("draft")
         existing_draft = row(
             connection,
             """SELECT * FROM extraction_drafts
-            WHERE id = ? AND material_id = ? AND asset_id = ? AND owner_id = ?
-              AND status = 'ready'""",
-            (draft_id, material_id, asset_id, owner_id),
+            WHERE material_id = ? AND asset_id = ? AND owner_id = ?
+              AND status = 'ready' AND applied_revision_id IS NULL
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+            (material_id, asset_id, owner_id),
         )
         if existing_draft:
             return {
@@ -5714,9 +6854,11 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
                     connection,
                     """SELECT * FROM extraction_blocks WHERE draft_id = ?
                     ORDER BY page_number, sort_order""",
-                    (draft_id,),
+                    (existing_draft["id"],),
                 ),
+                "reused": True,
             }
+        draft_id = processing_identifier("draft")
         assert_processing_lease()
         with material_asset_local_path(asset) as asset_path:
             blocks, quality, mode = classify_blocks(asset_path)
@@ -5761,6 +6903,7 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
                 "SELECT * FROM extraction_blocks WHERE draft_id = ? ORDER BY page_number, sort_order",
                 (draft_id,),
             ),
+            "reused": False,
         }
     except Exception:
         connection.rollback()
@@ -5770,7 +6913,57 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/materials/{material_id}/reprocess")
-def reprocess_material(material_id: str) -> dict[str, Any]:
+def reprocess_material(
+    material_id: str, mode: str = "interactive"
+) -> dict[str, Any]:
+    """Synchronously build/reuse a calibration draft for the active import page.
+
+    `mode=interactive` is intentionally the default and never writes a task
+    center row.  The separate `/reprocess/queue` route retains the historical
+    asynchronous behaviour for long-running maintenance jobs.
+    """
+
+    if mode.strip().lower() in {"queue", "background", "legacy"}:
+        return enqueue_pdf_reprocess(material_id)
+    if mode.strip().lower() not in {"", "interactive", "sync", "synchronous"}:
+        raise HTTPException(status_code=422, detail="不支持的 PDF 校准模式")
+    connection = connect()
+    try:
+        material = row(
+            connection,
+            """SELECT * FROM materials WHERE id = ? AND owner_id = ?
+            AND COALESCE(is_public_snapshot, 0) = 0""",
+            (material_id, OWNER_ID),
+        )
+        asset = row(
+            connection,
+            """SELECT * FROM material_assets
+            WHERE material_id = ? AND owner_id = ? AND kind = 'uploaded_file'
+            ORDER BY created_at DESC LIMIT 1""",
+            (material_id, OWNER_ID),
+        )
+        if not material or not asset:
+            raise HTTPException(status_code=404, detail="未找到可重新识别的上传文件")
+        if Path(asset.get("original_name") or asset["stored_path"]).suffix.lower() != ".pdf":
+            raise HTTPException(status_code=422, detail="当前仅支持对上传的 PDF 进行版面识别")
+        task_payload = {
+            "material_id": material_id,
+            "asset_id": asset["id"],
+            "owner_id": str(CURRENT_OWNER_ID.get() or ""),
+        }
+    finally:
+        connection.close()
+    try:
+        response = process_pdf_reprocess(task_payload)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f"PDF 重新识别失败：{error}") from error
+    return {"queued": False, "mode": "interactive", **response}
+
+
+@app.post("/api/materials/{material_id}/reprocess/queue")
+def enqueue_pdf_reprocess(material_id: str) -> dict[str, Any]:
     connection = connect()
     material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ?", (material_id, OWNER_ID))
     asset = row(connection, "SELECT * FROM material_assets WHERE material_id = ? AND kind = 'uploaded_file' ORDER BY created_at DESC LIMIT 1", (material_id,))
@@ -7287,7 +8480,7 @@ def list_material_references(material_id: str) -> dict[str, Any]:
     if not material:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到材料")
-    if material["owner_id"] == str(CURRENT_OWNER_ID.get()):
+    if material["owner_id"] == str(CURRENT_OWNER_ID.get()) and not bool(material.get("is_public_snapshot")):
         reference_rows = rows(connection, "SELECT * FROM reference_translations WHERE material_id = ? AND revision_id = ? AND archived = 0 ORDER BY updated_at DESC", (material_id, material["current_revision_id"]))
     else:
         reference_rows = rows(connection, """SELECT * FROM reference_translations
@@ -7310,7 +8503,9 @@ def list_material_references(material_id: str) -> dict[str, Any]:
 @app.put("/api/references/{reference_id}")
 def update_reference_translation(reference_id: str, payload: ReferenceUpdateInput) -> dict[str, Any]:
     connection = connect()
-    reference = row(connection, "SELECT * FROM reference_translations WHERE id = ? AND owner_id = ? AND archived = 0", (reference_id, OWNER_ID))
+    reference = row(connection, """SELECT * FROM reference_translations
+        WHERE id = ? AND owner_id = ? AND archived = 0
+          AND COALESCE(is_public_snapshot, 0) = 0""", (reference_id, OWNER_ID))
     if not reference:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到可编辑的参考译文")
@@ -7338,7 +8533,10 @@ def update_reference_translation(reference_id: str, payload: ReferenceUpdateInpu
 @app.delete("/api/references/{reference_id}")
 def archive_reference_translation(reference_id: str) -> dict[str, bool]:
     connection = connect()
-    cursor = connection.execute("UPDATE reference_translations SET archived = 1, visibility = 'private', status = 'draft', updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 0", (now(), reference_id, OWNER_ID))
+    cursor = connection.execute("""UPDATE reference_translations
+        SET archived = 1, visibility = 'private', status = 'draft', updated_at = ?
+        WHERE id = ? AND owner_id = ? AND archived = 0
+          AND COALESCE(is_public_snapshot, 0) = 0""", (now(), reference_id, OWNER_ID))
     if cursor.rowcount == 0:
         connection.close()
         raise HTTPException(status_code=404, detail="未找到参考译文")
@@ -8097,10 +9295,12 @@ TRASH_ITEMS_QUERY = """
         SELECT id, title AS name, updated_at AS trashed_at, 'material' AS kind
         FROM materials
         WHERE owner_id = ? AND status = 'archived'
+          AND COALESCE(is_public_snapshot, 0) = 0
         UNION ALL
         SELECT id, title AS name, updated_at AS trashed_at, 'translation' AS kind
         FROM translation_records
         WHERE owner_id = ? AND archived = 1
+          AND COALESCE(is_public_snapshot, 0) = 0
         UNION ALL
         SELECT id, japanese AS name, updated_at AS trashed_at, 'term' AS kind
         FROM terms
@@ -8113,6 +9313,7 @@ TRASH_ITEMS_QUERY = """
         SELECT id, source_label AS name, updated_at AS trashed_at, 'reference' AS kind
         FROM reference_translations
         WHERE owner_id = ? AND archived = 1
+          AND COALESCE(is_public_snapshot, 0) = 0
         UNION ALL
         SELECT id, title AS name, updated_at AS trashed_at, 'review' AS kind
         FROM review_items
@@ -8155,7 +9356,9 @@ def list_trash() -> dict[str, Any]:
 @app.get("/api/trash/material/{material_id}/dependencies")
 def material_trash_dependencies(material_id: str) -> dict[str, int]:
     connection = connect()
-    material = row(connection, "SELECT id FROM materials WHERE id = ? AND owner_id = ? AND status = 'archived'", (material_id, OWNER_ID))
+    material = row(connection, """SELECT id FROM materials
+        WHERE id = ? AND owner_id = ? AND status = 'archived'
+          AND COALESCE(is_public_snapshot, 0) = 0""", (material_id, OWNER_ID))
     if not material:
         connection.close()
         raise HTTPException(status_code=404, detail="回收站中没有该材料")
@@ -8173,11 +9376,17 @@ def material_trash_dependencies(material_id: str) -> dict[str, int]:
 def restore_trash_item(kind: Literal["material", "translation", "term", "source", "reference", "review"], item_id: str) -> dict[str, bool]:
     connection = connect()
     queries = {
-        "material": ("UPDATE materials SET status = 'draft', visibility = 'private', updated_at = ? WHERE id = ? AND owner_id = ? AND status = 'archived'", (now(), item_id, OWNER_ID)),
-        "translation": ("UPDATE translation_records SET archived = 0, visibility = 'private', updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
+        "material": ("""UPDATE materials SET status = 'draft', visibility = 'private', updated_at = ?
+            WHERE id = ? AND owner_id = ? AND status = 'archived'
+              AND COALESCE(is_public_snapshot, 0) = 0""", (now(), item_id, OWNER_ID)),
+        "translation": ("""UPDATE translation_records SET archived = 0, visibility = 'private', updated_at = ?
+            WHERE id = ? AND owner_id = ? AND archived = 1
+              AND COALESCE(is_public_snapshot, 0) = 0""", (now(), item_id, OWNER_ID)),
         "term": ("UPDATE terms SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
         "source": ("UPDATE sources SET status = 'draft', visibility = 'private' WHERE id = ? AND owner_id = ? AND status = 'archived'", (item_id, OWNER_ID)),
-        "reference": ("UPDATE reference_translations SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
+        "reference": ("""UPDATE reference_translations SET archived = 0, updated_at = ?
+            WHERE id = ? AND owner_id = ? AND archived = 1
+              AND COALESCE(is_public_snapshot, 0) = 0""", (now(), item_id, OWNER_ID)),
         "review": ("UPDATE review_items SET archived = 0, updated_at = ? WHERE id = ? AND owner_id = ? AND archived = 1", (now(), item_id, OWNER_ID)),
     }
     query, values = queries[kind]
@@ -8191,7 +9400,9 @@ def restore_trash_item(kind: Literal["material", "translation", "term", "source"
 
 
 def permanently_delete_material(connection: sqlite3.Connection, material_id: str, payload: TrashDeleteInput) -> dict[str, Any]:
-    material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ? AND status = 'archived'", (material_id, OWNER_ID))
+    material = row(connection, """SELECT * FROM materials
+        WHERE id = ? AND owner_id = ? AND status = 'archived'
+          AND COALESCE(is_public_snapshot, 0) = 0""", (material_id, OWNER_ID))
     if not material:
         raise HTTPException(status_code=404, detail="回收站中没有该材料")
     attempt_ids = [item["id"] for item in rows(connection, "SELECT id FROM attempts WHERE material_id = ?", (material_id,))]
@@ -8210,6 +9421,24 @@ def permanently_delete_material(connection: sqlite3.Connection, material_id: str
     if payload.delete_translations:
         connection.execute("DELETE FROM translation_records WHERE material_id = ?", (material_id,))
     else:
+        # Freeze source text/title before removing foreign links.  Otherwise a
+        # saved translation would become an unreadable orphan after permanent
+        # source deletion.
+        for translation in rows(
+            connection,
+            "SELECT * FROM translation_records WHERE material_id = ?",
+            (material_id,),
+        ):
+            source_text, source_title, _ = recovered_translation_source_snapshot(
+                connection, translation
+            )
+            connection.execute(
+                """UPDATE translation_records
+                SET source_snapshot = COALESCE(NULLIF(source_snapshot, ''), ?),
+                    source_title_snapshot = COALESCE(NULLIF(source_title_snapshot, ''), ?)
+                WHERE id = ?""",
+                (source_text, source_title or material.get("title"), translation["id"]),
+            )
         connection.execute("UPDATE translation_records SET material_id = NULL, revision_id = NULL, attempt_id = NULL, updated_at = ? WHERE material_id = ?", (now(), material_id))
     if attempt_ids and not payload.delete_attempts:
         connection.execute("UPDATE materials SET status = 'deleted', visibility = 'private', title = '已删除材料', source_id = NULL, source_url = NULL, updated_at = ? WHERE id = ?", (now(), material_id))
@@ -8261,14 +9490,18 @@ def permanently_delete_trash_item(kind: Literal["material", "translation", "term
         if kind == "material":
             result = permanently_delete_material(connection, item_id, payload)
         elif kind == "translation":
-            cursor = connection.execute("DELETE FROM translation_records WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
+            cursor = connection.execute("""DELETE FROM translation_records
+                WHERE id = ? AND owner_id = ? AND archived = 1
+                  AND COALESCE(is_public_snapshot, 0) = 0""", (item_id, OWNER_ID))
             result = {"ok": cursor.rowcount > 0}
         elif kind == "term":
             cursor = connection.execute("DELETE FROM terms WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
             result = {"ok": cursor.rowcount > 0}
         elif kind == "reference":
             connection.execute("DELETE FROM reference_translation_revisions WHERE reference_id = ? AND owner_id = ?", (item_id, OWNER_ID))
-            cursor = connection.execute("DELETE FROM reference_translations WHERE id = ? AND owner_id = ? AND archived = 1", (item_id, OWNER_ID))
+            cursor = connection.execute("""DELETE FROM reference_translations
+                WHERE id = ? AND owner_id = ? AND archived = 1
+                  AND COALESCE(is_public_snapshot, 0) = 0""", (item_id, OWNER_ID))
             result = {"ok": cursor.rowcount > 0}
         elif kind == "review":
             connection.execute("DELETE FROM review_events WHERE review_item_id = ? AND owner_id = ?", (item_id, OWNER_ID))
@@ -8297,7 +9530,9 @@ def empty_trash(payload: EmptyTrashInput) -> dict[str, int]:
     try:
         selected = set(payload.kinds or ["translation", "term", "source"])
         if "translation" in selected:
-            deleted += connection.execute("DELETE FROM translation_records WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
+            deleted += connection.execute("""DELETE FROM translation_records
+                WHERE owner_id = ? AND archived = 1
+                  AND COALESCE(is_public_snapshot, 0) = 0""", (OWNER_ID,)).rowcount
         if "term" in selected:
             deleted += connection.execute("DELETE FROM terms WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
         if "source" in selected:
@@ -8307,17 +9542,23 @@ def empty_trash(payload: EmptyTrashInput) -> dict[str, int]:
                 connection.execute("UPDATE subscriptions SET source_id = NULL WHERE source_id = ?", (source_id,))
             deleted += connection.execute("DELETE FROM sources WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)).rowcount
         if "reference" in selected:
-            reference_ids = [item["id"] for item in rows(connection, "SELECT id FROM reference_translations WHERE owner_id = ? AND archived = 1", (OWNER_ID,))]
+            reference_ids = [item["id"] for item in rows(connection, """SELECT id FROM reference_translations
+                WHERE owner_id = ? AND archived = 1
+                  AND COALESCE(is_public_snapshot, 0) = 0""", (OWNER_ID,))]
             for reference_id in reference_ids:
                 connection.execute("DELETE FROM reference_translation_revisions WHERE reference_id = ? AND owner_id = ?", (reference_id, OWNER_ID))
-            deleted += connection.execute("DELETE FROM reference_translations WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
+            deleted += connection.execute("""DELETE FROM reference_translations
+                WHERE owner_id = ? AND archived = 1
+                  AND COALESCE(is_public_snapshot, 0) = 0""", (OWNER_ID,)).rowcount
         if "review" in selected:
             review_ids = [item["id"] for item in rows(connection, "SELECT id FROM review_items WHERE owner_id = ? AND archived = 1", (OWNER_ID,))]
             for review_id in review_ids:
                 connection.execute("DELETE FROM review_events WHERE review_item_id = ? AND owner_id = ?", (review_id, OWNER_ID))
             deleted += connection.execute("DELETE FROM review_items WHERE owner_id = ? AND archived = 1", (OWNER_ID,)).rowcount
         if "material" in selected:
-            for item in rows(connection, "SELECT id FROM materials WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)):
+            for item in rows(connection, """SELECT id FROM materials
+                WHERE owner_id = ? AND status = 'archived'
+                  AND COALESCE(is_public_snapshot, 0) = 0""", (OWNER_ID,)):
                 result = permanently_delete_material(connection, item["id"], TrashDeleteInput(delete_attempts=payload.delete_dependencies, delete_translations=payload.delete_dependencies, delete_terms=payload.delete_dependencies, delete_reviews=payload.delete_dependencies))
                 deleted += int(bool(result.get("ok")))
         connection.commit()

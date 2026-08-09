@@ -340,7 +340,7 @@ test("account, public library and admin source expose required cloud interaction
   assert.match(accountAdmin, /authController\.updateEmail/);
   assert.match(accountAdmin, /authController\.signOutAll/);
   assert.match(accountAdmin, /apiClient\s*\.requestBlob/);
-  assert.match(accountAdmin, /\/api\/v1\/admin\/jobs\/\$\{job\.id\}\/cancel/);
+  assert.match(accountAdmin, /\/api\/v1\/admin\/jobs\/\$\{job\.id\}\/\$\{action\}/);
   assert.match(accountAdmin, /审计筛选/);
 
   assert.match(publicLibrary, /\/api\/v1\/public\/materials/);

@@ -38,9 +38,17 @@ import {
   settleBackgroundRequest,
 } from "./catti-api";
 import { authController } from "./catti-auth";
+import {
+  ContentSubmissionComposer,
+  type ContentSubmissionInitialValues,
+  type ContentSubmissionResourceType,
+  type ContentSubmissionSnapshot,
+} from "./content-submission";
 import { PublicLibrary } from "./public-library";
+import { PublicTranslationLibrary } from "./public-translation-library";
 import { PollableTask, pollTaskResult } from "./task-polling";
 import { TaskCenter, TaskCenterItem } from "./task-center";
+import { TranslationDetailViewer } from "./translation-detail";
 import {
   createCattiDraftStore,
   type CattiDraftStore,
@@ -143,6 +151,18 @@ type Calibration = {
   blocks: ExtractionBlock[];
 };
 
+type PdfReprocessTaskResult = {
+  draft_id?: string;
+  draft?: ExtractionDraft;
+  blocks?: ExtractionBlock[];
+};
+
+type PdfCalibrationProgress = {
+  materialId: string;
+  materialTitle: string;
+  phase: "opening" | "processing" | "waiting";
+};
+
 type WebImportPair = {
   id: string;
   source_text: string;
@@ -234,6 +254,9 @@ type TranslationRecord = {
   revision_id?: string | null;
   attempt_id?: string | null;
   source_label?: string;
+  source_snapshot?: string | null;
+  source_title_snapshot?: string | null;
+  source_available?: boolean;
   visibility: string;
   status: string;
   created_at: string;
@@ -243,6 +266,11 @@ type TranslationRecord = {
   version_count?: number;
   is_owner?: boolean;
   is_syncing?: boolean;
+};
+type SubmissionComposerState = {
+  resource_type: ContentSubmissionResourceType;
+  resource_id: string;
+  initial: ContentSubmissionInitialValues;
 };
 type TranslationDraft = Omit<
   TranslationRecord,
@@ -432,9 +460,9 @@ type Evaluation = {
   };
 };
 
-type QueuedTaskResponse = {
+type QueuedTaskResponse<T = Evaluation> = {
   queued: true;
-  task: PollableTask<Evaluation> & {
+  task: PollableTask<T> & {
     kind?: string;
     created_at?: string;
     updated_at?: string;
@@ -710,7 +738,16 @@ export function CattiApp() {
   const [sourceEditor, setSourceEditor] = useState<SourceDraft | null>(null);
   const [translationEditor, setTranslationEditor] =
     useState<TranslationDraft | null>(null);
+  const [translationDetail, setTranslationDetail] =
+    useState<TranslationRecord | null>(null);
+  const [submissionComposer, setSubmissionComposer] =
+    useState<SubmissionComposerState | null>(null);
+  const [submittingPublicContent, setSubmittingPublicContent] = useState(false);
+  const [showPublicTranslationLibrary, setShowPublicTranslationLibrary] =
+    useState(false);
   const [calibration, setCalibration] = useState<Calibration | null>(null);
+  const [pdfCalibrationProgress, setPdfCalibrationProgress] =
+    useState<PdfCalibrationProgress | null>(null);
   const [reviewScope, setReviewScope] = useState<
     "due" | "learning" | "mastered" | "history"
   >("due");
@@ -725,6 +762,7 @@ export function CattiApp() {
   const saveSequenceRef = useRef(0);
   const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const evaluationTaskControllerRef = useRef<AbortController | null>(null);
+  const pdfCalibrationControllerRef = useRef<AbortController | null>(null);
   const taskMonitorControllersRef = useRef<Set<AbortController>>(new Set());
   const restoredFiltersForUserRef = useRef("");
   const restoredReadingForUserRef = useRef("");
@@ -774,6 +812,9 @@ export function CattiApp() {
   const resetUserScopedState = () => {
     evaluationTaskControllerRef.current?.abort();
     evaluationTaskControllerRef.current = null;
+    pdfCalibrationControllerRef.current?.abort();
+    pdfCalibrationControllerRef.current = null;
+    setBusy(false);
     taskMonitorControllersRef.current.forEach((controller) => controller.abort());
     taskMonitorControllersRef.current.clear();
     setView("home");
@@ -785,6 +826,10 @@ export function CattiApp() {
     setTaskCenterTasks([]);
     setSelectedMaterialId("");
     setActiveTranslationId(null);
+    setTranslationDetail(null);
+    setSubmissionComposer(null);
+    setSubmittingPublicContent(false);
+    setShowPublicTranslationLibrary(false);
     setTranslation("");
     setSegmentTranslations({});
     setSourceDraft("");
@@ -805,6 +850,7 @@ export function CattiApp() {
     setReferenceEditor(null);
     setActiveReferenceId("");
     setReferenceAction(null);
+    setPdfCalibrationProgress(null);
     setActiveSegmentId(null);
     setTimer(60 * 60);
     setTimerRunning(false);
@@ -892,6 +938,7 @@ export function CattiApp() {
       evaluationTaskControllerRef.current?.abort();
       taskMonitorControllersRef.current.forEach((controller) => controller.abort());
       taskMonitorControllersRef.current.clear();
+      pdfCalibrationControllerRef.current?.abort();
     },
     [],
   );
@@ -1424,6 +1471,19 @@ export function CattiApp() {
       : undefined;
     const optimisticId = draft.id ?? `pending-translation-${Date.now()}`;
     const timestamp = new Date().toISOString();
+    const linkedMaterial = data.materials.find(
+      (item) => item.id === draft.material_id,
+    );
+    const sourceSnapshot =
+      draft.source_snapshot?.trim() ||
+      linkedMaterial?.current_text ||
+      existing?.source_snapshot ||
+      "";
+    const sourceTitleSnapshot =
+      draft.source_title_snapshot?.trim() ||
+      linkedMaterial?.title ||
+      existing?.source_title_snapshot ||
+      "";
     const payload = {
       title: draft.title,
       text: draft.text,
@@ -1433,6 +1493,8 @@ export function CattiApp() {
       revision_id: draft.revision_id || null,
       attempt_id: draft.attempt_id || null,
       source_label: draft.source_label || "手动保存译文",
+      source_snapshot: sourceSnapshot || null,
+      source_title_snapshot: sourceTitleSnapshot || null,
       answer_mode: draft.answer_mode || "full",
       segment_translations: decode<{ segment_id: string; text: string }[]>(
         draft.segment_translations_json || "[]",
@@ -1447,12 +1509,13 @@ export function CattiApp() {
       category: payload.category,
       tags_json: JSON.stringify(payload.tags),
       material_id: payload.material_id,
-      material_title:
-        data.materials.find((item) => item.id === payload.material_id)?.title ??
-        null,
+      material_title: linkedMaterial?.title ?? sourceTitleSnapshot ?? null,
       revision_id: payload.revision_id,
       attempt_id: payload.attempt_id,
       source_label: payload.source_label,
+      source_snapshot: payload.source_snapshot,
+      source_title_snapshot: payload.source_title_snapshot,
+      source_available: Boolean(payload.source_snapshot),
       visibility: existing?.visibility ?? "private",
       status: existing?.status ?? "draft",
       created_at: existing?.created_at ?? timestamp,
@@ -1576,6 +1639,8 @@ export function CattiApp() {
       attempt_id:
         latestEvaluation?.run.attempt_id || existing?.attempt_id || null,
       source_label: "练习台手动保存",
+      source_snapshot: selectedMaterial.current_text,
+      source_title_snapshot: selectedMaterial.title,
       answer_mode: answerMode,
       segment_translations_json: JSON.stringify(
         selectedMaterial.segments.map((segment) => ({
@@ -2227,6 +2292,13 @@ export function CattiApp() {
     translation,
   ]);
 
+  if (showPublicTranslationLibrary)
+    return (
+      <PublicTranslationLibrary
+        onBack={() => setShowPublicTranslationLibrary(false)}
+      />
+    );
+
   if (!auth) {
     if (authInitializationError)
       return (
@@ -2268,6 +2340,7 @@ export function CattiApp() {
         configured={auth.configured}
         authMode={auth.auth_mode === "supabase" ? "supabase" : "local"}
         onComplete={completeAuth}
+        onBrowsePublicTranslations={() => setShowPublicTranslationLibrary(true)}
       />
     );
 
@@ -2275,24 +2348,55 @@ export function CattiApp() {
   const hasAdminAccess = canOpenAdmin(auth.permissions);
   const canSubmit = canSubmitPublicContent(currentUser.role);
 
-  const submitPublicContent = async (
-    payload: {
-      resource_type: "material" | "translation" | "reference" | "source";
-      resource_id: string;
-    },
-    label: string,
+  const openSubmissionComposer = (
+    resource_type: ContentSubmissionResourceType,
+    resource_id: string,
+    initial: ContentSubmissionInitialValues,
   ) => {
-    setBusy(true);
+    setSubmissionComposer({ resource_type, resource_id, initial });
+  };
+
+  const submitPublicContent = async (snapshot: ContentSubmissionSnapshot) => {
+    setSubmittingPublicContent(true);
     try {
       await request("/api/v1/submissions", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          resource_type: snapshot.resource_type,
+          resource_id: snapshot.resource_id,
+          snapshot_override: {
+            title: snapshot.title,
+            source_text: snapshot.source_text,
+            ...(snapshot.resource_type === "material"
+              ? { text: snapshot.source_text }
+              : {}),
+            ...(snapshot.resource_type === "translation"
+              ? {
+                  text: snapshot.translation_text,
+                  translation_text: snapshot.translation_text,
+                }
+              : {}),
+            ...(snapshot.resource_type === "reference"
+              ? {
+                  text: snapshot.reference_text,
+                  reference_text: snapshot.reference_text,
+                }
+              : {}),
+            topic: snapshot.topic,
+            category: snapshot.category,
+            language_pair: snapshot.language_pair,
+            source_label: snapshot.source_label,
+          },
+        }),
       });
-      setMessage(`“${label}”已提交公共库审核，可在账号中心查看进度。`);
+      setSubmissionComposer(null);
+      setMessage(`“${snapshot.title}”已提交审核，可在账号中心查看进度。`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "公共库投稿失败");
+      const message = error instanceof Error ? error.message : "投稿提交失败";
+      setMessage(message);
+      throw error;
     } finally {
-      setBusy(false);
+      setSubmittingPublicContent(false);
     }
   };
 
@@ -2412,27 +2516,132 @@ export function CattiApp() {
     }
   };
 
+  const rememberPendingExtraction = (
+    material: Material,
+    draft: ExtractionDraft,
+  ): Material => {
+    const pending_extraction = {
+      id: draft.id,
+      status: draft.status,
+      extraction_mode: draft.extraction_mode,
+      quality_score: draft.quality_score,
+      note: draft.note,
+      created_at: draft.created_at,
+    };
+    const materialWithDraft = { ...material, pending_extraction };
+    setData((current) => ({
+      ...current,
+      materials: current.materials.map((item) =>
+        item.id === material.id ? { ...item, pending_extraction } : item,
+      ),
+    }));
+    return materialWithDraft;
+  };
+
+  const openCalibrationDraft = async (
+    material: Material,
+    draftId: string,
+    signal?: AbortSignal,
+  ) => {
+    const result = await request<{
+      draft: ExtractionDraft;
+      blocks: ExtractionBlock[];
+    }>(
+      `/api/materials/${material.id}/extraction-drafts/${draftId}`,
+      { signal },
+    );
+    const materialWithDraft = rememberPendingExtraction(material, result.draft);
+    setCalibration({ material: materialWithDraft, ...result });
+  };
+
   const reprocessMaterial = async (material: Material) => {
+    if (pdfCalibrationControllerRef.current) return;
+    const readyDraftId =
+      material.pending_extraction?.status === "ready"
+        ? material.pending_extraction.id
+        : "";
+    const controller = new AbortController();
+    pdfCalibrationControllerRef.current = controller;
     setBusy(true);
-    setMessage("正在按页面版面识别 PDF；不会覆盖当前原文版本…");
+    setPdfCalibrationProgress({
+      materialId: material.id,
+      materialTitle: material.title,
+      phase: readyDraftId ? "opening" : "processing",
+    });
+    setMessage(
+      readyDraftId
+        ? "正在打开已完成的 PDF 识别草稿…"
+        : "正在按页面版面识别 PDF；请勿切换页面…",
+    );
     try {
-      const result = await request<
-        | { draft: ExtractionDraft; blocks: ExtractionBlock[] }
-        | QueuedTaskResponse
-      >(`/api/materials/${material.id}/reprocess`, { method: "POST" });
-      if ("queued" in result && result.queued) {
-        upsertTaskCenterTask(queuedTaskCenterItem(result.task, "pdf_reprocess"));
-        setMessage("PDF 重新识别已转入后台，可继续浏览；完成后请在任务中心查看状态。");
-        void refreshTaskCenter();
+      if (readyDraftId) {
+        await openCalibrationDraft(material, readyDraftId, controller.signal);
+        setMessage("已重新打开待校准的 PDF 识别草稿。请确认正文块后再保存为新版本。");
         return;
       }
-      setCalibration({ material, ...result });
-      await refresh(true);
+
+      const result = await request<
+        | { draft: ExtractionDraft; blocks: ExtractionBlock[] }
+        | QueuedTaskResponse<PdfReprocessTaskResult>
+      >(`/api/materials/${material.id}/reprocess?mode=interactive`, {
+        method: "POST",
+        signal: controller.signal,
+      });
+      if ("queued" in result && result.queued) {
+        // Older deployments describe this as “PDF 重新识别已转入后台”; keep
+        // that compatibility wait in this page instead of moving the user to
+        // the task center.
+        setPdfCalibrationProgress((current) =>
+          current?.materialId === material.id
+            ? { ...current, phase: "waiting" }
+            : current,
+        );
+        const taskResult = await pollTaskResult<PdfReprocessTaskResult>({
+          taskId: result.task.id,
+          loadTask: (taskId, signal) =>
+            request<PollableTask<PdfReprocessTaskResult>>(
+              `/api/v1/tasks/${taskId}`,
+              { signal },
+            ),
+          signal: controller.signal,
+        });
+        if (taskResult.draft && taskResult.blocks) {
+          const materialWithDraft = rememberPendingExtraction(
+            material,
+            taskResult.draft,
+          );
+          setCalibration({
+            material: materialWithDraft,
+            draft: taskResult.draft,
+            blocks: taskResult.blocks,
+          });
+        } else if (taskResult.draft_id) {
+          await openCalibrationDraft(
+            material,
+            taskResult.draft_id,
+            controller.signal,
+          );
+        } else {
+          throw new Error("PDF 识别已完成，但未返回可打开的校准草稿。");
+        }
+      } else {
+        const materialWithDraft = rememberPendingExtraction(
+          material,
+          result.draft,
+        );
+        setCalibration({ material: materialWithDraft, ...result });
+      }
       setMessage("已生成识别草稿。请确认正文块后再保存为新版本。");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "PDF 重新识别失败");
+      if (!controller.signal.aborted) {
+        setMessage(error instanceof Error ? error.message : "PDF 重新识别失败");
+      }
     } finally {
-      setBusy(false);
+      if (pdfCalibrationControllerRef.current === controller) {
+        pdfCalibrationControllerRef.current = null;
+        setPdfCalibrationProgress(null);
+        setBusy(false);
+      }
     }
   };
 
@@ -3206,15 +3415,17 @@ export function CattiApp() {
     ...(hasAdminAccess ? ([['admin', '管理后台', '◇']] as const) : []),
     ["trash", "回收站", "♲"],
   ] as const;
+  const interactionLocked = Boolean(pdfCalibrationProgress);
   const workspaceIsSyncing =
     busy ||
+    interactionLocked ||
     referenceBusy ||
     Boolean(referenceAction) ||
     trashLoading ||
     Boolean(trashPendingAction);
 
   return (
-    <main className="app-shell">
+    <main className="app-shell" aria-busy={interactionLocked}>
       <aside className="sidebar">
         <div className="brand">
           <span className="brand-glyph">译</span>
@@ -3228,7 +3439,9 @@ export function CattiApp() {
             <button
               key={id}
               className={`nav-item ${view === id ? "active" : ""}`}
+              disabled={interactionLocked}
               onClick={() => {
+                if (interactionLocked) return;
                 setView(id);
                 if (id === "admin") setAdminVisited(true);
                 if (id === "trash") void loadTrash();
@@ -3613,13 +3826,14 @@ export function CattiApp() {
                               className="text-button"
                               disabled={busy}
                               onClick={() =>
-                                void submitPublicContent(
-                                  {
-                                    resource_type: "material",
-                                    resource_id: item.id,
-                                  },
-                                  item.title,
-                                )
+                                openSubmissionComposer("material", item.id, {
+                                  title: item.title,
+                                  source_text: item.current_text,
+                                  topic: item.topic,
+                                  category: item.topic,
+                                  language_pair: item.language_pair,
+                                  source_label: item.source_name || "资料库投稿",
+                                })
                               }
                             >
                               投稿公共库
@@ -3627,10 +3841,12 @@ export function CattiApp() {
                           )}
                         <button
                           className="text-button"
-                          disabled={busy || item.can_edit === false}
+                          disabled={busy || interactionLocked || item.can_edit === false}
                           onClick={() => reprocessMaterial(item)}
                         >
-                          校准 PDF
+                          {item.pending_extraction?.status === "ready"
+                            ? "继续校准 PDF"
+                            : "校准 PDF"}
                         </button>
                         <button
                           className="text-button"
@@ -3669,23 +3885,6 @@ export function CattiApp() {
                     </span>
                     <div className="source-card-actions">
                       <button className="text-button" onClick={() => setSourceEditor({ ...source })}>编辑</button>
-                      {canSubmit && source.is_owner !== false && source.visibility !== "public" && (
-                        <button
-                          className="text-button"
-                          disabled={busy}
-                          onClick={() =>
-                            void submitPublicContent(
-                              {
-                                resource_type: "source",
-                                resource_id: source.id,
-                              },
-                              source.name,
-                            )
-                          }
-                        >
-                          投稿公共库
-                        </button>
-                      )}
                       <button className="text-button danger-text" disabled={busy} onClick={() => void deleteSource(source)}>归档</button>
                     </div>
                   </div>
@@ -3726,15 +3925,24 @@ export function CattiApp() {
               })
             }
             onDelete={deleteTranslationRecord}
-            onSubmit={(translationRecord) =>
-              submitPublicContent(
-                {
-                  resource_type: "translation",
-                  resource_id: translationRecord.id,
-                },
-                translationRecord.title,
-              )
-            }
+            onSubmit={(translationRecord) => {
+              const linkedMaterial = data.materials.find(
+                (material) => material.id === translationRecord.material_id,
+              );
+              openSubmissionComposer("translation", translationRecord.id, {
+                title: translationRecord.title,
+                source_text:
+                  translationRecord.source_snapshot ||
+                  linkedMaterial?.current_text ||
+                  "",
+                translation_text: translationRecord.text,
+                topic: linkedMaterial?.topic || translationRecord.category,
+                category: translationRecord.category,
+                language_pair: linkedMaterial?.language_pair || "ja-zh",
+                source_label:
+                  translationRecord.source_label || "译文库投稿",
+              });
+            }}
             onOpenPractice={(translationRecord) => {
               if (translationRecord.material_id) {
                 setActiveTranslationId(translationRecord.id);
@@ -3747,6 +3955,8 @@ export function CattiApp() {
                 setView("practice");
               }
             }}
+            onOpenDetail={setTranslationDetail}
+            onBrowsePublic={() => setShowPublicTranslationLibrary(true)}
           />
         )}
 
@@ -4731,6 +4941,47 @@ export function CattiApp() {
         )}
       </section>
 
+      {submissionComposer && (
+        <ContentSubmissionComposer
+          open
+          resource_type={submissionComposer.resource_type}
+          resource_id={submissionComposer.resource_id}
+          initial={submissionComposer.initial}
+          submitting={submittingPublicContent}
+          closeOnSubmit
+          onClose={() => {
+            if (!submittingPublicContent) setSubmissionComposer(null);
+          }}
+          onSubmit={submitPublicContent}
+        />
+      )}
+
+      {translationDetail && (
+        <FloatingWindow
+          id={`translation-detail-${translationDetail.id}`}
+          title="已保存译文详情"
+          index={issuePanels.length + termPanels.length + 10}
+          defaultSize={{ width: 980, height: 700 }}
+          onClose={() => setTranslationDetail(null)}
+        >
+          <TranslationDetailViewer
+            translation={translationDetail}
+            originalTextSnapshot={
+              translationDetail.source_snapshot ||
+              data.materials.find(
+                (material) => material.id === translationDetail.material_id,
+              )?.current_text ||
+              ""
+            }
+            originalTitle={
+              translationDetail.source_title_snapshot ||
+              translationDetail.material_title ||
+              "原文快照"
+            }
+          />
+        </FloatingWindow>
+      )}
+
       {accountCenterOpen && <AccountCenter
         open={accountCenterOpen}
         session={auth}
@@ -4788,13 +5039,16 @@ export function CattiApp() {
             busy={referenceBusy || Boolean(referenceAction)}
             pendingAction={referenceAction}
             onSubmit={(item) =>
-              submitPublicContent(
-                {
-                  resource_type: "reference",
-                  resource_id: item.id,
-                },
-                item.source_label || item.provider_label,
-              )
+              openSubmissionComposer("reference", item.id, {
+                title: selectedMaterial.title,
+                source_text: selectedMaterial.current_text,
+                reference_text: item.text || "",
+                topic: selectedMaterial.topic,
+                category: selectedMaterial.topic,
+                language_pair: selectedMaterial.language_pair,
+                source_label:
+                  item.source_label || item.provider_label || "参考译文投稿",
+              })
             }
             onConfirm={(item) => void confirmAiReference(item as AiReference)}
             onEdit={(item) =>
@@ -4980,6 +5234,30 @@ export function CattiApp() {
           </button>
         </FloatingWindow>
       ))}
+      {pdfCalibrationProgress && (
+        <div
+          className="interactive-processing-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pdf-calibration-progress-title"
+        >
+          <div className="interactive-processing-card" role="status" aria-live="assertive">
+            <span className="processing-spinner" aria-hidden="true" />
+            <p className="eyebrow">当前页处理</p>
+            <h2 id="pdf-calibration-progress-title">PDF 校准进行中</h2>
+            <p>
+              {pdfCalibrationProgress.phase === "opening"
+                ? "正在打开已完成的识别草稿…"
+                : pdfCalibrationProgress.phase === "waiting"
+                  ? "正在等待识别完成并读取校准草稿…"
+                  : "正在按页面版面提取可校准的正文块…"}
+            </p>
+            <p className="form-note">
+              正在处理《{pdfCalibrationProgress.materialTitle}》。请勿切换页面或刷新；完成后会直接打开校准台。
+            </p>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
@@ -5009,7 +5287,7 @@ function ReferenceWorkspace({
   currentUserId: string;
   busy: boolean;
   pendingAction: "confirm" | "archive" | "delete" | null;
-  onSubmit: (item: WorkspaceReference) => Promise<void>;
+  onSubmit: (item: WorkspaceReference) => void;
   onConfirm: (item: WorkspaceReference) => void;
   onEdit: (item: WorkspaceReference) => void;
   onArchive: (item: WorkspaceReference) => void;
@@ -5779,10 +6057,12 @@ function AuthGate({
   configured,
   authMode,
   onComplete,
+  onBrowsePublicTranslations,
 }: {
   configured: boolean;
   authMode: "local" | "supabase";
   onComplete: () => Promise<void>;
+  onBrowsePublicTranslations: () => void;
 }) {
   const [mode, setMode] = useState<"login" | "register">(
     configured || authMode === "supabase" ? "login" : "register",
@@ -5946,9 +6226,16 @@ function AuthGate({
           </>
         )}
         <div className="auth-public-entry">
-          <span>暂不登录也可以查看已审核发布的资料。</span>
+          <span>暂不登录也可以查看已审核发布的资料与投稿译文。</span>
           <button className="secondary-button" type="button" onClick={() => setShowPublicLibrary(true)}>
             浏览公共资料库
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={onBrowsePublicTranslations}
+          >
+            浏览公共译文库
           </button>
         </div>
       </section>
@@ -6192,6 +6479,9 @@ function TranslationEditorForm({
       revision_id: material ? material.current_revision_id : null,
       attempt_id:
         materialId === current.material_id ? current.attempt_id : null,
+      source_snapshot: material?.current_text || current.source_snapshot || "",
+      source_title_snapshot:
+        material?.title || current.source_title_snapshot || "",
     }));
   };
   return (
@@ -6258,6 +6548,14 @@ function TranslationEditorForm({
         </select>
       </label>
       <label>
+        原文快照
+        <textarea
+          value={form.source_snapshot || ""}
+          onChange={(event) => set("source_snapshot", event.target.value)}
+          placeholder="保存这一版译文对应的原文；关联资料被删除后，仍可用它查看、投稿和复盘。"
+        />
+      </label>
+      <label>
         保存来源说明
         <input
           value={form.source_label || ""}
@@ -6300,6 +6598,8 @@ function TranslationLibraryPage({
   onDelete,
   onSubmit,
   onOpenPractice,
+  onOpenDetail,
+  onBrowsePublic,
 }: {
   translations: TranslationRecord[];
   materials: Material[];
@@ -6309,8 +6609,10 @@ function TranslationLibraryPage({
   onAdd: () => void;
   onEdit: (translation: TranslationRecord) => void;
   onDelete: (translation: TranslationRecord) => void;
-  onSubmit: (translation: TranslationRecord) => Promise<void>;
+  onSubmit: (translation: TranslationRecord) => void;
   onOpenPractice: (translation: TranslationRecord) => void;
+  onOpenDetail: (translation: TranslationRecord) => void;
+  onBrowsePublic: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
@@ -6347,9 +6649,14 @@ function TranslationLibraryPage({
             </p>
           )}
         </div>
-        <button className="primary-button" onClick={onAdd}>
-          ＋ 手动录入译文
-        </button>
+        <div className="library-manage-actions">
+          <button className="secondary-button" type="button" onClick={onBrowsePublic}>
+            浏览公共译文
+          </button>
+          <button className="primary-button" type="button" onClick={onAdd}>
+            ＋ 手动录入译文
+          </button>
+        </div>
       </section>
       <div className="translation-filter">
         <input
@@ -6392,7 +6699,11 @@ function TranslationLibraryPage({
         />
       </div>
       <section className="translation-card-grid">
-        {filtered.map((item) => (
+        {filtered.map((item) => {
+          const linkedMaterial = materials.find(
+            (material) => material.id === item.material_id,
+          );
+          return (
           <article className="translation-library-card" key={item.id}>
             <div className="translation-card-head">
               <span className="pill">{item.category || "未分类"}</span>
@@ -6406,14 +6717,16 @@ function TranslationLibraryPage({
               {item.text.length > 180 ? "…" : ""}
             </p>
             <small>
-              {item.material_title ||
-                (item.material_id
-                  ? materials.find(
-                      (material) => material.id === item.material_id,
-                    )?.title
-                  : "未关联原文") ||
+              {item.source_title_snapshot ||
+                item.material_title ||
+                (item.material_id ? linkedMaterial?.title : "未关联原文") ||
                 "未关联原文"}{" "}
               · {item.source_label || "手动保存"}
+            </small>
+            <small>
+              {item.source_snapshot
+                ? "已冻结原文快照：即使资料被删除也可以查看。"
+                : "尚未保存原文快照；可编辑此译文补充。"}
             </small>
             {item.is_syncing && (
               <small className="library-sync-status">正在同步…</small>
@@ -6428,10 +6741,21 @@ function TranslationLibraryPage({
             <div className="library-manage-actions">
               <button
                 className="text-button"
-                disabled={!item.material_id}
+                onClick={() => onOpenDetail(item)}
+              >
+                查看详情
+              </button>
+              <button
+                className="text-button"
+                disabled={!linkedMaterial}
+                title={
+                  linkedMaterial
+                    ? "以关联原文继续练习"
+                    : "关联原文已删除；可先查看保存详情"
+                }
                 onClick={() => onOpenPractice(item)}
               >
-                打开练习
+                继续练习
               </button>
               <button
                 className="secondary-button"
@@ -6446,7 +6770,7 @@ function TranslationLibraryPage({
                   <button
                     className="secondary-button"
                     disabled={busy || item.is_syncing}
-                    onClick={() => void onSubmit(item)}
+                    onClick={() => onSubmit(item)}
                   >
                     投稿公共库
                   </button>
@@ -6460,7 +6784,8 @@ function TranslationLibraryPage({
               </button>
             </div>
           </article>
-        ))}
+          );
+        })}
       </section>
       {!filtered.length && (
         <Empty label="译文库还是空的。可从翻译练习点“存入译文库”，或手动录入一篇译文。" />
@@ -7190,6 +7515,9 @@ function MaterialForm({
   const [previewError, setPreviewError] = useState("");
   const [wechatCaptureRequired, setWechatCaptureRequired] = useState(false);
   const [capturedContent, setCapturedContent] = useState("");
+  const [submitBusy, setSubmitBusy] = useState<
+    "direct" | "file" | "url" | "text" | null
+  >(null);
 
   const availableTextAiProviders = providers.filter(
     (provider) =>
@@ -7198,6 +7526,20 @@ function MaterialForm({
       !Boolean(provider.is_demo) &&
       provider.connection_status === "verified",
   );
+  const formBusy = Boolean(submitBusy) || previewBusy || textPreviewBusy;
+  const importProcessingLabel = textPreviewBusy
+    ? textImportMode === "ai"
+      ? "正在 AI 配对双语段落…"
+      : "正在智能识别双语段落…"
+    : previewBusy
+      ? "正在分析网页内容…"
+      : submitBusy === "file"
+        ? "正在提取并导入文件…"
+        : submitBusy === "text"
+          ? "正在保存确认后的双语材料…"
+          : submitBusy === "url"
+            ? "正在导入校准后的网页材料…"
+            : "正在导入私人资料库…";
 
   const resetTextPreview = () => {
     setTextPreview(null);
@@ -7338,26 +7680,36 @@ function MaterialForm({
           setTextPreviewError("请至少保留一组包含参考译文的双语段落。 ");
           return;
         }
-        await onImportText({
-          ...common,
-          title: String(form.get("title") || "").trim(),
-          source_url: String(form.get("source_url") || ""),
-          difficulty: "二级",
-          language_pair: textPreview.language_pair,
-          catti_type:
-            textPreview.language_pair === "zh-ja" ? "中译日" : "日译中",
-          recognition_mode: textPreview.mode,
-          reference_label: textPreview.reference_label,
-          pairs: confirmedPairs,
-        });
+        setSubmitBusy("text");
+        try {
+          await onImportText({
+            ...common,
+            title: String(form.get("title") || "").trim(),
+            source_url: String(form.get("source_url") || ""),
+            difficulty: "二级",
+            language_pair: textPreview.language_pair,
+            catti_type:
+              textPreview.language_pair === "zh-ja" ? "中译日" : "日译中",
+            recognition_mode: textPreview.mode,
+            reference_label: textPreview.reference_label,
+            pairs: confirmedPairs,
+          });
+        } finally {
+          setSubmitBusy(null);
+        }
         return;
       }
-      await onCreate({
-        ...common,
-        text,
-        source_url: String(form.get("source_url")),
-        difficulty: "二级",
-      });
+      setSubmitBusy("direct");
+      try {
+        await onCreate({
+          ...common,
+          text,
+          source_url: String(form.get("source_url")),
+          difficulty: "二级",
+        });
+      } finally {
+        setSubmitBusy(null);
+      }
       return;
     }
     if (mode === "url") {
@@ -7400,17 +7752,22 @@ function MaterialForm({
         setPreviewError("请至少保留一组有原文内容的双语段落。");
         return;
       }
-      await onImportUrl({
-        ...common,
-        url,
-        language_pair: webPreview.language_pair,
-        catti_type:
-          webPreview.language_pair === "zh-ja" ? "中译日" : "日译中",
-        reference_label:
-          String(form.get("reference_label")) || webPreview.reference_label,
-        adapter: webPreview.adapter,
-        confirmed_pairs: confirmedPairs,
-      });
+      setSubmitBusy("url");
+      try {
+        await onImportUrl({
+          ...common,
+          url,
+          language_pair: webPreview.language_pair,
+          catti_type:
+            webPreview.language_pair === "zh-ja" ? "中译日" : "日译中",
+          reference_label:
+            String(form.get("reference_label")) || webPreview.reference_label,
+          adapter: webPreview.adapter,
+          confirmed_pairs: confirmedPairs,
+        });
+      } finally {
+        setSubmitBusy(null);
+      }
       return;
     }
     const file = form.get("file");
@@ -7419,13 +7776,31 @@ function MaterialForm({
     const upload = new FormData();
     Object.entries(common).forEach(([key, value]) => upload.append(key, value));
     upload.append("file", file);
-    await onUpload(upload);
+    setSubmitBusy("file");
+    try {
+      await onUpload(upload);
+    } finally {
+      setSubmitBusy(null);
+    }
   };
   return (
-    <form className="inline-form import-form" onSubmit={submit}>
+    <form
+      className="inline-form import-form"
+      onSubmit={submit}
+      aria-busy={formBusy}
+    >
+      {formBusy && (
+        <div className="import-processing-overlay" role="status" aria-live="assertive">
+          <span className="processing-spinner" aria-hidden="true" />
+          <div>
+            <b>{importProcessingLabel}</b>
+            <p>正在处理，请勿切换页面或刷新；完成后会自动进入下一步。</p>
+          </div>
+        </div>
+      )}
       <div className="form-heading">
         <h2>导入私人练习材料</h2>
-        <button type="button" onClick={onClose}>
+        <button type="button" onClick={onClose} disabled={formBusy}>
           ×
         </button>
       </div>
@@ -7433,6 +7808,7 @@ function MaterialForm({
         <button
           type="button"
           className={mode === "paste" ? "active" : ""}
+          disabled={formBusy}
           onClick={() => {
             setMode("paste");
             setWebPreview(null);
@@ -7447,6 +7823,7 @@ function MaterialForm({
         <button
           type="button"
           className={mode === "file" ? "active" : ""}
+          disabled={formBusy}
           onClick={() => {
             setMode("file");
             setWebPreview(null);
@@ -7461,6 +7838,7 @@ function MaterialForm({
         <button
           type="button"
           className={mode === "url" ? "active" : ""}
+          disabled={formBusy}
           onClick={() => {
             setMode("url");
             setPreviewError("");
@@ -8007,25 +8385,30 @@ function MaterialForm({
         className="primary-button"
         type="submit"
         disabled={
-          previewBusy ||
-          textPreviewBusy ||
+          formBusy ||
           (mode === "url" &&
             wechatCaptureRequired &&
             !capturedContent.trim())
         }
       >
         {mode === "file"
-          ? "提取并导入文件"
+          ? submitBusy === "file"
+            ? "正在提取并导入文件…"
+            : "提取并导入文件"
           : mode === "url"
             ? webPreview
-              ? "确认校准并导入"
+              ? submitBusy === "url"
+                ? "正在导入校准内容…"
+                : "确认校准并导入"
               : previewBusy
                 ? "正在分析网页…"
                 : wechatCaptureRequired
                 ? "分析已复制正文"
                 : "分析网页内容"
             : textPreview
-              ? "确认双语段落并导入"
+              ? submitBusy === "text"
+                ? "正在保存双语材料…"
+                : "确认双语段落并导入"
               : textPreviewBusy
                 ? textImportMode === "ai"
                   ? "正在 AI 配对…"
@@ -8034,7 +8417,9 @@ function MaterialForm({
                   ? "智能识别双语段落"
                   : textImportMode === "ai"
                     ? "AI 配对并进入确认"
-                    : "导入私人资料库"}
+                    : submitBusy === "direct"
+                      ? "正在导入私人资料库…"
+                      : "导入私人资料库"}
       </button>
     </form>
   );

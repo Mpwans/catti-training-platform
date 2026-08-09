@@ -688,6 +688,11 @@ type AdminContentItem = {
   rights_status?: string | null;
   approved_submission?: boolean | { id?: string; status?: string } | null;
   approved_snapshot_current?: boolean | null;
+  submission_status?: string | null;
+  review_status?: string | null;
+  is_public_inventory?: boolean | null;
+  delete_allowed?: boolean | null;
+  delete_endpoint?: string | null;
   updated_at?: string | null;
 };
 
@@ -711,6 +716,122 @@ const CONTENT_LABELS: Record<keyof AdminContentResponse, string> = {
   references: "参考译文",
   sources: "来源",
 };
+
+function isPublishedContent(item: AdminContentItem) {
+  return item.visibility === "public" || item.status === "published";
+}
+
+/**
+ * The inventory is an operating queue, not a mirror of every learner's
+ * private workspace.  A private resource only enters this queue after its
+ * frozen submission has been approved and is still current.
+ */
+function isPublicInventoryItem(item: AdminContentItem) {
+  const approved =
+    Boolean(item.approved_submission) ||
+    item.submission_status === "approved" ||
+    item.review_status === "approved" ||
+    item.is_public_inventory === true;
+  return (
+    isPublishedContent(item) ||
+    (approved && item.approved_snapshot_current !== false)
+  );
+}
+
+function snapshotText(snapshot: Record<string, unknown>, keys: string[]) {
+  for (const key of keys) {
+    const value = snapshot[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+type SubmissionReviewColumn = {
+  label: string;
+  text: string;
+  unavailable: string;
+};
+
+function submissionReviewColumns(item: Submission): SubmissionReviewColumn[] {
+  const snapshot = item.snapshot || {};
+  const original = snapshotText(snapshot, [
+    "original_text",
+    "source_text",
+    "material_text",
+    "input_text",
+    ...(item.resource_type === "material" ? ["text"] : []),
+  ]);
+  const translation = snapshotText(snapshot, [
+    "translation_text",
+    "translated_text",
+    "target_text",
+    ...(item.resource_type === "translation" ? ["text"] : []),
+  ]);
+  const reference = snapshotText(snapshot, [
+    "reference_text",
+    "reference_translation",
+    "official_translation",
+    ...(item.resource_type === "reference" ? ["text"] : []),
+  ]);
+  const originalColumn: SubmissionReviewColumn = {
+    label: "原文",
+    text: original,
+    unavailable: "当前投稿快照未携带原文；审核时不会读取投稿者的私人资料。",
+  };
+
+  if (item.resource_type === "translation") {
+    return [
+      originalColumn,
+      {
+        label: "译文",
+        text: translation,
+        unavailable: "当前投稿快照未携带译文。",
+      },
+    ];
+  }
+  if (item.resource_type === "reference") {
+    return [
+      originalColumn,
+      {
+        label: "参考译文",
+        text: reference,
+        unavailable: "当前投稿快照未携带参考译文。",
+      },
+    ];
+  }
+  return [originalColumn];
+}
+
+function SubmissionReviewPreview({ item }: { item: Submission }) {
+  const columns = submissionReviewColumns(item);
+  return (
+    <section className="submission-snapshot" aria-label="完整投稿快照">
+      <header>
+        <div>
+          <b>投稿内容检视</b>
+          <span>只展示投稿时冻结的内容，不会读取投稿者后续的私人修改。</span>
+        </div>
+        <span>{columns.length > 1 ? "并排阅读" : "原文阅读"}</span>
+      </header>
+      <div className={`submission-review-grid columns-${columns.length}`}>
+        {columns.map((column) => (
+          <article key={column.label}>
+            <h4>{column.label}</h4>
+            {column.text ? (
+              <div className="submission-review-text">{column.text}</div>
+            ) : (
+              <p className="submission-review-unavailable">{column.unavailable}</p>
+            )}
+          </article>
+        ))}
+      </div>
+      <details className="submission-raw-snapshot">
+        <summary>完整投稿快照（技术详情）</summary>
+        <pre>{JSON.stringify(item.snapshot, null, 2)}</pre>
+      </details>
+    </section>
+  );
+}
 
 type AdminJob = {
   id: string;
@@ -753,6 +874,14 @@ type ReasonAction = {
   submitLabel: string;
   tone?: "normal" | "danger";
   run: (reason: string) => Promise<void>;
+};
+
+type AdminExecuteOptions = {
+  section?: AdminSectionId;
+  activity?: string;
+  onStart?: () => void;
+  onSuccess?: (result: unknown) => void;
+  onFailure?: () => void;
 };
 
 function ReasonDialog({
@@ -881,6 +1010,10 @@ export function AdminWorkspace({
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [settingsReason, setSettingsReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pendingActionLabel, setPendingActionLabel] = useState("");
+  const [backgroundSyncSections, setBackgroundSyncSections] = useState<
+    Set<AdminSectionId>
+  >(() => new Set());
   const [loadingSection, setLoadingSection] = useState<AdminSectionId | null>(
     null,
   );
@@ -897,6 +1030,8 @@ export function AdminWorkspace({
   const lastSubmissionStatusRef = useRef(submissionStatus);
   const adminPrefetchStartedRef = useRef(false);
   const adminPrefetchAliveRef = useRef(true);
+  const backgroundSyncTimersRef = useRef<Record<string, number>>({});
+  const sectionMutationVersionRef = useRef<Record<string, number>>({});
   const [auditActor, setAuditActor] = useState("");
   const [auditAction, setAuditAction] = useState("");
   const [auditObject, setAuditObject] = useState("");
@@ -916,33 +1051,57 @@ export function AdminWorkspace({
 
   useEffect(() => {
     adminPrefetchAliveRef.current = true;
+    const syncTimers = backgroundSyncTimersRef.current;
     return () => {
       adminPrefetchAliveRef.current = false;
+      Object.values(syncTimers).forEach((timer) => {
+        window.clearTimeout(timer);
+      });
     };
   }, []);
 
-  const prefetchMostUsedSections = () => {
+  const sectionMutationVersion = (section: AdminSectionId) =>
+    sectionMutationVersionRef.current[section] || 0;
+  const markSectionMutated = (section: AdminSectionId) => {
+    sectionMutationVersionRef.current[section] = sectionMutationVersion(section) + 1;
+  };
+
+  const prefetchMostUsedSections = (skipSection?: AdminSectionId) => {
     if (adminPrefetchStartedRef.current) return;
 
     const canReviewSubmissions = sections.some(
       (section) => section.id === "submissions",
     );
     const canManageContent = sections.some((section) => section.id === "content");
-    if (!canReviewSubmissions && !canManageContent) return;
+    const hasPrefetchableSection = sections.some((section) =>
+      ["submissions", "content", "users", "jobs", "audit", "settings"].includes(
+        section.id,
+      ),
+    );
+    if (!hasPrefetchableSection) return;
 
     adminPrefetchStartedRef.current = true;
     const prefetches: Promise<void>[] = [];
-
-    if (canReviewSubmissions) {
+    const prefetch = <Result,>(
+      section: AdminSectionId,
+      task: () => Promise<Result>,
+      apply: (result: Result) => void,
+    ) => {
+      const requestVersion = sectionMutationVersion(section);
       prefetches.push(
-        request<{ items: Submission[] }>("/api/v1/admin/submissions?status=pending")
+        task()
           .then((result) => {
-            if (!adminPrefetchAliveRef.current) return;
-            setSubmissions(result.items ?? []);
+            if (
+              !adminPrefetchAliveRef.current ||
+              requestVersion !== sectionMutationVersion(section)
+            ) {
+              return;
+            }
+            apply(result);
             setLoadedSections((current) => {
-              if (current.has("submissions")) return current;
+              if (current.has(section)) return current;
               const next = new Set(current);
-              next.add("submissions");
+              next.add(section);
               return next;
             });
           })
@@ -950,29 +1109,56 @@ export function AdminWorkspace({
             // Prefetching is opportunistic: preserve the visible cache on failure.
           }),
       );
+    };
+
+    if (canReviewSubmissions && skipSection !== "submissions") {
+      prefetch(
+        "submissions",
+        () => request<{ items: Submission[] }>("/api/v1/admin/submissions?status=pending"),
+        (result) => setSubmissions(result.items ?? []),
+      );
     }
 
-    if (canManageContent) {
-      prefetches.push(
-        request<AdminContentResponse>("/api/v1/admin/content")
-          .then((result) => {
-            if (!adminPrefetchAliveRef.current) return;
-            setContent({
-              materials: result.materials ?? [],
-              translations: result.translations ?? [],
-              references: result.references ?? [],
-              sources: result.sources ?? [],
-            });
-            setLoadedSections((current) => {
-              if (current.has("content")) return current;
-              const next = new Set(current);
-              next.add("content");
-              return next;
-            });
-          })
-          .catch(() => {
-            // Prefetching is opportunistic: preserve the visible cache on failure.
+    if (canManageContent && skipSection !== "content") {
+      prefetch(
+        "content",
+        () => request<AdminContentResponse>("/api/v1/admin/content"),
+        (result) =>
+          setContent({
+            materials: result.materials ?? [],
+            translations: result.translations ?? [],
+            references: result.references ?? [],
+            sources: result.sources ?? [],
           }),
+      );
+    }
+
+    if (skipSection !== "users" && sections.some((section) => section.id === "users")) {
+      prefetch(
+        "users",
+        () => request<{ items: AdminUser[] }>("/api/v1/admin/users?"),
+        (result) => setUsers(result.items ?? []),
+      );
+    }
+    if (skipSection !== "jobs" && sections.some((section) => section.id === "jobs")) {
+      prefetch(
+        "jobs",
+        () => request<{ items: AdminJob[] }>("/api/v1/admin/jobs"),
+        (result) => setJobs(result.items ?? []),
+      );
+    }
+    if (skipSection !== "audit" && sections.some((section) => section.id === "audit")) {
+      prefetch(
+        "audit",
+        () => request<{ items: AuditLog[] }>("/api/v1/admin/audit"),
+        (result) => setAudit(result.items ?? []),
+      );
+    }
+    if (skipSection !== "settings" && sections.some((section) => section.id === "settings")) {
+      prefetch(
+        "settings",
+        () => request<PlatformSettings>("/api/v1/admin/settings"),
+        (result) => setSettings(result),
       );
     }
 
@@ -981,14 +1167,20 @@ export function AdminWorkspace({
 
   const load = async (
     section: AdminSectionId = active,
-    { force = false }: { force?: boolean } = {},
+    { force = false, background = false }: { force?: boolean; background?: boolean } = {},
   ) => {
     if (!force && loadedSections.has(section)) return;
-    setLoadingSection(section);
-    setError("");
+    const requestVersion = sectionMutationVersion(section);
+    const canApply = () => requestVersion === sectionMutationVersion(section);
+    if (!background) {
+      setLoadingSection(section);
+      setError("");
+    }
     try {
       if (section === "overview") {
-        setDashboard(await request<Dashboard>("/api/v1/admin/dashboard"));
+        const result = await request<Dashboard>("/api/v1/admin/dashboard");
+        if (!canApply()) return;
+        setDashboard(result);
         prefetchMostUsedSections();
       }
       if (section === "users") {
@@ -997,14 +1189,17 @@ export function AdminWorkspace({
         if (userRole) query.set("role", userRole);
         if (userStatus) query.set("status", userStatus);
         const result = await request<{ items: AdminUser[] }>(`/api/v1/admin/users?${query}`);
+        if (!canApply()) return;
         setUsers(result.items);
       }
       if (section === "submissions") {
         const result = await request<{ items: Submission[] }>(`/api/v1/admin/submissions?status=${encodeURIComponent(submissionStatus)}`);
+        if (!canApply()) return;
         setSubmissions(result.items);
       }
       if (section === "content") {
         const result = await request<AdminContentResponse>("/api/v1/admin/content");
+        if (!canApply()) return;
         setContent({
           materials: result.materials ?? [],
           translations: result.translations ?? [],
@@ -1014,14 +1209,20 @@ export function AdminWorkspace({
       }
       if (section === "jobs") {
         const result = await request<{ items: AdminJob[] }>("/api/v1/admin/jobs");
+        if (!canApply()) return;
         setJobs(result.items);
       }
       if (section === "audit") {
         const result = await request<{ items: AuditLog[] }>("/api/v1/admin/audit");
+        if (!canApply()) return;
         setAudit(result.items);
       }
-      if (section === "settings")
-        setSettings(await request<PlatformSettings>("/api/v1/admin/settings"));
+      if (section === "settings") {
+        const result = await request<PlatformSettings>("/api/v1/admin/settings");
+        if (!canApply()) return;
+        setSettings(result);
+      }
+      if (!canApply()) return;
       setLoadedSections((current) => {
         if (current.has(section)) return current;
         const next = new Set(current);
@@ -1029,11 +1230,15 @@ export function AdminWorkspace({
         return next;
       });
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "管理员数据加载失败");
+      if (!background) {
+        setError(reason instanceof Error ? reason.message : "管理员数据加载失败");
+      }
     } finally {
-      setLoadingSection((current) =>
-        current === section ? null : current,
-      );
+      if (!background) {
+        setLoadingSection((current) =>
+          current === section ? null : current,
+        );
+      }
     }
   };
 
@@ -1043,32 +1248,160 @@ export function AdminWorkspace({
       active === "submissions" &&
       lastSubmissionStatusRef.current !== submissionStatus;
     lastSubmissionStatusRef.current = submissionStatus;
-    const handle = window.setTimeout(() => void load(active, { force }), 0);
+    const handle = window.setTimeout(() => {
+      prefetchMostUsedSections(active);
+      void load(active, { force });
+    }, 0);
     return () => window.clearTimeout(handle);
     // Filters are submitted explicitly to avoid firing a request for every key stroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, submissionStatus]);
+
+  const queueSectionSync = (section: AdminSectionId = active) => {
+    const existing = backgroundSyncTimersRef.current[section];
+    if (existing) window.clearTimeout(existing);
+    setBackgroundSyncSections((current) => {
+      if (current.has(section)) return current;
+      const next = new Set(current);
+      next.add(section);
+      return next;
+    });
+    backgroundSyncTimersRef.current[section] = window.setTimeout(() => {
+      delete backgroundSyncTimersRef.current[section];
+      void load(section, { force: true, background: true }).finally(() => {
+        setBackgroundSyncSections((current) => {
+          if (!current.has(section)) return current;
+          const next = new Set(current);
+          next.delete(section);
+          return next;
+        });
+      });
+    }, 700);
+  };
 
   const execute = async (
     action: (reason: string) => Promise<unknown>,
     reason: string,
     success: string,
     afterSuccess?: () => void,
+    options: AdminExecuteOptions = {},
   ) => {
+    const mutationSection = options.section || active;
     setBusy(true);
     setError("");
+    setPendingActionLabel(options.activity || "正在处理后台操作…");
+    markSectionMutated(mutationSection);
+    options.onStart?.();
     try {
-      await action(reason);
+      const result = await action(reason);
       afterSuccess?.();
+      options.onSuccess?.(result);
       setReasonAction(null);
-      setLoadedSections(new Set());
-      await load(active, { force: true });
+      queueSectionSync(mutationSection);
       onMessage(success);
     } catch (failure) {
+      options.onFailure?.();
       setError(failure instanceof Error ? failure.message : "操作失败");
     } finally {
       setBusy(false);
+      setPendingActionLabel("");
     }
+  };
+
+  const replaceContentItem = (
+    target: AdminContentItem,
+    update: (item: AdminContentItem) => AdminContentItem,
+  ) => {
+    setContent((current) => ({
+      ...current,
+      [target.resource_type]: current[target.resource_type].map((item) =>
+        item.id === target.id ? update(item) : item,
+      ),
+    }));
+  };
+
+  const openSubmissionDecision = (
+    item: Submission,
+    decision: "approved" | "rejected",
+  ) => {
+    const approved = decision === "approved";
+    let previousSubmission: Submission | null = item;
+    setReasonAction({
+      title: approved ? "批准投稿" : "驳回投稿",
+      description: approved
+        ? "批准后会进入公共内容发布流程。审核依据仅为这份冻结快照。"
+        : "投稿快照会保留，投稿者可以查看驳回原因。",
+      submitLabel: approved ? "批准" : "确认驳回",
+      tone: approved ? "normal" : "danger",
+      run: (reason) =>
+        execute(
+          (value) =>
+            request<Submission>(`/api/v1/admin/submissions/${item.id}/decision`, {
+              method: "POST",
+              body: JSON.stringify({ decision, reason: value }),
+            }),
+          reason,
+          approved ? "投稿已批准并记录审计日志。" : "投稿已驳回并记录原因。",
+          undefined,
+          {
+            section: "submissions",
+            activity: approved ? "正在批准投稿…" : "正在驳回投稿…",
+            onStart: () => {
+              setSubmissions((current) => {
+                previousSubmission = current.find((entry) => entry.id === item.id) || item;
+                if (submissionStatus === "pending") {
+                  return current.filter((entry) => entry.id !== item.id);
+                }
+                return current.map((entry) =>
+                  entry.id === item.id ? { ...entry, status: decision } : entry,
+                );
+              });
+              setExpandedSubmissionId((current) => (current === item.id ? null : current));
+              setDashboard((current) => {
+                if (!current) return current;
+                return {
+                  ...current,
+                  submissions: {
+                    ...current.submissions,
+                    pending: Math.max(0, (current.submissions.pending || 0) - 1),
+                    [decision]: (current.submissions[decision] || 0) + 1,
+                  },
+                };
+              });
+            },
+            onSuccess: (result) => {
+              const updated = result as Submission;
+              if (submissionStatus === "") {
+                setSubmissions((current) =>
+                  current.map((entry) => (entry.id === item.id ? updated : entry)),
+                );
+              }
+            },
+            onFailure: () => {
+              if (!previousSubmission) return;
+              setSubmissions((current) => {
+                if (current.some((entry) => entry.id === previousSubmission?.id)) {
+                  return current.map((entry) =>
+                    entry.id === previousSubmission?.id ? previousSubmission : entry,
+                  );
+                }
+                return [previousSubmission, ...current];
+              });
+              setDashboard((current) => {
+                if (!current) return current;
+                return {
+                  ...current,
+                  submissions: {
+                    ...current.submissions,
+                    pending: (current.submissions.pending || 0) + 1,
+                    [decision]: Math.max(0, (current.submissions[decision] || 0) - 1),
+                  },
+                };
+              });
+            },
+          },
+        ),
+    });
   };
 
   const openContentAction = (
@@ -1084,6 +1417,7 @@ export function AdminWorkspace({
         return;
       }
     }
+    let previousItem: AdminContentItem | null = item;
     setReasonAction({
       title: publishing ? `发布${CONTENT_LABELS[item.resource_type]}` : `下架${CONTENT_LABELS[item.resource_type]}`,
       description: publishing
@@ -1108,6 +1442,163 @@ export function AdminWorkspace({
               item.id,
               publishing,
             ),
+          {
+            section: "content",
+            activity: publishing ? "正在发布公共内容…" : "正在下架公共内容…",
+            onStart: () => {
+              replaceContentItem(item, (current) => {
+                previousItem = current;
+                return {
+                  ...current,
+                  visibility: publishing ? "public" : "private",
+                  status: publishing ? "published" : "draft",
+                  updated_at: new Date().toISOString(),
+                };
+              });
+              if (item.resource_type === "materials") {
+                setDashboard((current) =>
+                  current
+                    ? {
+                        ...current,
+                        public_content: Math.max(
+                          0,
+                          current.public_content + (publishing ? 1 : -1),
+                        ),
+                      }
+                    : current,
+                );
+              }
+            },
+            onSuccess: (result) => {
+              const updated = result as Partial<AdminContentItem>;
+              replaceContentItem(item, (current) => ({
+                ...current,
+                ...updated,
+                resource_type: current.resource_type,
+              }));
+            },
+            onFailure: () => {
+              if (previousItem) replaceContentItem(item, () => previousItem as AdminContentItem);
+              if (item.resource_type === "materials") {
+                setDashboard((current) =>
+                  current
+                    ? {
+                        ...current,
+                        public_content: Math.max(
+                          0,
+                          current.public_content + (publishing ? -1 : 1),
+                        ),
+                      }
+                    : current,
+                );
+              }
+            },
+          },
+        ),
+    });
+  };
+
+  const openContentDeleteAction = (item: AdminContentItem) => {
+    let removedItem: AdminContentItem | null = item;
+    const label = item.title || item.name || item.source_label || item.id;
+    setReasonAction({
+      title: `删除${CONTENT_LABELS[item.resource_type]}`,
+      description: `删除“${label}”会将其从公共内容库存移除；该操作会由后台保留审计记录。`,
+      submitLabel: "确认删除",
+      tone: "danger",
+      run: (reason) =>
+        execute(
+          (value) =>
+            request(
+              item.delete_endpoint ||
+                `/api/v1/admin/content/${item.resource_type}/${item.id}`,
+              { method: "DELETE", body: JSON.stringify({ reason: value }) },
+            ),
+          reason,
+          "公共内容已删除。",
+          () => onContentVisibilityChanged(item.resource_type, item.id, false),
+          {
+            section: "content",
+            activity: "正在删除公共内容…",
+            onStart: () => {
+              setContent((current) => {
+                removedItem = current[item.resource_type].find(
+                  (entry) => entry.id === item.id,
+                ) || null;
+                return {
+                  ...current,
+                  [item.resource_type]: current[item.resource_type].filter(
+                    (entry) => entry.id !== item.id,
+                  ),
+                };
+              });
+            },
+            onFailure: () => {
+              if (!removedItem) return;
+              setContent((current) => ({
+                ...current,
+                [item.resource_type]: [removedItem as AdminContentItem, ...current[item.resource_type]],
+              }));
+            },
+          },
+        ),
+    });
+  };
+
+  const openJobAction = (job: AdminJob, action: "retry" | "cancel") => {
+    const retrying = action === "retry";
+    const nextStatus = retrying ? "queued" : "cancelled";
+    let previousJob: AdminJob | null = job;
+    setReasonAction({
+      title: retrying ? "重试任务" : "取消任务",
+      description: retrying
+        ? "任务会重新进入持久队列，已有输入与历史错误不会被删除。"
+        : "取消只停止后续处理，任务输入、当前状态和审计记录会保留。",
+      submitLabel: retrying ? "重新排队" : "确认取消",
+      tone: retrying ? "normal" : "danger",
+      run: (reason) =>
+        execute(
+          (value) =>
+            request<AdminJob>(`/api/v1/admin/jobs/${job.id}/${action}`, {
+              method: "POST",
+              body: JSON.stringify({ reason: value }),
+            }),
+          reason,
+          retrying ? "任务已重新排队。" : "任务已取消并记录原因。",
+          undefined,
+          {
+            section: "jobs",
+            activity: retrying ? "正在重新排队任务…" : "正在取消任务…",
+            onStart: () => {
+              setJobs((current) =>
+                current.map((item) => {
+                  if (item.id !== job.id) return item;
+                  previousJob = item;
+                  return {
+                    ...item,
+                    status: nextStatus,
+                    error: retrying ? null : item.error,
+                    attempt_count: retrying ? 0 : item.attempt_count,
+                    updated_at: new Date().toISOString(),
+                  };
+                }),
+              );
+            },
+            onSuccess: (result) => {
+              const updated = result as AdminJob;
+              setJobs((current) =>
+                current.map((item) => (item.id === job.id ? { ...item, ...updated } : item)),
+              );
+            },
+            onFailure: () => {
+              if (!previousJob) return;
+              setJobs((current) =>
+                current.map((item) =>
+                  item.id === job.id ? previousJob as AdminJob : item,
+                ),
+              );
+            },
+          },
         ),
     });
   };
@@ -1118,31 +1609,67 @@ export function AdminWorkspace({
     status: AccountStatus,
     reason: string,
   ) => {
+    let previousUser: AdminUser | null = user;
     setBusy(true);
     setError("");
+    setPendingActionLabel("正在更新用户权限…");
+    markSectionMutated("users");
+    setUsers((current) =>
+      current.map((item) => {
+        if (item.id !== user.id) return item;
+        previousUser = item;
+        return { ...item, role, status };
+      }),
+    );
     try {
       await request(`/api/v1/admin/users/${user.id}`, {
         method: "PATCH",
         body: JSON.stringify({ role, status, reason }),
       });
       setEditingUser(null);
-      setLoadedSections(new Set());
-      await load("users", { force: true });
+      queueSectionSync("users");
       onMessage("用户角色与状态已更新。");
     } catch (failure) {
+      if (previousUser) {
+        setUsers((current) =>
+          current.map((item) => (item.id === user.id ? previousUser as AdminUser : item)),
+        );
+      }
       setError(failure instanceof Error ? failure.message : "用户权限调整失败");
     } finally {
       setBusy(false);
+      setPendingActionLabel("");
     }
   };
+
+  const activeContentKind =
+    contentKind === "sources" && content.sources.length === 0
+      ? "materials"
+      : contentKind;
+  const visibleContentItems = useMemo(
+    () => content[activeContentKind].filter(isPublicInventoryItem),
+    [activeContentKind, content],
+  );
+  const visibleContentKinds = useMemo(
+    () =>
+      (Object.keys(CONTENT_LABELS) as (keyof AdminContentResponse)[]).filter(
+        (kind) => kind !== "sources" || content.sources.length > 0,
+      ),
+    [content.sources.length],
+  );
 
   if (!sections.length)
     return <section className="page-content"><div className="admin-empty">该账号没有后台权限。</div></section>;
 
+  const activeSectionLabel =
+    sections.find((section) => section.id === active)?.label || "当前栏目";
   const initialLoading =
+    active === "overview" && !dashboard && loadingSection === "overview";
+  const activeSectionLoading =
     loadingSection === active && !loadedSections.has(active);
   const refreshing =
-    loadingSection === active && loadedSections.has(active);
+    (loadingSection === active && loadedSections.has(active)) ||
+    backgroundSyncSections.has(active);
 
   return (
     <section className="page-content admin-workspace">
@@ -1166,7 +1693,8 @@ export function AdminWorkspace({
       </nav>
       {error && <p className="admin-error" role="alert">{error}</p>}
       {initialLoading && <p className="admin-loading" role="status">正在加载后台数据…</p>}
-      {refreshing && <p className="admin-refreshing" role="status">正在同步最新后台数据…</p>}
+      {!initialLoading && activeSectionLoading && <p className="admin-section-loading" role="status">正在准备“{activeSectionLabel}”的数据；其他栏目仍可立即切换。</p>}
+      {(pendingActionLabel || refreshing) && <p className="admin-refreshing" role="status" aria-live="polite">{pendingActionLabel || "后台已更新，正在静默同步最新数据…"}</p>}
 
       {!initialLoading && active === "overview" && dashboard && (
         <section className="admin-section" role="tabpanel">
@@ -1213,19 +1741,16 @@ export function AdminWorkspace({
                   </div>
                   <div className="admin-row-actions">
                     <button className="text-button" type="button" aria-expanded={expandedSubmissionId === item.id} onClick={() => setExpandedSubmissionId((current) => current === item.id ? null : item.id)}>
-                      {expandedSubmissionId === item.id ? "收起快照" : "查看完整快照"}
+                      {expandedSubmissionId === item.id ? "收起检视" : "检视投稿"}
                     </button>
                     {item.status === "pending" && <>
-                      <button className="secondary-button" type="button" onClick={() => setReasonAction({ title: "批准投稿", description: "批准后将根据资源类型进入公共内容发布流程。审核依据仅为此冻结快照。", submitLabel: "批准", run: (reason) => execute((value) => request(`/api/v1/admin/submissions/${item.id}/decision`, { method: "POST", body: JSON.stringify({ decision: "approved", reason: value }) }), reason, "投稿已批准并记录审计日志。") })}>批准</button>
-                      <button className="text-button danger-text" type="button" onClick={() => setReasonAction({ title: "驳回投稿", description: "投稿快照会保留，投稿者可以查看驳回原因。", submitLabel: "确认驳回", tone: "danger", run: (reason) => execute((value) => request(`/api/v1/admin/submissions/${item.id}/decision`, { method: "POST", body: JSON.stringify({ decision: "rejected", reason: value }) }), reason, "投稿已驳回并记录原因。") })}>驳回</button>
+                      <button className="secondary-button" type="button" onClick={() => openSubmissionDecision(item, "approved")}>批准</button>
+                      <button className="text-button danger-text" type="button" onClick={() => openSubmissionDecision(item, "rejected")}>驳回</button>
                     </>}
                   </div>
                 </div>
                 {expandedSubmissionId === item.id && (
-                  <section className="submission-snapshot" aria-label="完整投稿快照">
-                    <header><b>完整投稿快照</b><span>冻结于投稿时，不会读取原私人对象</span></header>
-                    <pre>{JSON.stringify(item.snapshot, null, 2)}</pre>
-                  </section>
+                  <SubmissionReviewPreview item={item} />
                 )}
               </article>
             ))}
@@ -1237,19 +1762,19 @@ export function AdminWorkspace({
       {!initialLoading && active === "content" && (
         <section className="admin-section admin-content-inventory" role="tabpanel">
           <header className="admin-section-heading">
-            <div><h3>公共内容库存</h3><p>仅展示后台提供的安全元数据和投稿审批状态，不加载投稿者的私人正文、译文或来源配置。</p></div>
+            <div><h3>公共内容库存</h3><p>只显示已批准且快照仍有效的投稿，或已发布内容；不会把用户私人草稿、AI 生成记录和未投稿内容混入运营库存。</p></div>
             <button className="secondary-button" type="button" onClick={() => void load("content", { force: true })}>刷新</button>
           </header>
           <nav className="content-kind-tabs" aria-label="公共内容类型">
-            {(Object.keys(CONTENT_LABELS) as (keyof AdminContentResponse)[]).map((kind) => (
-              <button type="button" className={contentKind === kind ? "active" : ""} key={kind} onClick={() => setContentKind(kind)}>
-                {CONTENT_LABELS[kind]} <span>{content[kind].length}</span>
+            {visibleContentKinds.map((kind) => (
+              <button type="button" className={activeContentKind === kind ? "active" : ""} key={kind} onClick={() => setContentKind(kind)}>
+                {CONTENT_LABELS[kind]} <span>{content[kind].filter(isPublicInventoryItem).length}</span>
               </button>
             ))}
           </nav>
           <div className="admin-list">
-            {content[contentKind].map((item) => {
-              const published = item.visibility === "public" || item.status === "published";
+            {visibleContentItems.map((item) => {
+              const published = isPublishedContent(item);
               const publication = contentPublicationState(item);
               return (
                 <article className="admin-list-row content-inventory-row" key={`${item.resource_type}-${item.id}`}>
@@ -1266,16 +1791,22 @@ export function AdminWorkspace({
                     )}
                     <small>所有者：{item.owner_display_name || item.owner_id || "未记录"} · 更新于 {timestamp(item.updated_at)}</small>
                   </div>
-                  {published ? (
-                    <button className="secondary-button" type="button" onClick={() => openContentAction(item, "unpublish")}>下架</button>
-                  ) : (
-                    <button className="primary-button compact" type="button" disabled={!publication.allowed} title={publication.message} onClick={() => openContentAction(item, "publish")}>发布</button>
-                  )}
+                  <div className="admin-row-actions">
+                    {published ? (
+                      <button className="secondary-button" type="button" onClick={() => openContentAction(item, "unpublish")}>下架</button>
+                    ) : (
+                      <button className="primary-button compact" type="button" disabled={!publication.allowed} title={publication.message} onClick={() => openContentAction(item, "publish")}>发布</button>
+                    )}
+                    {(["owner", "admin"].includes(currentUser.role) &&
+                      item.delete_allowed !== false) && (
+                      <button className="text-button danger-text" type="button" onClick={() => openContentDeleteAction(item)}>删除</button>
+                    )}
+                  </div>
                 </article>
               );
             })}
           </div>
-          {!content[contentKind].length && <div className="admin-empty">该类型暂无可运营内容。</div>}
+          {!visibleContentItems.length && <div className="admin-empty">该类型暂无已审核或已发布的可运营内容。</div>}
         </section>
       )}
       {!initialLoading && active === "prompts" && <section className="admin-section" role="tabpanel">{promptsPanel}</section>}
@@ -1292,11 +1823,11 @@ export function AdminWorkspace({
                   <small>尝试 {job.attempt_count ?? 0}/{job.max_attempts ?? "—"} · {timestamp(job.updated_at || job.created_at)}</small>
                 </div>
                 <div className="admin-row-actions">
-                  {["failed", "cancelled"].includes(job.status) && (
-                    <button className="secondary-button" type="button" onClick={() => setReasonAction({ title: "重试任务", description: "任务会重新进入持久队列，已有输入与历史错误不会被删除。", submitLabel: "重新排队", run: (reason) => execute((value) => request(`/api/v1/admin/jobs/${job.id}/retry`, { method: "POST", body: JSON.stringify({ reason: value }) }), reason, "任务已重新排队。") })}>重试</button>
+                  {job.status === "failed" && (
+                    <button className="secondary-button" type="button" onClick={() => openJobAction(job, "retry")}>重试</button>
                   )}
                   {["queued", "running"].includes(job.status) && (
-                    <button className="text-button danger-text" type="button" onClick={() => setReasonAction({ title: "取消任务", description: "取消只停止后续处理，任务输入、当前状态和审计记录会保留。", submitLabel: "确认取消", tone: "danger", run: (reason) => execute((value) => request(`/api/v1/admin/jobs/${job.id}/cancel`, { method: "POST", body: JSON.stringify({ reason: value }) }), reason, "任务已取消并记录原因。") })}>取消</button>
+                    <button className="text-button danger-text" type="button" onClick={() => openJobAction(job, "cancel")}>取消</button>
                   )}
                 </div>
               </article>
@@ -1325,20 +1856,23 @@ export function AdminWorkspace({
           event.preventDefault();
           setBusy(true);
           setError("");
+          setPendingActionLabel("正在保存平台设置…");
+          markSectionMutated("settings");
           try {
             const updated = await request<PlatformSettings>("/api/v1/admin/settings", { method: "PATCH", body: JSON.stringify({ ...settings, reason: settingsReason.trim() }) });
             setSettings(updated);
             setSettingsReason("");
+            queueSectionSync("settings");
             onMessage("平台基础设置已保存并写入审计日志。");
           } catch (reason) { setError(reason instanceof Error ? reason.message : "平台设置保存失败"); }
-          finally { setBusy(false); }
+          finally { setBusy(false); setPendingActionLabel(""); }
         }}>
           <h3>平台基础设置</h3>
           <label className="setting-toggle"><input type="checkbox" checked={settings.registration_enabled} onChange={(event) => setSettings({ ...settings, registration_enabled: event.target.checked })} /><span><b>开放注册</b><small>关闭后现有账号仍可登录。</small></span></label>
           <label className="setting-toggle"><input type="checkbox" checked={settings.submissions_enabled} onChange={(event) => setSettings({ ...settings, submissions_enabled: event.target.checked })} /><span><b>开放投稿</b><small>控制新投稿入口，不影响审核中的快照。</small></span></label>
           <label className="setting-toggle"><input type="checkbox" checked={settings.anonymous_library_enabled} onChange={(event) => setSettings({ ...settings, anonymous_library_enabled: event.target.checked })} /><span><b>访客公共资料库</b><small>仅展示已发布材料和已核验参考译文。</small></span></label>
           <label>操作原因<textarea value={settingsReason} minLength={2} maxLength={500} required onChange={(event) => setSettingsReason(event.target.value)} /></label>
-          <button className="primary-button" type="submit" disabled={busy || settingsReason.trim().length < 2}>保存平台设置</button>
+          <button className="primary-button" type="submit" disabled={busy || settingsReason.trim().length < 2}>{busy ? "保存中…" : "保存平台设置"}</button>
         </form>
       )}
 

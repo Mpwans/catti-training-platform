@@ -130,10 +130,15 @@ def test_reviewer_can_publish_content_with_reason_and_audit(tmp_path, monkeypatc
 
     content = reviewer.get("/api/v1/admin/content")
     assert content.status_code == 200
-    listed = next(item for item in content.json()["items"] if item["id"] == material["id"])
-    assert content.json()["materials"][0]["id"] == material["id"]
+    listed = next(
+        item
+        for item in content.json()["items"]
+        if item["resource_id"] == material["id"]
+    )
+    assert content.json()["materials"][0]["id"] == listed["id"]
     assert set(content.json()) >= {"materials", "translations", "references", "sources"}
     assert listed["resource_type"] == "materials"
+    assert listed["origin_resource_type"] == "material"
     assert listed["approved_submission"] is True
     assert "text" not in listed
     assert "current_text" not in listed
@@ -1366,7 +1371,7 @@ def test_alembic_fresh_upgrade_reaches_current_security_head(tmp_path):
     connection.close()
     assert "lease_token" in columns
     assert "idx_users_email_normalized" in indexes
-    assert revision == "20260805_06"
+    assert revision == "20260810_07"
 
 
 def test_pdf_reprocess_worker_handler_creates_recoverable_draft(tmp_path, monkeypatch):

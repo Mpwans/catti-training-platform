@@ -804,7 +804,9 @@ def test_published_material_is_read_only_and_user_work_is_private(tmp_path, monk
     bootstrap = learner.get("/api/bootstrap")
     assert bootstrap.status_code == 200
     public_material = next(
-        item for item in bootstrap.json()["materials"] if item["id"] == material["id"]
+        item
+        for item in bootstrap.json()["materials"]
+        if item["title"] == material["title"] and item["id"] != material["id"]
     )
     assert public_material["is_owner"] is False
     assert public_material["can_edit"] is False
@@ -824,14 +826,22 @@ def test_published_material_is_read_only_and_user_work_is_private(tmp_path, monk
         json={"reason": "publish verified reference"},
     )
     assert published_reference.status_code == 200
-    learner_references = learner.get(f"/api/materials/{material['id']}/references")
+    reference_material = next(
+        item
+        for item in learner.get("/api/bootstrap").json()["materials"]
+        if item.get("public_content_id") == published_reference.json()["id"]
+    )
+    learner_references = learner.get(
+        f"/api/materials/{reference_material['id']}/references"
+    )
     assert learner_references.status_code == 200
-    assert [item["id"] for item in learner_references.json()["references"]] == [reference_id]
+    assert len(learner_references.json()["references"]) == 1
+    assert learner_references.json()["references"][0]["text"] == "与当地社会共生非常重要。"
 
-    state = learner.get(f"/api/materials/{material['id']}/practice-state")
+    state = learner.get(f"/api/materials/{public_material['id']}/practice-state")
     assert state.status_code == 200
     saved = learner.put(
-        f"/api/materials/{material['id']}/practice-draft",
+        f"/api/materials/{public_material['id']}/practice-draft",
         json={
             "answer_mode": "full",
             "text": "与当地社会共生很重要。",
@@ -843,7 +853,7 @@ def test_published_material_is_read_only_and_user_work_is_private(tmp_path, monk
     )
     assert saved.status_code == 200
     forbidden = learner.put(
-        f"/api/materials/{material['id']}",
+        f"/api/materials/{public_material['id']}",
         json={
             "title": "不应被修改",
             "topic": "未分类",

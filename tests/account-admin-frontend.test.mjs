@@ -242,6 +242,43 @@ test("admin public content uses the safe v1 inventory instead of the current use
   assert.doesNotMatch(app, /<AdminPanel/);
 });
 
+test("admin operations reconcile locally, and the inventory excludes private workspace content", async () => {
+  const accountAdmin = await readFile(
+    new URL("../app/account-admin.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(accountAdmin, /function isPublicInventoryItem/);
+  assert.match(accountAdmin, /is_public_inventory === true/);
+  assert.match(accountAdmin, /approved_snapshot_current !== false/);
+  assert.match(accountAdmin, /const visibleContentItems = useMemo/);
+  assert.match(accountAdmin, /content\[activeContentKind\]\.filter\(isPublicInventoryItem\)/);
+  assert.match(accountAdmin, /const queueSectionSync =/);
+  assert.match(accountAdmin, /background: true/);
+  assert.doesNotMatch(accountAdmin, /await load\(active, \{ force: true \}\)/);
+  assert.match(accountAdmin, /openSubmissionDecision/);
+  assert.match(accountAdmin, /openContentDeleteAction/);
+  assert.match(accountAdmin, /method: "DELETE"/);
+  assert.match(accountAdmin, /onStart: \(\) =>/);
+});
+
+test("submission inspection presents a frozen original and translation/reference side by side", async () => {
+  const [accountAdmin, css] = await Promise.all([
+    readFile(new URL("../app/account-admin.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(accountAdmin, /function SubmissionReviewPreview/);
+  assert.match(accountAdmin, /"original_text"/);
+  assert.match(accountAdmin, /"translation_text"/);
+  assert.match(accountAdmin, /"reference_text"/);
+  assert.match(accountAdmin, /<SubmissionReviewPreview item=\{item\} \/>/);
+  assert.match(accountAdmin, /activeContentKind/);
+  assert.match(accountAdmin, /kind !== "sources" \|\| content\.sources\.length > 0/);
+  assert.match(css, /\.submission-review-grid\s*\{/);
+  assert.match(css, /\.submission-review-grid\.columns-2\s*\{/);
+});
+
 test("admin publication blocks unreviewed and stale approved snapshots", async () => {
   const { contentPublicationState } = await import("../app/account-access.ts");
   assert.deepEqual(
@@ -314,19 +351,22 @@ test("eligible accounts can track and withdraw their own submissions", async () 
   assert.match(accountAdmin, /item\.status === "pending"/);
 });
 
-test("owned resource surfaces submit all four supported resource types", async () => {
-  const app = await readFile(
-    new URL("../app/catti-app.tsx", import.meta.url),
-    "utf8",
-  );
+test("owned resource surfaces submit the three public content types through the confirmation composer", async () => {
+  const [app, composer] = await Promise.all([
+    readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/content-submission.tsx", import.meta.url), "utf8"),
+  ]);
 
   assert.match(app, /canSubmitPublicContent\(currentUser\.role\)/);
   assert.match(app, /"\/api\/v1\/submissions"/);
-  assert.match(app, /resource_type:\s*"material"/);
-  assert.match(app, /resource_type:\s*"translation"/);
-  assert.match(app, /resource_type:\s*"reference"/);
-  assert.match(app, /resource_type:\s*"source"/);
-  assert.match(app, /投稿公共库/);
+  assert.match(app, /<ContentSubmissionComposer/);
+  assert.match(composer, /\|\s*"material"/);
+  assert.match(composer, /\|\s*"translation"/);
+  assert.match(composer, /\|\s*"reference"/);
+  assert.doesNotMatch(composer, /\|\s*"source"/);
+  assert.match(composer, /source_text/);
+  assert.match(composer, /translation_text/);
+  assert.match(composer, /reference_text/);
 });
 
 test("official prompt updates require and submit an audit reason", async () => {
