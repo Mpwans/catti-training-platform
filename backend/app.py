@@ -177,6 +177,75 @@ def task_mode() -> str:
     ).strip().lower()
 
 
+# These handlers are deterministic for a processing task id: retrying one can
+# resume/replace its partial output without creating a second user action.
+# Keep this allow-list deliberately small; new queue kinds must opt in after
+# their idempotency behaviour has been reviewed.
+TASK_CENTER_RETRY_KINDS = frozenset({"evaluation", "pdf_reprocess"})
+
+
+def task_center_item(connection: Any, task: dict[str, Any]) -> dict[str, Any]:
+    """Return the owner-safe, UI-oriented representation of a queued task."""
+    status = str(task.get("status") or "queued")
+    kind = str(task.get("kind") or "unknown")
+    attempt_count = max(0, int(task.get("attempt_count") or 0))
+    max_attempts = max(1, int(task.get("max_attempts") or 1))
+    completed_units = 0
+    total_units = 0
+
+    # Evaluation tasks have stable run ids derived from their processing task
+    # id, so we can report completed model calls without exposing task payloads.
+    if kind == "evaluation":
+        try:
+            payload = json.loads(task.get("payload_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            payload = {}
+        provider_ids = payload.get("provider_ids")
+        if isinstance(provider_ids, list):
+            total_units = len({str(provider_id) for provider_id in provider_ids if provider_id})
+        if total_units:
+            run_id = f"run_{hashlib.sha256(str(task.get('id') or '').encode('utf-8')).hexdigest()[:20]}"
+            completed_units = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM model_results WHERE evaluation_run_id = ?",
+                    (run_id,),
+                ).fetchone()[0]
+                or 0
+            )
+            completed_units = min(completed_units, total_units)
+
+    if status == "completed":
+        percent, phase = 100, "completed"
+    elif status == "failed":
+        percent, phase = 100, "failed"
+    elif status == "cancelled":
+        percent, phase = 0, "cancelled"
+    elif status == "running":
+        # Keep a running task visibly active even before a worker produces its
+        # first model result or extracted draft.
+        percent = 15 if not total_units else min(95, 15 + round(80 * completed_units / total_units))
+        phase = "processing"
+    else:
+        percent, phase = 0, "queued"
+
+    return {
+        "id": task["id"],
+        "kind": kind,
+        "status": status,
+        "progress": {
+            "phase": phase,
+            "percent": percent,
+            "completed_units": completed_units,
+            "total_units": total_units or None,
+        },
+        "attempt": {"current": attempt_count, "max": max_attempts},
+        "retryable": status == "failed" and kind in TASK_CENTER_RETRY_KINDS,
+        "error": task.get("error"),
+        "created_at": task.get("created_at"),
+        "updated_at": task.get("updated_at"),
+    }
+
+
 def is_unique_integrity_error(error: BaseException) -> bool:
     original = getattr(error, "orig", error)
     if isinstance(original, sqlite3.IntegrityError):
@@ -2078,6 +2147,76 @@ def get_my_processing_task(task_id: str) -> dict[str, Any]:
     task.pop("payload_json", None)
     task.pop("result_json", None)
     return task
+
+
+@app.get("/api/v1/task-center")
+def list_my_processing_tasks(limit: int = 30) -> dict[str, Any]:
+    """List the signed-in user's recent asynchronous work for the task center."""
+    connection = connect()
+    tasks = rows(
+        connection,
+        """SELECT * FROM processing_tasks
+        WHERE owner_id = ?
+        ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1
+                             WHEN 'failed' THEN 2 ELSE 3 END,
+                 updated_at DESC, created_at DESC
+        LIMIT ?""",
+        (OWNER_ID, min(max(limit, 1), 100)),
+    )
+    items = [task_center_item(connection, task) for task in tasks]
+    connection.close()
+    return {"items": items, "total": len(items)}
+
+
+@app.post("/api/v1/task-center/{task_id}/retry")
+def retry_my_processing_task(task_id: str, request: Request) -> dict[str, Any]:
+    """Safely requeue one of the owner's failed, idempotent task kinds."""
+    connection = connect()
+    task = row(
+        connection,
+        "SELECT * FROM processing_tasks WHERE id = ? AND owner_id = ?",
+        (task_id, OWNER_ID),
+    )
+    if not task:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到任务")
+    if task["kind"] not in TASK_CENTER_RETRY_KINDS:
+        connection.close()
+        raise HTTPException(status_code=409, detail="该任务类型不能从任务中心重试")
+    if task["status"] != "failed":
+        connection.close()
+        raise HTTPException(status_code=409, detail="只有失败任务可以重试")
+
+    cursor = connection.execute(
+        """UPDATE processing_tasks SET status = 'queued', error = NULL,
+           attempt_count = 0, locked_by = NULL, lease_token = NULL,
+           lease_expires_at = NULL, next_attempt_at = ?, updated_at = ?
+           WHERE id = ? AND owner_id = ? AND status = 'failed'""",
+        (now(), now(), task_id, OWNER_ID),
+    )
+    if cursor.rowcount != 1:
+        connection.rollback()
+        connection.close()
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
+    audit_log(
+        connection,
+        "task.retried",
+        "processing_task",
+        task_id,
+        "任务中心重试失败任务",
+        before={"status": task["status"], "attempt_count": task["attempt_count"]},
+        after={"status": "queued", "attempt_count": 0},
+        request_id=request_id_for(request),
+    )
+    connection.commit()
+    updated = row(
+        connection,
+        "SELECT * FROM processing_tasks WHERE id = ? AND owner_id = ?",
+        (task_id, OWNER_ID),
+    ) or task
+    result = task_center_item(connection, updated)
+    connection.close()
+    return result
 
 
 @app.get("/api/v1/me")

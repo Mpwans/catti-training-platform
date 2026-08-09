@@ -895,6 +895,8 @@ export function AdminWorkspace({
     () => new Set(),
   );
   const lastSubmissionStatusRef = useRef(submissionStatus);
+  const adminPrefetchStartedRef = useRef(false);
+  const adminPrefetchAliveRef = useRef(true);
   const [auditActor, setAuditActor] = useState("");
   const [auditAction, setAuditAction] = useState("");
   const [auditObject, setAuditObject] = useState("");
@@ -912,6 +914,71 @@ export function AdminWorkspace({
     [audit, auditActor, auditAction, auditObject, auditFrom, auditTo],
   );
 
+  useEffect(() => {
+    adminPrefetchAliveRef.current = true;
+    return () => {
+      adminPrefetchAliveRef.current = false;
+    };
+  }, []);
+
+  const prefetchMostUsedSections = () => {
+    if (adminPrefetchStartedRef.current) return;
+
+    const canReviewSubmissions = sections.some(
+      (section) => section.id === "submissions",
+    );
+    const canManageContent = sections.some((section) => section.id === "content");
+    if (!canReviewSubmissions && !canManageContent) return;
+
+    adminPrefetchStartedRef.current = true;
+    const prefetches: Promise<void>[] = [];
+
+    if (canReviewSubmissions) {
+      prefetches.push(
+        request<{ items: Submission[] }>("/api/v1/admin/submissions?status=pending")
+          .then((result) => {
+            if (!adminPrefetchAliveRef.current) return;
+            setSubmissions(result.items ?? []);
+            setLoadedSections((current) => {
+              if (current.has("submissions")) return current;
+              const next = new Set(current);
+              next.add("submissions");
+              return next;
+            });
+          })
+          .catch(() => {
+            // Prefetching is opportunistic: preserve the visible cache on failure.
+          }),
+      );
+    }
+
+    if (canManageContent) {
+      prefetches.push(
+        request<AdminContentResponse>("/api/v1/admin/content")
+          .then((result) => {
+            if (!adminPrefetchAliveRef.current) return;
+            setContent({
+              materials: result.materials ?? [],
+              translations: result.translations ?? [],
+              references: result.references ?? [],
+              sources: result.sources ?? [],
+            });
+            setLoadedSections((current) => {
+              if (current.has("content")) return current;
+              const next = new Set(current);
+              next.add("content");
+              return next;
+            });
+          })
+          .catch(() => {
+            // Prefetching is opportunistic: preserve the visible cache on failure.
+          }),
+      );
+    }
+
+    void Promise.all(prefetches);
+  };
+
   const load = async (
     section: AdminSectionId = active,
     { force = false }: { force?: boolean } = {},
@@ -920,8 +987,10 @@ export function AdminWorkspace({
     setLoadingSection(section);
     setError("");
     try {
-      if (section === "overview")
+      if (section === "overview") {
         setDashboard(await request<Dashboard>("/api/v1/admin/dashboard"));
+        prefetchMostUsedSections();
+      }
       if (section === "users") {
         const query = new URLSearchParams();
         if (userQuery.trim()) query.set("query", userQuery.trim());

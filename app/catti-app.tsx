@@ -40,6 +40,11 @@ import {
 import { authController } from "./catti-auth";
 import { PublicLibrary } from "./public-library";
 import { PollableTask, pollTaskResult } from "./task-polling";
+import { TaskCenter, TaskCenterItem } from "./task-center";
+import {
+  createCattiDraftStore,
+  type CattiDraftStore,
+} from "./local-draft-store";
 
 type View =
   | "home"
@@ -415,8 +420,29 @@ type Evaluation = {
 
 type QueuedTaskResponse = {
   queued: true;
-  task: PollableTask<Evaluation>;
+  task: PollableTask<Evaluation> & {
+    kind?: string;
+    created_at?: string;
+    updated_at?: string;
+  };
 };
+
+function queuedTaskCenterItem(
+  task: QueuedTaskResponse["task"],
+  fallbackKind: string,
+): TaskCenterItem {
+  return {
+    id: task.id,
+    kind: task.kind || fallbackKind,
+    status: task.status,
+    created_at: task.created_at,
+    updated_at: task.updated_at,
+    progress: {
+      phase: task.status === "running" ? "processing" : task.status,
+      percent: task.status === "running" ? 15 : 0,
+    },
+  };
+}
 
 type PracticeDraft = {
   answer_mode: "full" | "segment";
@@ -428,6 +454,14 @@ type PracticeDraft = {
   updated_at?: string;
   context_key?: string;
   save_sequence?: number;
+};
+type LocalPracticeDraft = {
+  text: string;
+  segmentTexts: Record<string, string>;
+  answerMode: "full" | "segment";
+  providerIds: string[];
+  timerSeconds: number;
+  savedAt: number;
 };
 type PracticeState = {
   draft: PracticeDraft | null;
@@ -677,6 +711,9 @@ export function CattiApp() {
   const saveSequenceRef = useRef(0);
   const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const evaluationTaskControllerRef = useRef<AbortController | null>(null);
+  const taskMonitorControllersRef = useRef<Set<AbortController>>(new Set());
+  const restoredFiltersForUserRef = useRef("");
+  const restoredReadingForUserRef = useRef("");
   const timerRef = useRef(timer);
   const [promptEditor, setPromptEditor] = useState<Prompt | null>(null);
   const [referenceBusy, setReferenceBusy] = useState(false);
@@ -697,13 +734,27 @@ export function CattiApp() {
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
   const [reviewDetail, setReviewDetail] = useState<ReviewItem | null>(null);
   const [modelDetail, setModelDetail] = useState<ModelResult | null>(null);
+  const [taskCenterOpen, setTaskCenterOpen] = useState(false);
+  const [taskCenterReady, setTaskCenterReady] = useState(false);
+  const [taskCenterLoading, setTaskCenterLoading] = useState(false);
+  const [taskCenterTasks, setTaskCenterTasks] = useState<TaskCenterItem[]>([]);
+  const draftStore = useMemo(
+    () => createCattiDraftStore({ userId: auth?.user?.id }),
+    [auth?.user?.id],
+  );
 
   const resetUserScopedState = () => {
     evaluationTaskControllerRef.current?.abort();
     evaluationTaskControllerRef.current = null;
+    taskMonitorControllersRef.current.forEach((controller) => controller.abort());
+    taskMonitorControllersRef.current.clear();
     setView("home");
     setAdminVisited(false);
     setTranslationsSyncing(false);
+    setTaskCenterOpen(false);
+    setTaskCenterReady(false);
+    setTaskCenterLoading(false);
+    setTaskCenterTasks([]);
     setSelectedMaterialId("");
     setActiveTranslationId(null);
     setTranslation("");
@@ -736,14 +787,97 @@ export function CattiApp() {
     setAccountCenterOpen(false);
     saveSequenceRef.current = 0;
     saveQueueRef.current = Promise.resolve();
+    restoredFiltersForUserRef.current = "";
+    restoredReadingForUserRef.current = "";
+  };
+
+  const upsertTaskCenterTask = useCallback((task: TaskCenterItem) => {
+    setTaskCenterTasks((current) => {
+      const existing = current.find((item) => item.id === task.id);
+      const next = existing
+        ? current.map((item) => (item.id === task.id ? { ...item, ...task } : item))
+        : [task, ...current];
+      return next.sort((first, second) => {
+        const firstActive = ["queued", "running"].includes(first.status);
+        const secondActive = ["queued", "running"].includes(second.status);
+        if (firstActive !== secondActive) return firstActive ? -1 : 1;
+        return String(second.updated_at || second.created_at || "").localeCompare(
+          String(first.updated_at || first.created_at || ""),
+        );
+      });
+    });
+  }, []);
+
+  const refreshTaskCenter = useCallback(async () => {
+    if (!auth?.authenticated || !taskCenterReady) return;
+    setTaskCenterLoading(true);
+    try {
+      const result = await request<{ items: TaskCenterItem[] }>(
+        "/api/v1/task-center?limit=20",
+      );
+      setTaskCenterTasks(result.items ?? []);
+    } catch {
+      // The task center is supplemental: leave its last known status visible.
+    } finally {
+      setTaskCenterLoading(false);
+    }
+  }, [auth?.authenticated, taskCenterReady]);
+
+  const retryTaskCenterTask = async (task: TaskCenterItem) => {
+    const optimistic: TaskCenterItem = {
+      ...task,
+      status: "queued",
+      error: null,
+      retryable: false,
+      progress: { phase: "queued", percent: 0 },
+    };
+    upsertTaskCenterTask(optimistic);
+    try {
+      const saved = await request<TaskCenterItem>(
+        `/api/v1/task-center/${task.id}/retry`,
+        { method: "POST" },
+      );
+      upsertTaskCenterTask(saved);
+      setMessage("任务已重新排队，可继续使用其他功能。");
+    } catch (error) {
+      upsertTaskCenterTask(task);
+      setMessage(error instanceof Error ? error.message : "任务重试失败");
+    }
   };
 
   useEffect(
     () => () => {
       evaluationTaskControllerRef.current?.abort();
+      taskMonitorControllersRef.current.forEach((controller) => controller.abort());
+      taskMonitorControllersRef.current.clear();
     },
     [],
   );
+
+  useEffect(() => {
+    if (!auth?.authenticated || !taskCenterReady) return;
+    const initial = window.setTimeout(() => void refreshTaskCenter(), 0);
+    return () => window.clearTimeout(initial);
+  }, [auth?.authenticated, refreshTaskCenter, taskCenterReady]);
+
+  const hasActiveTask = taskCenterTasks.some((task) =>
+    ["queued", "running"].includes(task.status),
+  );
+
+  useEffect(() => {
+    if (!auth?.authenticated || !taskCenterReady || (!taskCenterOpen && !hasActiveTask))
+      return;
+    const handle = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshTaskCenter();
+    }, 15_000);
+    return () => window.clearInterval(handle);
+  }, [
+    auth?.authenticated,
+    hasActiveTask,
+    refreshTaskCenter,
+    taskCenterOpen,
+    taskCenterReady,
+  ]);
 
   const selectedMaterial = useMemo(
     () =>
@@ -843,6 +977,112 @@ export function CattiApp() {
       ),
     [data.materials, libraryFilter, libraryQuery],
   );
+
+  useEffect(() => {
+    const userId = auth?.user?.id;
+    if (!auth?.authenticated || !draftStore || !userId) return;
+    if (restoredFiltersForUserRef.current === userId) return;
+    restoredFiltersForUserRef.current = `${userId}:pending`;
+    const handle = window.setTimeout(() => {
+      const saved = draftStore.loadFilters("workspace");
+      if (saved) {
+        if (typeof saved.libraryFilter === "string") setLibraryFilter(saved.libraryFilter);
+        if (typeof saved.libraryQuery === "string") setLibraryQuery(saved.libraryQuery);
+        if (
+          saved.reviewScope === "due" ||
+          saved.reviewScope === "learning" ||
+          saved.reviewScope === "mastered" ||
+          saved.reviewScope === "history"
+        )
+          setReviewScope(saved.reviewScope);
+        if (typeof saved.reviewCategory === "string")
+          setReviewCategory(saved.reviewCategory);
+      }
+      restoredFiltersForUserRef.current = userId;
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [auth?.authenticated, auth?.user?.id, draftStore]);
+
+  useEffect(() => {
+    const userId = auth?.user?.id;
+    if (
+      !auth?.authenticated ||
+      !draftStore ||
+      !userId ||
+      restoredFiltersForUserRef.current !== userId
+    )
+      return;
+    draftStore.saveFilters("workspace", {
+      libraryFilter,
+      libraryQuery,
+      reviewScope,
+      reviewCategory,
+    });
+  }, [
+    auth?.authenticated,
+    auth?.user?.id,
+    draftStore,
+    libraryFilter,
+    libraryQuery,
+    reviewCategory,
+    reviewScope,
+  ]);
+
+  useEffect(() => {
+    const userId = auth?.user?.id;
+    if (
+      !auth?.authenticated ||
+      !draftStore ||
+      !userId ||
+      !data.materials.length ||
+      restoredReadingForUserRef.current === userId
+    )
+      return;
+    restoredReadingForUserRef.current = `${userId}:pending`;
+    const handle = window.setTimeout(() => {
+      const saved = draftStore.loadReadingPosition("practice");
+      if (saved?.materialId && data.materials.some((item) => item.id === saved.materialId))
+        setSelectedMaterialId(saved.materialId);
+      if (saved?.segmentId) setActiveSegmentId(saved.segmentId);
+      restoredReadingForUserRef.current = userId;
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [auth?.authenticated, auth?.user?.id, data.materials, draftStore]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !draftStore || view !== "practice" || !practiceMaterialId)
+      return;
+    const savePosition = () =>
+      draftStore.saveReadingPosition("practice", {
+        materialId: practiceMaterialId,
+        segmentId: activeSegmentId || undefined,
+        scrollTop: window.scrollY,
+      });
+    savePosition();
+    window.addEventListener("scroll", savePosition, { passive: true });
+    return () => {
+      savePosition();
+      window.removeEventListener("scroll", savePosition);
+    };
+  }, [
+    activeSegmentId,
+    auth?.authenticated,
+    draftStore,
+    practiceMaterialId,
+    view,
+  ]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !draftStore || view !== "practice") return;
+    const saved = draftStore.loadReadingPosition("practice");
+    if (saved?.materialId !== practiceMaterialId || typeof saved.scrollTop !== "number")
+      return;
+    const handle = window.requestAnimationFrame(() =>
+      window.scrollTo({ top: saved.scrollTop, behavior: "auto" }),
+    );
+    return () => window.cancelAnimationFrame(handle);
+  }, [auth?.authenticated, draftStore, practiceMaterialId, view]);
+
   const referenceWorkspaceItems = useMemo<WorkspaceReference[]>(() => {
     const confirmedResultIds = new Set(
       referenceTranslations
@@ -1361,6 +1601,7 @@ export function CattiApp() {
     resetUserScopedState();
     setAuth(status);
     await refresh(true);
+    setTaskCenterReady(true);
     setMessage(
       status.auth_mode === "supabase"
         ? "已登录云端账号，数据按账号隔离保存。"
@@ -1433,6 +1674,7 @@ export function CattiApp() {
             .slice(0, 2)
             .map((item) => item.id),
         );
+        setTaskCenterReady(true);
         setMessage("本地资料库已就绪");
       } catch (reason) {
         if (!active || attempt !== authAttemptRef.current) return;
@@ -1488,13 +1730,36 @@ export function CattiApp() {
       setLatestEvaluationRun(null);
       setAnnotationMode(false);
       setTimerRunning(false);
+      const localDraft = draftStore?.load<LocalPracticeDraft>("translation", key);
+      if (localDraft) {
+        setAnswerMode(localDraft.answerMode);
+        setTranslation(localDraft.text || "");
+        setSegmentTranslations(localDraft.segmentTexts || {});
+        setSelectedProviders(
+          localDraft.providerIds.filter((id) => verifiedProviderIds.has(id)),
+        );
+        setTimer(localDraft.timerSeconds || 60 * 60);
+        setDraftStatus("saved");
+        setDraftSavedAt(new Date(localDraft.savedAt).toISOString());
+        setMessage("已恢复此设备上的草稿，正在同步云端记录…");
+      }
       try {
         const state = await request<PracticeState>(
           `/api/materials/${materialId}/practice-state${activeTranslationId ? `?translation_id=${encodeURIComponent(activeTranslationId)}` : ""}`,
         );
         if (!active) return;
         const draft = state.draft;
-        if (draft) {
+        const freshestLocalDraft = draftStore?.load<LocalPracticeDraft>(
+          "translation",
+          key,
+        );
+        const localIsNewer = Boolean(
+          freshestLocalDraft &&
+            (!draft ||
+              freshestLocalDraft.savedAt >
+                Date.parse(draft.updated_at || "1970-01-01T00:00:00.000Z")),
+        );
+        if (draft && !localIsNewer) {
           setAnswerMode(draft.answer_mode);
           setTranslation(draft.text || "");
           setSegmentTranslations(
@@ -1514,7 +1779,7 @@ export function CattiApp() {
           setTimer(draft.timer_seconds ?? 3600);
           setDraftStatus("saved");
           setDraftSavedAt(draft.updated_at || null);
-        } else {
+        } else if (!freshestLocalDraft) {
           setTimer(60 * 60);
         }
         setLatestEvaluation(state.evaluation);
@@ -1530,7 +1795,9 @@ export function CattiApp() {
         if (state.translation) setActiveTranslationId(state.translation.id);
         setPracticeLoadedKey(key);
         setMessage(
-          state.draft || state.translation || state.evaluation
+          localIsNewer
+            ? "已恢复此设备草稿，正在同步到云端。"
+            : state.draft || state.translation || state.evaluation
             ? "练习记录已恢复。"
             : "已载入材料，可以开始翻译。",
         );
@@ -1538,6 +1805,8 @@ export function CattiApp() {
         if (!active) return;
         setPracticeLoadedKey(key);
         setDraftStatus("failed");
+        if (localDraft)
+          setMessage("已恢复此设备草稿；云端暂时不可用，网络恢复后会自动同步。");
       }
     });
     return () => {
@@ -1548,7 +1817,41 @@ export function CattiApp() {
     practiceRevisionId,
     activeTranslationId,
     auth?.authenticated,
+    draftStore,
     verifiedProviderIds,
+    view,
+  ]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !draftStore || view !== "practice" || !practiceMaterialId)
+      return;
+    const scope = `${practiceMaterialId}:${practiceRevisionId}:${activeTranslationId || "material"}`;
+    const hasLocalText =
+      Boolean(translation.trim()) ||
+      Object.values(segmentTranslations).some((text) => Boolean(text.trim()));
+    if (practiceLoadedKey !== scope && !hasLocalText) return;
+    const handle = window.setTimeout(() => {
+      draftStore.save<LocalPracticeDraft>("translation", scope, {
+        text: translation,
+        segmentTexts: segmentTranslations,
+        answerMode,
+        providerIds: selectedProviders,
+        timerSeconds: timerRef.current,
+        savedAt: Date.now(),
+      });
+    }, 180);
+    return () => window.clearTimeout(handle);
+  }, [
+    activeTranslationId,
+    answerMode,
+    auth?.authenticated,
+    draftStore,
+    practiceMaterialId,
+    practiceRevisionId,
+    practiceLoadedKey,
+    segmentTranslations,
+    selectedProviders,
+    translation,
     view,
   ]);
 
@@ -1907,10 +2210,16 @@ export function CattiApp() {
     setBusy(true);
     setMessage("正在按页面版面识别 PDF；不会覆盖当前原文版本…");
     try {
-      const result = await request<{
-        draft: ExtractionDraft;
-        blocks: ExtractionBlock[];
-      }>(`/api/materials/${material.id}/reprocess`, { method: "POST" });
+      const result = await request<
+        | { draft: ExtractionDraft; blocks: ExtractionBlock[] }
+        | QueuedTaskResponse
+      >(`/api/materials/${material.id}/reprocess`, { method: "POST" });
+      if ("queued" in result && result.queued) {
+        upsertTaskCenterTask(queuedTaskCenterItem(result.task, "pdf_reprocess"));
+        setMessage("PDF 重新识别已转入后台，可继续浏览；完成后请在任务中心查看状态。");
+        void refreshTaskCenter();
+        return;
+      }
       setCalibration({ material, ...result });
       await refresh(true);
       setMessage("已生成识别草稿。请确认正文块后再保存为新版本。");
@@ -1979,6 +2288,34 @@ export function CattiApp() {
     }
   };
 
+  const applyEvaluationResult = async (evaluation: Evaluation) => {
+    const transition = nextEvaluationState(latestEvaluation, evaluation);
+    setLatestEvaluation(transition.evaluation);
+    setLatestEvaluationRun(transition.latestRun);
+    setAnnotationMode(transition.annotationMode);
+    setPanel("models");
+    const carriedCount = evaluation.run.carried_provider_ids?.length ?? 0;
+    const failedCount = evaluation.results.filter(
+      (result) => result.status === "failed",
+    ).length;
+    if (!transition.completed) {
+      setMessage(
+        "本次评阅全部失败，旧的成功评阅仍保留；请在评阅栏查看各模型失败原因。",
+      );
+    } else if (evaluation.run.carry_status === "snapshot_changed") {
+      setMessage(
+        "评阅完成；由于译文、参考译文或提示词已经变化，旧模型结果未合并。",
+      );
+    } else if (carriedCount || failedCount) {
+      setMessage(
+        `补充评阅完成：保留 ${carriedCount} 个已有成功结果${failedCount ? `，本次仍有 ${failedCount} 个模型失败` : ""}。`,
+      );
+    } else {
+      setMessage("评阅完成：各模型结果已保留，综合报告不会掩盖分歧。");
+    }
+    await refresh(true);
+  };
+
   const evaluate = async () => {
     if (!selectedMaterial) return;
     const segmentAnswers = selectedMaterial.segments.map((segment) => ({
@@ -2025,51 +2362,47 @@ export function CattiApp() {
           base_run_id: latestEvaluation?.run.id,
         }),
       });
-      const evaluation =
-        "queued" in response && response.queued
-          ? await pollTaskResult<Evaluation>({
-              taskId: response.task.id,
-              loadTask: (taskId, signal) =>
-                request<PollableTask<Evaluation>>(`/api/v1/tasks/${taskId}`, {
-                  signal,
-                }),
-              signal: controller.signal,
-              onStatus: (task) =>
-                setMessage(
-                  task.status === "running"
-                    ? "评阅任务正在处理，模型完成后会自动显示结果…"
-                    : "评阅任务已进入队列，正在等待 worker 处理…",
-                ),
-            })
-          : response;
+      if ("queued" in response && response.queued) {
+        upsertTaskCenterTask(queuedTaskCenterItem(response.task, "evaluation"));
+        setMessage("评阅任务已转入后台，可继续编辑或浏览；完成后会自动显示结果。");
+        const monitor = new AbortController();
+        taskMonitorControllersRef.current.add(monitor);
+        void pollTaskResult<Evaluation>({
+          taskId: response.task.id,
+          loadTask: (taskId, signal) =>
+            request<PollableTask<Evaluation>>(`/api/v1/tasks/${taskId}`, {
+              signal,
+            }),
+          signal: monitor.signal,
+          onStatus: (task) => {
+            upsertTaskCenterTask({
+              id: task.id,
+              kind: "evaluation",
+              status: task.status,
+              error: task.error,
+              progress: {
+                phase: task.status === "running" ? "processing" : task.status,
+                percent: task.status === "running" ? 15 : 0,
+              },
+            });
+            void refreshTaskCenter();
+          },
+        })
+          .then((evaluation) => applyEvaluationResult(evaluation))
+          .catch(() => {
+            // The task center retains the server-side failure and its retry action.
+          })
+          .finally(() => {
+            taskMonitorControllersRef.current.delete(monitor);
+            void refreshTaskCenter();
+          });
+        return;
+      }
+      const evaluation = response;
       if (evaluationTaskControllerRef.current === controller) {
         evaluationTaskControllerRef.current = null;
       }
-      const transition = nextEvaluationState(latestEvaluation, evaluation);
-      setLatestEvaluation(transition.evaluation);
-      setLatestEvaluationRun(transition.latestRun);
-      setAnnotationMode(transition.annotationMode);
-      setPanel("models");
-      const carriedCount = evaluation.run.carried_provider_ids?.length ?? 0;
-      const failedCount = evaluation.results.filter(
-        (result) => result.status === "failed",
-      ).length;
-      if (!transition.completed) {
-        setMessage(
-          "本次评阅全部失败，旧的成功评阅仍保留；请在评阅栏查看各模型失败原因。",
-        );
-      } else if (evaluation.run.carry_status === "snapshot_changed") {
-        setMessage(
-          "评阅完成；由于译文、参考译文或提示词已经变化，旧模型结果未合并。",
-        );
-      } else if (carriedCount || failedCount) {
-        setMessage(
-          `补充评阅完成：保留 ${carriedCount} 个已有成功结果${failedCount ? `，本次仍有 ${failedCount} 个模型失败` : ""}。`,
-        );
-      } else {
-        setMessage("评阅完成：各模型结果已保留，综合报告不会掩盖分歧。");
-      }
-      await refresh(true);
+      await applyEvaluationResult(evaluation);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "评阅失败");
     } finally {
@@ -2568,6 +2901,16 @@ export function CattiApp() {
           </div>
           <div className="topbar-actions">
             <span className="status-message">{message}</span>
+            {auth?.authenticated && (
+              <TaskCenter
+                tasks={taskCenterTasks}
+                loading={taskCenterLoading}
+                open={taskCenterOpen}
+                onToggle={() => setTaskCenterOpen((value) => !value)}
+                onRefresh={() => void refreshTaskCenter()}
+                onRetry={(task) => void retryTaskCenterTask(task)}
+              />
+            )}
             <AccountMenu
               session={auth}
               avatarVersion={avatarVersion}
@@ -3661,6 +4004,7 @@ export function CattiApp() {
               </div>
               {showAddProvider && (
                 <ProviderForm
+                  draftStore={draftStore}
                   onClose={() => setShowAddProvider(false)}
                   onCreate={async (payload) => {
                     await request("/api/providers", {
@@ -3898,6 +4242,7 @@ export function CattiApp() {
           <ProviderMaintenance
             providers={data.providers}
             busy={busy}
+            draftStore={draftStore}
             onTest={testProvider}
             onUpdate={updateProvider}
             onDelete={deleteProvider}
@@ -7036,9 +7381,11 @@ function SubscriptionForm({
 }
 
 function ProviderForm({
+  draftStore,
   onClose,
   onCreate,
 }: {
+  draftStore: CattiDraftStore | null;
   onClose: () => void;
   onCreate: (payload: Record<string, string | number>) => Promise<void>;
 }) {
@@ -7059,6 +7406,55 @@ function ProviderForm({
   const [apiStyle, setApiStyle] = useState<"auto" | "responses" | "chat_completions">("auto");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const restoredModelDraftRef = useRef(false);
+  useEffect(() => {
+    if (!draftStore || restoredModelDraftRef.current) return;
+    const handle = window.setTimeout(() => {
+      const saved = draftStore.loadModelForm("new-provider");
+      if (saved) {
+        if (saved.providerType === "deepseek" || saved.providerType === "openai" || saved.providerType === "openai_compatible")
+          setProviderType(saved.providerType);
+        if (typeof saved.label === "string") setLabel(saved.label);
+        if (typeof saved.model === "string") setModel(saved.model);
+        if (typeof saved.baseUrl === "string") setBaseUrl(saved.baseUrl);
+        if (typeof saved.timeout === "string") setTimeout(saved.timeout);
+        if (saved.thinkingMode === "disabled" || saved.thinkingMode === "enabled" || saved.thinkingMode === "auto")
+          setThinkingMode(saved.thinkingMode);
+        if (saved.reasoningEffort === "standard" || saved.reasoningEffort === "low" || saved.reasoningEffort === "high" || saved.reasoningEffort === "max")
+          setReasoningEffort(saved.reasoningEffort);
+        if (saved.apiStyle === "auto" || saved.apiStyle === "responses" || saved.apiStyle === "chat_completions")
+          setApiStyle(saved.apiStyle);
+      }
+      restoredModelDraftRef.current = true;
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [draftStore]);
+  useEffect(() => {
+    if (!draftStore || !restoredModelDraftRef.current) return;
+    const handle = window.setTimeout(() => {
+      draftStore.saveModelForm("new-provider", {
+        providerType,
+        label,
+        model,
+        baseUrl,
+        timeout,
+        thinkingMode,
+        reasoningEffort,
+        apiStyle,
+      });
+    }, 180);
+    return () => window.clearTimeout(handle);
+  }, [
+    apiStyle,
+    baseUrl,
+    draftStore,
+    label,
+    model,
+    providerType,
+    reasoningEffort,
+    thinkingMode,
+    timeout,
+  ]);
   const changeProvider = (
     next: "deepseek" | "openai" | "openai_compatible",
   ) => {
@@ -7094,6 +7490,7 @@ function ProviderForm({
         reasoning_effort: reasoningEffort,
         api_style: apiStyle,
       });
+      draftStore?.clearModelForm("new-provider");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "模型配置保存失败");
     } finally {
@@ -7243,12 +7640,14 @@ function ProviderForm({
 function ProviderMaintenance({
   providers,
   busy,
+  draftStore,
   onTest,
   onUpdate,
   onDelete,
 }: {
   providers: Provider[];
   busy: boolean;
+  draftStore: CattiDraftStore | null;
   onTest: (provider: Provider) => void;
   onUpdate: (
     provider: Provider,
@@ -7276,6 +7675,7 @@ function ProviderMaintenance({
           <ProviderProfileEditor
             key={editing.id}
             provider={editing}
+            draftStore={draftStore}
             onClose={() => setEditing(null)}
             onSave={async (payload) => {
               await onUpdate(editing, payload);
@@ -7331,10 +7731,12 @@ function ProviderMaintenance({
 
 function ProviderProfileEditor({
   provider,
+  draftStore,
   onClose,
   onSave,
 }: {
   provider: Provider;
+  draftStore: CattiDraftStore | null;
   onClose: () => void;
   onSave: (payload: Record<string, string | number>) => Promise<void>;
 }) {
@@ -7353,6 +7755,57 @@ function ProviderProfileEditor({
     provider.reasoning_effort ?? "standard",
   );
   const [apiStyle, setApiStyle] = useState<"auto" | "responses" | "chat_completions">(provider.api_style ?? "auto");
+  const restoredModelDraftRef = useRef(false);
+  const modelDraftScope = `provider:${provider.id}`;
+  useEffect(() => {
+    if (!draftStore || restoredModelDraftRef.current) return;
+    const handle = window.setTimeout(() => {
+      const saved = draftStore.loadModelForm(modelDraftScope);
+      if (saved) {
+        if (saved.providerType === "deepseek" || saved.providerType === "openai" || saved.providerType === "openai_compatible")
+          setProviderType(saved.providerType);
+        if (typeof saved.label === "string") setLabel(saved.label);
+        if (typeof saved.model === "string") setModel(saved.model);
+        if (typeof saved.baseUrl === "string") setBaseUrl(saved.baseUrl);
+        if (typeof saved.timeout === "string") setTimeout(saved.timeout);
+        if (saved.thinkingMode === "disabled" || saved.thinkingMode === "enabled" || saved.thinkingMode === "auto")
+          setThinkingMode(saved.thinkingMode);
+        if (saved.reasoningEffort === "standard" || saved.reasoningEffort === "low" || saved.reasoningEffort === "high" || saved.reasoningEffort === "max")
+          setReasoningEffort(saved.reasoningEffort);
+        if (saved.apiStyle === "auto" || saved.apiStyle === "responses" || saved.apiStyle === "chat_completions")
+          setApiStyle(saved.apiStyle);
+      }
+      restoredModelDraftRef.current = true;
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [draftStore, modelDraftScope]);
+  useEffect(() => {
+    if (!draftStore || !restoredModelDraftRef.current) return;
+    const handle = window.setTimeout(() => {
+      draftStore.saveModelForm(modelDraftScope, {
+        providerType,
+        label,
+        model,
+        baseUrl,
+        timeout,
+        thinkingMode,
+        reasoningEffort,
+        apiStyle,
+      });
+    }, 180);
+    return () => window.clearTimeout(handle);
+  }, [
+    apiStyle,
+    baseUrl,
+    draftStore,
+    label,
+    model,
+    modelDraftScope,
+    providerType,
+    reasoningEffort,
+    thinkingMode,
+    timeout,
+  ]);
   const recommended =
     providerType === "deepseek"
       ? { base: "https://api.deepseek.com", model: "deepseek-v4-flash" }
@@ -7372,6 +7825,7 @@ function ProviderProfileEditor({
       reasoning_effort: reasoningEffort,
       api_style: apiStyle,
     });
+    draftStore?.clearModelForm(modelDraftScope);
   };
   return (
     <form

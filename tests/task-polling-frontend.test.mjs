@@ -121,21 +121,22 @@ test("task polling timeout also interrupts a stalled status request", async () =
   );
 });
 
-test("evaluation submission supports synchronous and queued worker responses", async () => {
+test("evaluation submission moves queued worker work into the background task center", async () => {
   const app = await readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8");
 
   assert.match(app, /Evaluation\s*\|\s*QueuedTaskResponse/);
   assert.match(app, /pollTaskResult<Evaluation>/);
   assert.match(app, /`\/api\/v1\/tasks\/\$\{taskId\}`/);
-  assert.match(app, /评阅任务已进入队列/);
+  assert.match(app, /评阅任务已转入后台/);
+  assert.match(app, /upsertTaskCenterTask\(queuedTaskCenterItem\(response\.task, "evaluation"\)\)/);
   assert.match(app, /evaluationTaskControllerRef\.current\?\.abort\(\)/);
 });
 
-test("evaluation polling is aborted only when the application unmounts", async () => {
+test("evaluation background polling is cleaned up when the application unmounts", async () => {
   const app = await readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8");
 
   assert.match(
     app,
-    /useEffect\(\s*\(\) => \(\) => \{\s*evaluationTaskControllerRef\.current\?\.abort\(\);\s*\},\s*\[\],\s*\);/,
+    /evaluationTaskControllerRef\.current\?\.abort\(\);\s*taskMonitorControllersRef\.current\.forEach/,
   );
 });

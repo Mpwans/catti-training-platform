@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "./catti-api";
 
 type PublicReference = {
@@ -24,30 +24,168 @@ type PublicMaterial = {
   references?: PublicReference[];
 };
 
+const PUBLIC_LIST_CACHE_KEY = "catti:public-library:list:v1";
+const PUBLIC_DETAIL_CACHE_PREFIX = "catti:public-library:detail:v1:";
+const PUBLIC_REVALIDATE_INTERVAL_MS = 45_000;
+
+function isPublicMaterial(value: unknown): value is PublicMaterial {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      typeof (value as PublicMaterial).id === "string" &&
+      typeof (value as PublicMaterial).title === "string",
+  );
+}
+
+function readPublicCache<T>(key: string, isValid: (value: unknown) => value is T): T | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const value: unknown = JSON.parse(raw);
+    return isValid(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePublicCache(key: string, value: unknown) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Private mode and full storage should never interrupt the public library.
+  }
+}
+
+function readPublicMaterialList(): PublicMaterial[] | null {
+  return readPublicCache(PUBLIC_LIST_CACHE_KEY, (value): value is PublicMaterial[] =>
+    Array.isArray(value) && value.every(isPublicMaterial),
+  );
+}
+
+function readPublicMaterialDetail(materialId: string): PublicMaterial | null {
+  return readPublicCache(
+    `${PUBLIC_DETAIL_CACHE_PREFIX}${materialId}`,
+    isPublicMaterial,
+  );
+}
+
+function isAbortError(reason: unknown) {
+  return reason instanceof Error && reason.name === "AbortError";
+}
+
 export function PublicLibrary({ onBack }: { onBack: () => void }) {
-  const [items, setItems] = useState<PublicMaterial[]>([]);
+  const [cachedItems] = useState<PublicMaterial[] | null>(() => readPublicMaterialList());
+  const [items, setItems] = useState<PublicMaterial[]>(() => cachedItems ?? []);
   const [selected, setSelected] = useState<PublicMaterial | null>(null);
   const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [hasListData, setHasListData] = useState(() => cachedItems !== null);
+  const [loading, setLoading] = useState(() => cachedItems === null);
   const [error, setError] = useState("");
+  const listRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const selectedRef = useRef<PublicMaterial | null>(null);
 
   useEffect(() => {
-    let active = true;
-    request<{ items: PublicMaterial[] }>("/api/v1/public/materials")
-      .then((result) => {
-        if (active) setItems(result.items ?? []);
-      })
-      .catch((reason) => {
-        if (active)
-          setError(reason instanceof Error ? reason.message : "公共资料加载失败");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+    selectedRef.current = selected;
+  }, [selected]);
+
+  const refreshList = useCallback(async () => {
+    const requestId = ++listRequestRef.current;
+    listAbortRef.current?.abort();
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+    setLoading(true);
+    try {
+      const result = await request<{ items: PublicMaterial[] }>(
+        "/api/v1/public/materials",
+        { signal: controller.signal },
+      );
+      if (requestId !== listRequestRef.current || controller.signal.aborted) return;
+      const nextItems = result.items ?? [];
+      setItems(nextItems);
+      setHasListData(true);
+      writePublicCache(PUBLIC_LIST_CACHE_KEY, nextItems);
+      setError("");
+    } catch (reason) {
+      if (requestId !== listRequestRef.current || isAbortError(reason)) return;
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "公共资料刷新失败，正在显示可用的缓存内容。",
+      );
+    } finally {
+      if (requestId === listRequestRef.current) setLoading(false);
+    }
   }, []);
+
+  const refreshMaterial = useCallback(
+    async (materialId: string, fallback?: PublicMaterial) => {
+      const cached = readPublicMaterialDetail(materialId);
+      if (fallback || cached) setSelected(cached ?? fallback ?? null);
+
+      const requestId = ++detailRequestRef.current;
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      try {
+        const next = await request<PublicMaterial>(
+          `/api/v1/public/materials/${materialId}`,
+          { signal: controller.signal },
+        );
+        if (requestId !== detailRequestRef.current || controller.signal.aborted) return;
+        setSelected(next);
+        writePublicCache(`${PUBLIC_DETAIL_CACHE_PREFIX}${materialId}`, next);
+        setError("");
+      } catch (reason) {
+        if (requestId !== detailRequestRef.current || isAbortError(reason)) return;
+        setError(
+          reason instanceof Error
+            ? reason.message
+            : "材料详情刷新失败，正在显示可用的缓存内容。",
+        );
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const initialRefresh = window.setTimeout(() => void refreshList(), 0);
+    return () => {
+      window.clearTimeout(initialRefresh);
+      listRequestRef.current += 1;
+      detailRequestRef.current += 1;
+      listAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+    };
+  }, [refreshList]);
+
+  useEffect(() => {
+    const revalidateVisibleContent = () => {
+      if (document.visibilityState === "hidden") return;
+      const material = selectedRef.current;
+      if (material) {
+        void refreshMaterial(material.id);
+      } else {
+        void refreshList();
+      }
+    };
+    const handleVisibilityChange = () => revalidateVisibleContent();
+    window.addEventListener("focus", revalidateVisibleContent);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    const interval = window.setInterval(
+      revalidateVisibleContent,
+      PUBLIC_REVALIDATE_INTERVAL_MS,
+    );
+    return () => {
+      window.removeEventListener("focus", revalidateVisibleContent);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.clearInterval(interval);
+    };
+  }, [refreshList, refreshMaterial]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -59,15 +197,16 @@ export function PublicLibrary({ onBack }: { onBack: () => void }) {
     );
   }, [items, query]);
 
-  const openMaterial = async (material: PublicMaterial) => {
+  const openMaterial = (material: PublicMaterial) => {
     setError("");
-    try {
-      setSelected(
-        await request<PublicMaterial>(`/api/v1/public/materials/${material.id}`),
-      );
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "材料详情加载失败");
-    }
+    void refreshMaterial(material.id, material);
+  };
+
+  const returnToList = () => {
+    detailRequestRef.current += 1;
+    detailAbortRef.current?.abort();
+    setSelected(null);
+    void refreshList();
   };
 
   if (selected) {
@@ -77,13 +216,14 @@ export function PublicLibrary({ onBack }: { onBack: () => void }) {
     return (
       <main className="public-library-shell">
         <header className="public-library-header">
-          <button className="text-button" type="button" onClick={() => setSelected(null)}>
+          <button className="text-button" type="button" onClick={returnToList}>
             返回列表
           </button>
           <button className="secondary-button" type="button" onClick={onBack}>
             返回登录
           </button>
         </header>
+        {error && <p className="auth-error" role="alert">{error}</p>}
         <article className="public-material-detail">
           <div className="public-material-title">
             <div>
@@ -134,12 +274,12 @@ export function PublicLibrary({ onBack }: { onBack: () => void }) {
         <span>{filtered.length} 篇材料</span>
       </div>
       {error && <p className="auth-error" role="alert">{error}</p>}
-      {loading ? (
+      {loading && !hasListData ? (
         <p className="public-library-empty" role="status">正在加载公共资料…</p>
       ) : (
         <section className="public-material-list">
           {filtered.map((material) => (
-            <button type="button" key={material.id} onClick={() => void openMaterial(material)}>
+            <button type="button" key={material.id} onClick={() => openMaterial(material)}>
               <span>{material.language_pair === "zh-ja" ? "中译日" : "日译中"}</span>
               <b>{material.title}</b>
               <small>{material.topic || "未分类"} · {material.difficulty || "未标难度"}</small>
