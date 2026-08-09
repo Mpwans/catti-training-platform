@@ -177,6 +177,245 @@ def test_ai_text_import_preview_returns_editable_suggestions(monkeypatch):
     assert preview["warnings"][0].startswith("AI 仅提供双语段落配对建议")
 
 
+def _evaluation_json_payload():
+    return {
+        "total_score": 84,
+        "dimensions": {
+            "accuracy": 84,
+            "completeness": 85,
+            "expression": 83,
+            "style": 84,
+            "terminology": 82,
+        },
+        "issues": [],
+        "strengths": ["表达清晰"],
+        "summary": "评阅完成",
+    }
+
+
+def test_gpt5_compatible_chat_request_omits_temperature_and_includes_json(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    requests = []
+
+    class FakeResponse:
+        is_error = False
+        status_code = 200
+        reason_phrase = "OK"
+        text = ""
+
+        @staticmethod
+        def json():
+            return {
+                "choices": [
+                    {
+                        "message": {"content": json.dumps(_evaluation_json_payload())},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, url, *, headers, json):
+            requests.append({"url": url, "headers": headers, "payload": json})
+            return FakeResponse()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", FakeAsyncClient)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "gpt-5-codex",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    result = asyncio.run(
+        app_module.raw_chat_completion(
+            provider,
+            "relay-key",
+            [
+                {"role": "system", "content": "只输出 JSON。"},
+                {"role": "user", "content": "请评阅这篇译文。"},
+            ],
+            json_mode=True,
+        )
+    )
+
+    assert json.loads(result)["total_score"] == 84
+    assert len(requests) == 1
+    payload = requests[0]["payload"]
+    assert "temperature" not in payload
+    assert payload["max_completion_tokens"] == 3000
+    assert "max_tokens" not in payload
+    assert payload["response_format"] == {"type": "json_object"}
+    assert "json" in payload["messages"][-1]["content"]
+
+
+def test_portable_json_completion_falls_back_when_relay_rejects_response_format(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **kwargs):
+        attempts.append({"provider": provider.copy(), "json_mode": kwargs["json_mode"]})
+        if kwargs["json_mode"]:
+            raise ValueError("HTTP 400：response_format is not supported")
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "relay-model",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert [attempt["json_mode"] for attempt in attempts] == [True, False]
+
+
+def test_portable_json_completion_retries_without_temperature_for_generic_relay(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **kwargs):
+        attempts.append({"provider": provider.copy(), "json_mode": kwargs["json_mode"]})
+        if not provider.get("_omit_temperature"):
+            raise ValueError("temperature=0.2 is unsupported; only temperature=1 is supported")
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "relay-gpt-alias",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert len(attempts) == 2
+    assert attempts[0]["provider"].get("_omit_temperature") is None
+    assert attempts[1]["provider"]["_omit_temperature"] is True
+
+
+def test_portable_text_completion_lets_connection_test_adapt_temperature(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **_kwargs):
+        attempts.append(provider.copy())
+        if not provider.get("_omit_temperature"):
+            raise ValueError("temperature is unsupported by this gateway")
+        return "OK"
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "relay-gpt-alias",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    result = asyncio.run(
+        app_module.portable_text_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "只回复 OK"}],
+        )
+    )
+
+    assert result == "OK"
+    assert len(attempts) == 2
+    assert attempts[1]["_omit_temperature"] is True
+
+
+def test_portable_json_completion_falls_back_from_responses_to_chat_completions(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **_kwargs):
+        attempts.append(app_module.resolved_provider_api_style(provider))
+        if app_module.resolved_provider_api_style(provider) == "responses":
+            raise ValueError("Responses API HTTP 404：endpoint not found")
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai",
+        "model": "gpt-relay-alias",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "responses",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert attempts == ["responses", "chat_completions"]
+
+
+def test_cloud_inline_task_mode_uses_embedded_durable_worker():
+    app_module = importlib.import_module("backend.app")
+
+    assert app_module.resolved_task_mode(
+        "inline",
+        database_url="postgresql://example.test/catti",
+        enable_embedded_worker=True,
+    ) == "embedded"
+    assert app_module.resolved_task_mode(
+        "inline",
+        database_url="postgresql://example.test/catti",
+        enable_embedded_worker=False,
+    ) == "inline"
+    assert app_module.resolved_task_mode(
+        "worker",
+        database_url="postgresql://example.test/catti",
+        enable_embedded_worker=True,
+    ) == "worker"
+
+
 def test_language_direction_inference_only_reclassifies_clear_chinese_text():
     app_module = importlib.import_module("backend.app")
     assert app_module.infer_language_pair("数字技术正在改变人们的学习方式，使用者需要保持判断力。") == "zh-ja"

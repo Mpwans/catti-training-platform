@@ -8002,7 +8002,14 @@ function ProviderForm({
           }
         />
       </label>
-      <label>调用接口<select value={apiStyle} onChange={(event) => setApiStyle(event.target.value as "auto" | "responses" | "chat_completions")}><option value="auto">自动（按服务商）</option><option value="responses">Responses API</option><option value="chat_completions">Chat Completions</option></select></label>
+      <label>调用接口<select value={apiStyle} onChange={(event) => setApiStyle(event.target.value as "auto" | "responses" | "chat_completions")}><option value="auto">自动（OpenAI 官方用 Responses，第三方用 Chat Completions）</option><option value="responses">Responses API</option><option value="chat_completions">Chat Completions</option></select></label>
+      {providerType === "openai_compatible" && (
+        <p className="form-note">
+          大多数 GPT 中转请选择或保留 Chat Completions，Base URL 填到版本根路径（通常以
+          <code>/v1</code> 结尾），不要填完整的 <code>/chat/completions</code>。GPT-5
+          会自动使用兼容参数；若中转只支持 Responses，再手动切换即可。
+        </p>
+      )}
       <div className="form-two">
         <label>
           思考模式
@@ -8328,7 +8335,13 @@ function ProviderProfileEditor({
           使用 DeepSeek 官方推荐配置
         </button>
       )}
-      <label>调用接口<select value={apiStyle} onChange={(event) => setApiStyle(event.target.value as "auto" | "responses" | "chat_completions")}><option value="auto">自动（OpenAI 官方使用 Responses）</option><option value="responses">Responses API</option><option value="chat_completions">Chat Completions</option></select></label>
+      <label>调用接口<select value={apiStyle} onChange={(event) => setApiStyle(event.target.value as "auto" | "responses" | "chat_completions")}><option value="auto">自动（OpenAI 官方用 Responses，第三方用 Chat Completions）</option><option value="responses">Responses API</option><option value="chat_completions">Chat Completions</option></select></label>
+      {providerType === "openai_compatible" && (
+        <p className="form-note">
+          多数 GPT 中转使用 Chat Completions；Base URL 应填写版本根路径而不是完整接口地址。
+          GPT-5 的兼容参数和 JSON 回退由后端自动处理。
+        </p>
+      )}
       <div className="form-two">
         <label>
           思考模式

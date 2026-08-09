@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import csv
-from contextlib import asynccontextmanager, contextmanager
+import logging
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 import hashlib
 import io
@@ -34,10 +35,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
-from instructor import Mode, from_litellm
 import keyring
 from keyring.errors import KeyringError
-from litellm import acompletion
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from argon2 import PasswordHasher
@@ -152,6 +151,7 @@ sqlite3.register_adapter(OwnerBinding, lambda _: CURRENT_OWNER_ID.get() or "")
 PASSWORDS = PasswordHasher()
 KEYRING_SERVICE = "CATTI-JA-ZH-Study"
 RATE_LIMITER = InMemoryRateLimiter()
+LOGGER = logging.getLogger(__name__)
 
 
 def now() -> str:
@@ -171,10 +171,49 @@ def processing_identifier(prefix: str, *parts: str) -> str:
     return f"{prefix}_{digest}"
 
 
+BACKGROUND_TASK_MODES = frozenset({"worker", "embedded"})
+
+
+def embedded_worker_enabled() -> bool:
+    return os.getenv("CATTI_EMBEDDED_WORKER", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def resolved_task_mode(
+    configured_mode: str | None,
+    *,
+    database_url: str | None,
+    enable_embedded_worker: bool,
+) -> str:
+    """Resolve cloud task execution without requiring a second web service.
+
+    A dedicated worker remains the preferred deployment shape.  Render's free
+    web service, however, is often intentionally configured as ``inline``
+    because there is no second process.  In that cloud-only case we promote it
+    to the durable queue plus an in-process worker so long model calls do not
+    remain attached to a Cloudflare request.
+    """
+
+    mode = (configured_mode or ("worker" if database_url else "inline")).strip().lower()
+    if mode == "inline" and database_url and enable_embedded_worker:
+        return "embedded"
+    return mode
+
+
 def task_mode() -> str:
-    return os.getenv(
-        "CATTI_TASK_MODE", "worker" if SETTINGS.database_url else "inline"
-    ).strip().lower()
+    return resolved_task_mode(
+        os.getenv("CATTI_TASK_MODE"),
+        database_url=SETTINGS.database_url,
+        enable_embedded_worker=embedded_worker_enabled(),
+    )
+
+
+def uses_background_task_queue() -> bool:
+    return task_mode() in BACKGROUND_TASK_MODES
 
 
 # These handlers are deterministic for a processing task id: retrying one can
@@ -1562,7 +1601,65 @@ class EvaluationOutput(BaseModel):
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize()
-    yield
+    stop_event: asyncio.Event | None = None
+    worker_task: asyncio.Task[None] | None = None
+    if task_mode() == "embedded":
+        stop_event = asyncio.Event()
+        worker_task = asyncio.create_task(
+            run_embedded_task_worker(stop_event),
+            name="catti-embedded-task-worker",
+        )
+        LOGGER.info("Started embedded durable task worker")
+    try:
+        yield
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        if worker_task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(worker_task), timeout=3)
+            except asyncio.TimeoutError:
+                worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
+
+
+async def run_embedded_task_worker(stop_event: asyncio.Event) -> None:
+    """Run the durable queue in a cloud web process when no worker exists.
+
+    ``backend.worker`` owns task leasing and heartbeats.  It creates its own
+    event loop for handlers, so run it in a thread instead of nesting an event
+    loop inside FastAPI's lifespan loop.  Multiple web instances are safe: the
+    database lease still allows exactly one instance to process each task.
+    """
+
+    from backend import worker
+
+    worker_id = f"embedded-{socket.gethostname()}-{os.getpid()}"
+    poll_seconds = max(0.2, float(os.getenv("CATTI_WORKER_POLL_SECONDS", "1.5")))
+    lease_seconds, heartbeat_seconds = worker.worker_timing_from_env()
+    while not stop_event.is_set():
+        try:
+            processed = await asyncio.to_thread(
+                worker.run_once,
+                worker_id,
+                lease_seconds=lease_seconds,
+                heartbeat_interval_seconds=heartbeat_seconds,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A temporary database outage must not take down the API process;
+            # the queued task remains durable and will be retried after polling.
+            LOGGER.exception("Embedded task worker iteration failed")
+            processed = False
+        if processed:
+            await asyncio.sleep(0)
+            continue
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
+        except asyncio.TimeoutError:
+            pass
 
 
 app = FastAPI(
@@ -5657,7 +5754,7 @@ def reprocess_material(material_id: str) -> dict[str, Any]:
         ),
     )
     connection.commit()
-    if task_mode() == "worker":
+    if uses_background_task_queue():
         task = row(connection, "SELECT * FROM processing_tasks WHERE id = ?", (task_id,))
         connection.close()
         return {"queued": True, "task": task}
@@ -6159,6 +6256,16 @@ def readable_model_error(error: Exception, timeout_seconds: int | None = None) -
     if isinstance(error, json.JSONDecodeError):
         return f"模型返回的内容不是有效 JSON（第 {error.lineno} 行第 {error.colno} 列）"
     message = str(error).strip()
+    normalized = message.lower()
+    if "temperature" in normalized and any(
+        marker in normalized
+        for marker in ("unsupported", "doesn't support", "does not support", "only temperature")
+    ):
+        return "模型服务不接受 temperature 参数；请重试，或在模型设置中使用 Chat Completions 接口"
+    if "must contain the word 'json'" in normalized or 'must contain the word "json"' in normalized:
+        return "中转服务要求提示词显式包含 json；请重试，若仍失败请在模型设置中使用 Chat Completions 接口"
+    if "response_format" in normalized or "json_object" in normalized or "text.format" in normalized:
+        return "模型服务不支持当前结构化输出参数；系统会改用兼容 JSON 请求"
     return message[:700] if message else error.__class__.__name__
 
 
@@ -6172,7 +6279,12 @@ def build_review_body(language_pair: str, prompt: str, source: str, target: str,
         source_label, target_label = "中文原文", "日语考生译文"
     else:
         source_label, target_label = "日文原文", "中文考生译文"
-    return f"{prompt}\n\n【不可省略的定位字段约束】\n{REVIEW_OUTPUT_CONTRACT}\n\n【{source_label}】\n{source}\n\n【{target_label}】\n{target}\n\n【参考译文】\n{reference or '未提供'}"
+    return (
+        f"{prompt}\n\n【不可省略的定位字段约束】\n{REVIEW_OUTPUT_CONTRACT}"
+        "\n\n【输出格式】只返回一个完整、合法的 json 对象；不要输出 Markdown、解释或思考过程。"
+        f"\n\n【{source_label}】\n{source}\n\n【{target_label}】\n{target}"
+        f"\n\n【参考译文】\n{reference or '未提供'}"
+    )
 
 
 def build_reference_body(language_pair: str, prompt: str, source: str, user_translation: str) -> str:
@@ -6182,60 +6294,192 @@ def build_reference_body(language_pair: str, prompt: str, source: str, user_tran
     return f"{prompt}\n\n【{source_label}】\n{source}{context}"
 
 
-async def raw_chat_completion(provider: dict[str, Any], api_key: str, messages: list[dict[str, str]], max_tokens: int = 3000, json_mode: bool = False) -> str:
-    base_url = provider_base_url(provider)
-    if not base_url:
-        raise ValueError("该模型未配置 Base URL")
-    thinking_mode = provider.get("thinking_mode") or "disabled"
-    reasoning_effort = provider.get("reasoning_effort") or "standard"
-    api_style = provider.get("api_style") or "auto"
+GPT5_MODEL_PATTERN = re.compile(r"(?<![a-z0-9])gpt[-_]?5(?:[._-]|$)", re.IGNORECASE)
+
+
+def is_gpt5_family(provider: dict[str, Any]) -> bool:
+    """Recognize public GPT-5 aliases without coupling to one relay vendor."""
+
+    return bool(GPT5_MODEL_PATTERN.search(str(provider.get("model") or "")))
+
+
+def resolved_provider_api_style(provider: dict[str, Any]) -> str:
+    api_style = str(provider.get("api_style") or "auto").strip().lower()
+    if api_style not in {"auto", "responses", "chat_completions"}:
+        api_style = "auto"
     if api_style == "auto":
-        api_style = "responses" if provider.get("provider_type") == "openai" else "chat_completions"
-    if api_style == "responses":
-        instructions = "\n\n".join(item["content"] for item in messages if item.get("role") == "system")
-        input_messages = [{"role": item.get("role", "user"), "content": item.get("content", "")} for item in messages if item.get("role") != "system"]
-        response_payload: dict[str, Any] = {"model": provider["model"], "input": input_messages, "max_output_tokens": max_tokens, "store": False}
-        if instructions:
-            response_payload["instructions"] = instructions
-        if reasoning_effort != "standard":
-            response_payload["reasoning"] = {"effort": reasoning_effort}
-        if json_mode:
-            response_payload["text"] = {"format": {"type": "json_object"}}
-        async with httpx.AsyncClient(timeout=provider["timeout_seconds"]) as client:
-            response = await client.post(f"{base_url}/responses", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=response_payload)
-            if response.is_error:
-                detail = response.text[:1200].strip()
-                raise ValueError(f"Responses API HTTP {response.status_code}：{detail or response.reason_phrase}")
-            result = response.json()
-        content = result.get("output_text")
-        if not content:
-            content = "".join(
-                str(part.get("text", ""))
-                for item in result.get("output", []) if isinstance(item, dict) and item.get("type") == "message"
-                for part in item.get("content", []) if isinstance(part, dict) and part.get("type") == "output_text"
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError(f"Responses API 未返回可用文本（status={result.get('status', 'unknown')}）")
-        return content
-    payload: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens}
+        return "responses" if provider.get("provider_type") == "openai" else "chat_completions"
+    return api_style
+
+
+def messages_with_json_instruction(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Put a lowercase ``json`` instruction in user content for strict relays.
+
+    Several OpenAI-compatible gateways validate this before they inspect a
+    system message or ``response_format``.  Keeping it in the final user
+    message works for both Chat Completions and Responses without changing the
+    model's actual review task.
+    """
+
+    prepared = [
+        {"role": str(item.get("role") or "user"), "content": str(item.get("content") or "")}
+        for item in messages
+    ]
+    for item in reversed(prepared):
+        if item["role"] == "user":
+            if "json" not in item["content"].lower():
+                item["content"] += (
+                    "\n\nReturn exactly one valid json object. "
+                    "Do not add Markdown, prose, or reasoning outside that json object."
+                )
+            return prepared
+    prepared.append(
+        {
+            "role": "user",
+            "content": "Return exactly one valid json object and no surrounding prose.",
+        }
+    )
+    return prepared
+
+
+def should_send_temperature(provider: dict[str, Any]) -> bool:
+    if provider.get("_omit_temperature") or is_gpt5_family(provider):
+        return False
+    return True
+
+
+def should_send_reasoning_effort(provider: dict[str, Any]) -> bool:
+    return (
+        not provider.get("_omit_reasoning_effort")
+        and provider.get("reasoning_effort") not in {None, "", "standard"}
+    )
+
+
+def chat_completion_payload(
+    provider: dict[str, Any],
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int,
+    json_mode: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"model": provider["model"], "messages": messages}
+    if is_gpt5_family(provider) and not provider.get("_use_legacy_max_tokens"):
+        # GPT-5-compatible endpoints commonly reject the legacy budget field.
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["max_tokens"] = max_tokens
+
+    thinking_mode = provider.get("thinking_mode") or "disabled"
     if provider.get("provider_type") == "deepseek":
         # DeepSeek V4 exposes this as OpenAI-compatible `thinking` plus an
         # optional `reasoning_effort`. Keep disabled as the default because a
         # structured review must have room for a final JSON response.
         if thinking_mode != "auto":
             payload["thinking"] = {"type": thinking_mode}
-        if thinking_mode == "enabled" and reasoning_effort != "standard":
-            payload["reasoning_effort"] = reasoning_effort
-        if thinking_mode != "enabled":
+        if thinking_mode == "enabled" and should_send_reasoning_effort(provider):
+            payload["reasoning_effort"] = provider["reasoning_effort"]
+        if thinking_mode != "enabled" and should_send_temperature(provider):
             payload["temperature"] = 0.2
     else:
-        payload["temperature"] = 0.2
-        if reasoning_effort != "standard":
-            payload["reasoning_effort"] = reasoning_effort
+        if should_send_temperature(provider):
+            payload["temperature"] = 0.2
+        if should_send_reasoning_effort(provider):
+            payload["reasoning_effort"] = provider["reasoning_effort"]
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    async with httpx.AsyncClient(timeout=provider["timeout_seconds"]) as client:
-        response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=payload)
+    return payload
+
+
+def responses_completion_payload(
+    provider: dict[str, Any],
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int,
+    json_mode: bool,
+) -> dict[str, Any]:
+    instructions = "\n\n".join(
+        item["content"] for item in messages if item.get("role") == "system"
+    )
+    input_messages = [
+        {"role": item.get("role", "user"), "content": item.get("content", "")}
+        for item in messages
+        if item.get("role") != "system"
+    ]
+    payload: dict[str, Any] = {
+        "model": provider["model"],
+        "input": input_messages,
+        "max_output_tokens": max_tokens,
+        "store": False,
+    }
+    if instructions:
+        payload["instructions"] = instructions
+    if should_send_reasoning_effort(provider):
+        payload["reasoning"] = {"effort": provider["reasoning_effort"]}
+    if json_mode:
+        payload["text"] = {"format": {"type": "json_object"}}
+    return payload
+
+
+async def raw_chat_completion(
+    provider: dict[str, Any],
+    api_key: str,
+    messages: list[dict[str, str]],
+    max_tokens: int = 3000,
+    json_mode: bool = False,
+) -> str:
+    base_url = provider_base_url(provider)
+    if not base_url:
+        raise ValueError("该模型未配置 Base URL")
+    active_messages = messages_with_json_instruction(messages) if json_mode else messages
+    api_style = resolved_provider_api_style(provider)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    timeout_seconds = provider["timeout_seconds"]
+    if api_style == "responses":
+        response_payload = responses_completion_payload(
+            provider,
+            active_messages,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            response = await client.post(
+                f"{base_url}/responses",
+                headers=headers,
+                json=response_payload,
+            )
+            if response.is_error:
+                detail = response.text[:1200].strip()
+                raise ValueError(
+                    f"Responses API HTTP {response.status_code}：{detail or response.reason_phrase}"
+                )
+            result = response.json()
+        content = result.get("output_text")
+        if not content:
+            content = "".join(
+                str(part.get("text", ""))
+                for item in result.get("output", [])
+                if isinstance(item, dict) and item.get("type") == "message"
+                for part in item.get("content", [])
+                if isinstance(part, dict) and part.get("type") == "output_text"
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(
+                f"Responses API 未返回可用文本（status={result.get('status', 'unknown')}）"
+            )
+        return content
+
+    payload = chat_completion_payload(
+        provider,
+        active_messages,
+        max_tokens=max_tokens,
+        json_mode=json_mode,
+    )
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        response = await client.post(
+            f"{base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
         if response.is_error:
             detail = response.text[:1200].strip()
             raise ValueError(f"HTTP {response.status_code}：{detail or response.reason_phrase}")
@@ -6244,11 +6488,209 @@ async def raw_chat_completion(provider: dict[str, Any], api_key: str, messages: 
         message = choice.get("message") or {}
         content = message.get("content")
         if isinstance(content, list):
-            content = "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content)
+            content = "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
     if not isinstance(content, str) or not content.strip():
         finish_reason = choice.get("finish_reason", "unknown")
-        raise ValueError(f"模型未返回可用文本（finish_reason={finish_reason}，响应包含字段：{', '.join(message.keys()) or '无'}）")
+        raise ValueError(
+            "模型未返回可用文本"
+            f"（finish_reason={finish_reason}，响应包含字段：{', '.join(message.keys()) or '无'}）"
+        )
     return content
+
+
+def is_parameter_error(error: Exception, parameter: str) -> bool:
+    message = str(error).lower()
+    return parameter.lower() in message and any(
+        marker in message
+        for marker in (
+            "unsupported",
+            "not support",
+            "doesn't support",
+            "does not support",
+            "not allowed",
+            "only ",
+            "invalid",
+            "unknown parameter",
+        )
+    )
+
+
+def is_structured_output_compatibility_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return any(
+        marker in message
+        for marker in (
+            "response_format",
+            "json_object",
+            "text.format",
+            "structured output",
+            "structured-output",
+            "json mode",
+            "must contain the word 'json'",
+            'must contain the word "json"',
+        )
+    )
+
+
+def is_responses_endpoint_compatibility_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return (
+        "responses api http 404" in message
+        or "responses api http 405" in message
+        or ("/responses" in message and "not found" in message)
+    )
+
+
+def is_model_json_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return "json" in message and (
+        "无法解析" in message or "没有 json" in message or "顶层必须是对象" in message
+    )
+
+
+async def portable_json_completion(
+    provider: dict[str, Any],
+    api_key: str,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 8192,
+    normalizer: Callable[[dict[str, Any]], dict[str, Any]] = normalize_result,
+) -> dict[str, Any]:
+    """Request a review JSON object across official APIs and compatible relays.
+
+    The fallback sequence only removes an API feature after the gateway rejects
+    that feature.  It avoids SDK-injected parameters (notably temperature for
+    GPT-5), while preserving JSON instructions when a relay lacks structured
+    output support altogether.
+    """
+
+    active_provider = dict(provider)
+    active_messages = messages_with_json_instruction(messages)
+    use_json_mode = True
+    seen_attempts: set[tuple[str, bool, bool, bool, bool]] = set()
+    last_error: Exception | None = None
+
+    for _ in range(7):
+        signature = (
+            resolved_provider_api_style(active_provider),
+            use_json_mode,
+            bool(active_provider.get("_omit_temperature")),
+            bool(active_provider.get("_omit_reasoning_effort")),
+            bool(active_provider.get("_use_legacy_max_tokens")),
+        )
+        if signature in seen_attempts:
+            break
+        seen_attempts.add(signature)
+        try:
+            message = await raw_chat_completion(
+                active_provider,
+                api_key,
+                active_messages,
+                max_tokens=max_tokens,
+                json_mode=use_json_mode,
+            )
+            return normalizer(parse_model_json(message))
+        except Exception as error:
+            last_error = error
+            if is_parameter_error(error, "temperature") and not active_provider.get(
+                "_omit_temperature"
+            ):
+                active_provider["_omit_temperature"] = True
+                continue
+            if is_parameter_error(error, "reasoning_effort") and not active_provider.get(
+                "_omit_reasoning_effort"
+            ):
+                active_provider["_omit_reasoning_effort"] = True
+                continue
+            if (
+                is_parameter_error(error, "max_completion_tokens")
+                and is_gpt5_family(active_provider)
+                and not active_provider.get("_use_legacy_max_tokens")
+            ):
+                active_provider["_use_legacy_max_tokens"] = True
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_responses_endpoint_compatibility_error(error)
+            ):
+                active_provider["api_style"] = "chat_completions"
+                continue
+            if is_reasoning_exhaustion(error) and active_provider.get(
+                "thinking_mode"
+            ) != "disabled":
+                active_provider["thinking_mode"] = "disabled"
+                active_provider["reasoning_effort"] = "standard"
+                continue
+            if use_json_mode and (
+                is_structured_output_compatibility_error(error)
+                or is_model_json_error(error)
+            ):
+                use_json_mode = False
+                continue
+            break
+
+    raise last_error or RuntimeError("模型服务未返回可用的结构化结果")
+
+
+async def portable_text_completion(
+    provider: dict[str, Any],
+    api_key: str,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 3000,
+) -> str:
+    """Run a lightweight compatibility fallback for connection checks."""
+
+    active_provider = dict(provider)
+    seen_attempts: set[tuple[str, bool, bool, bool]] = set()
+    last_error: Exception | None = None
+    for _ in range(5):
+        signature = (
+            resolved_provider_api_style(active_provider),
+            bool(active_provider.get("_omit_temperature")),
+            bool(active_provider.get("_omit_reasoning_effort")),
+            bool(active_provider.get("_use_legacy_max_tokens")),
+        )
+        if signature in seen_attempts:
+            break
+        seen_attempts.add(signature)
+        try:
+            return await raw_chat_completion(
+                active_provider,
+                api_key,
+                messages,
+                max_tokens=max_tokens,
+            )
+        except Exception as error:
+            last_error = error
+            if is_parameter_error(error, "temperature") and not active_provider.get(
+                "_omit_temperature"
+            ):
+                active_provider["_omit_temperature"] = True
+                continue
+            if is_parameter_error(error, "reasoning_effort") and not active_provider.get(
+                "_omit_reasoning_effort"
+            ):
+                active_provider["_omit_reasoning_effort"] = True
+                continue
+            if (
+                is_parameter_error(error, "max_completion_tokens")
+                and is_gpt5_family(active_provider)
+                and not active_provider.get("_use_legacy_max_tokens")
+            ):
+                active_provider["_use_legacy_max_tokens"] = True
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_responses_endpoint_compatibility_error(error)
+            ):
+                active_provider["api_style"] = "chat_completions"
+                continue
+            break
+    raise last_error or RuntimeError("模型服务未返回可用文本")
 
 
 async def ai_text_import_preview(provider: dict[str, Any], payload: TextImportPreviewInput) -> dict[str, Any]:
@@ -6277,16 +6719,15 @@ async def ai_text_import_preview(provider: dict[str, Any], payload: TextImportPr
     ]
 
     async def request_preview(active_provider: dict[str, Any], active_messages: list[dict[str, str]]) -> dict[str, Any]:
-        content = await raw_chat_completion(
+        return await portable_json_completion(
             active_provider,
             api_key,
             active_messages,
             max_tokens=8_000,
-            json_mode=True,
-        )
-        return normalize_ai_bilingual_text_import_preview(
-            parse_model_json(content),
-            payload.text,
+            normalizer=lambda data: normalize_ai_bilingual_text_import_preview(
+                data,
+                payload.text,
+            ),
         )
 
     try:
@@ -6327,7 +6768,15 @@ async def test_provider(provider_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="未能读取已保存的 API Key，请重新保存配置。")
     tested_at = now()
     try:
-        await raw_chat_completion(provider, api_key, [{"role": "system", "content": "你是连接测试助手。"}, {"role": "user", "content": "只回复 OK"}], max_tokens=128)
+        await portable_text_completion(
+            provider,
+            api_key,
+            [
+                {"role": "system", "content": "你是连接测试助手。"},
+                {"role": "user", "content": "只回复 OK"},
+            ],
+            max_tokens=128,
+        )
     except Exception as error:
         message = f"连接失败：{readable_model_error(error, provider.get('timeout_seconds'))}"
         connection = connect()
@@ -6521,40 +6970,38 @@ async def call_reference_provider(provider: dict[str, Any], prompt: str, source:
         {"role": "system", "content": "只输出 JSON，不要输出 Markdown 或思考过程。"},
         {"role": "user", "content": build_reference_body(language_pair, prompt, source, user_translation)},
     ]
-    try:
-        try:
-            content = await raw_chat_completion(provider, api_key, messages, max_tokens=8192, json_mode=True)
-        except Exception as error:
-            if not is_reasoning_exhaustion(error):
-                raise
-            content = await raw_chat_completion(
-                {**provider, "thinking_mode": "disabled"},
-                api_key,
-                messages,
-                max_tokens=8192,
-                json_mode=True,
-            )
-        try:
-            data = parse_model_json(content)
-        except ValueError:
-            retry_messages = [
-                {"role": "system", "content": "上次输出不符合 JSON 格式。只输出一个完整 JSON 对象，不要代码围栏、解释或思考过程。"},
-                messages[1],
-            ]
-            repaired = await raw_chat_completion(
-                {**provider, "thinking_mode": "disabled"},
-                api_key,
-                retry_messages,
-                max_tokens=8192,
-                json_mode=True,
-            )
-            data = parse_model_json(repaired)
+
+    def normalize_reference(data: dict[str, Any]) -> dict[str, Any]:
         translation = str(data.get("translation") or "").strip()
         if not translation:
             raise ValueError("模型没有返回 translation 字段")
         checks, local_warnings = reference_quality_checks(source, translation)
-        warnings = [str(item) for item in data.get("warnings", []) if str(item).strip()] + local_warnings
-        return {"text": translation, "warnings": warnings, "checks": {**(data.get("checks") if isinstance(data.get("checks"), dict) else {}), **checks}}
+        warnings = [
+            str(item)
+            for item in data.get("warnings", [])
+            if str(item).strip()
+        ] + local_warnings
+        return {
+            "text": translation,
+            "warnings": warnings,
+            "checks": {
+                **(
+                    data.get("checks")
+                    if isinstance(data.get("checks"), dict)
+                    else {}
+                ),
+                **checks,
+            },
+        }
+
+    try:
+        return await portable_json_completion(
+            provider,
+            api_key,
+            messages,
+            max_tokens=8192,
+            normalizer=normalize_reference,
+        )
     except Exception as error:
         return {"error": readable_model_error(error, provider.get("timeout_seconds"))}
 
@@ -6744,58 +7191,18 @@ async def call_provider(provider: dict[str, Any], prompt: str, source: str, targ
     if not api_key:
         return {"error": "未能读取已保存的 API Key；请重新保存并测试该模型。"}
     body = build_review_body(language_pair, prompt, source, target, reference)
-    messages = [{"role": "system", "content": "只输出符合给定 Schema 的 JSON，不要输出 Markdown 或思考过程。"}, {"role": "user", "content": body}]
-    if provider.get("provider_type") == "deepseek":
-        # Use the provider's documented OpenAI-compatible endpoint directly.
-        # LiteLLM remains the normalization route for the other providers, but
-        # this avoids a provider adapter silently enabling thinking mode before
-        # a structured CATTI assessment.
-        last_error: Exception | None = None
-        active_provider = provider
-        for attempt in range(2):
-            try:
-                message = await raw_chat_completion(active_provider, api_key, messages, max_tokens=8192, json_mode=True)
-                return normalize_result(parse_model_json(message))
-            except Exception as direct_error:
-                last_error = direct_error
-                if attempt == 0:
-                    if is_reasoning_exhaustion(direct_error):
-                        active_provider = {**provider, "thinking_mode": "disabled", "reasoning_effort": "standard"}
-                    await asyncio.sleep(0.4)
-        detail = readable_model_error(last_error or RuntimeError("未知错误"), provider.get("timeout_seconds"))
-        return {"error": f"DeepSeek 结构化评阅失败：{detail}；已自动重试 1 次"}
+    messages = [
+        {
+            "role": "system",
+            "content": "只输出符合给定 Schema 的 JSON，不要输出 Markdown 或思考过程。",
+        },
+        {"role": "user", "content": body},
+    ]
     try:
-        # LiteLLM normalizes OpenAI-compatible providers; Instructor validates the
-        # response against EvaluationOutput and retries malformed structured output.
-        model_prefix = "deepseek" if provider.get("provider_type") == "deepseek" else "openai"
-        client = from_litellm(acompletion, mode=Mode.JSON, async_client=True)
-        options: dict[str, Any] = {
-            "response_model": EvaluationOutput,
-            "messages": messages,
-            "model": f"{model_prefix}/{provider['model']}",
-            "api_base": provider_base_url(provider),
-            "api_key": api_key,
-            "temperature": 0.2,
-            "timeout": provider["timeout_seconds"],
-            "max_retries": 2,
-        }
-        if provider.get("provider_type") != "deepseek" and provider.get("reasoning_effort") not in {None, "standard"}:
-            options["reasoning_effort"] = provider["reasoning_effort"]
-        structured = await client.chat.completions.create(
-            **options,
-        )
-        return normalize_result(structured)
+        return await portable_json_completion(provider, api_key, messages)
     except Exception as error:
-        # Some OpenAI-compatible gateways do not expose structured-output tool
-        # modes. Retry once with a portable JSON-object request before surfacing
-        # the failure to the learner.
-        try:
-            message = await raw_chat_completion(provider, api_key, messages, json_mode=True)
-            return normalize_result(parse_model_json(message))
-        except Exception as fallback_error:
-            fallback_detail = readable_model_error(fallback_error, provider.get("timeout_seconds"))
-            first_detail = readable_model_error(error, provider.get("timeout_seconds"))
-            return {"error": f"结构化评阅失败：{fallback_detail}（初次失败：{first_detail}）"}
+        detail = readable_model_error(error, provider.get("timeout_seconds"))
+        return {"error": f"结构化评阅失败：{detail}"}
 
 
 def issue_intervals_overlap(first: dict[str, Any], second: dict[str, Any], side: str) -> bool:
@@ -7192,7 +7599,7 @@ async def perform_evaluation(payload: EvaluationInput) -> dict[str, Any]:
 
 @app.post("/api/evaluations")
 async def create_evaluation(payload: EvaluationInput) -> dict[str, Any]:
-    if task_mode() == "worker":
+    if uses_background_task_queue():
         serialized = payload.model_dump(mode="json")
         digest = hashlib.sha256(
             json.dumps(serialized, ensure_ascii=False, sort_keys=True).encode()

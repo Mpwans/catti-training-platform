@@ -48,11 +48,17 @@ python -m venv .venv
 
 ## 云端部署架构
 
-生产模式使用 Sites/Cloudflare 提供前端并将 `/api/*` 同源转发到 Railway。Railway 从同一仓库创建两个独立服务：API 使用仓库根目录的 `railway.toml`，Worker 使用 `railway.worker.toml`。两个服务启动时都先运行 `python -m alembic -c backend/alembic.ini upgrade head`，再启动 API 或 `python -m backend.worker`。两个服务必须共享同一个 `DATABASE_URL`、Supabase Storage 配置和 Railway Secret（包括 `CATTI_SECRET_MASTER_KEY`）。PostgreSQL 下的 custom schema、migration 和 seed initialization 使用固定 `pg_advisory_lock` 在同一数据库 session 中串行执行，完成或失败后均释放锁。
+生产模式使用 Cloudflare 提供前端，并将 `/api/*` 同源转发到后端（例如 Render）。模型评阅、PDF 重处理等耗时动作会先写入 PostgreSQL 的持久任务队列，浏览器只轮询任务结果，因此不会把模型推理时间卡在 Cloudflare 的请求时限里。
 
-将 `.env.example` 中的 Supabase、`DATABASE_URL`、`CATTI_SECRET_MASTER_KEY`、正式域名 CORS 与 `CATTI_API_ORIGIN` 配置到对应平台，并在 API/Worker 设置 `CATTI_AUTH_MODE=supabase`、`CATTI_STORAGE_MODE=supabase`、`CATTI_TASK_MODE=worker`。Worker 可通过 `CATTI_WORKER_LEASE_SECONDS`、`CATTI_WORKER_HEARTBEAT_SECONDS` 和 `CATTI_WORKER_POLL_SECONDS` 调整租约与轮询；心跳间隔必须小于租约的一半。主密钥必须是 32 字节随机值的 URL-safe Base64；用户模型 Key 使用逐条数据密钥的 AES-GCM 信封加密。
+推荐的生产形态是独立 API 与 Worker：二者共享同一个 `DATABASE_URL`、Supabase Storage 配置和部署 Secret（包括 `CATTI_SECRET_MASTER_KEY`），并使用 `CATTI_TASK_MODE=worker`。仓库仍提供 `railway.toml` 与 `railway.worker.toml`，两个服务启动时都先运行 `python -m alembic -c backend/alembic.ini upgrade head`，再启动 API 或 `python -m backend.worker`。如果只使用一个 Render Web Service，可保留 `CATTI_TASK_MODE=inline` 并启用默认的 `CATTI_EMBEDDED_WORKER=1`：应用会在同一进程中启动受数据库租约保护的后台执行器；未来扩容为独立 Worker 时只需改回 `worker` 并关闭嵌入式执行器。PostgreSQL 下的 custom schema、migration 和 seed initialization 使用固定 `pg_advisory_lock` 在同一数据库 session 中串行执行，完成或失败后均释放锁。
 
-上线前先调用 `/api/v1/admin/migration/dry-run` 比较账号、业务表、所有权、文件数与哈希。没有 Supabase/Railway 配置时，应用不会发起云端连接并继续使用 SQLite、本地文件、Windows 凭据库和内联任务。
+将 `.env.example` 中的 Supabase、`DATABASE_URL`、`CATTI_SECRET_MASTER_KEY`、正式域名 CORS 与 `CATTI_API_ORIGIN` 配置到对应平台，并在 API/Worker 设置 `CATTI_AUTH_MODE=supabase`、`CATTI_STORAGE_MODE=supabase`。Worker 可通过 `CATTI_WORKER_LEASE_SECONDS`、`CATTI_WORKER_HEARTBEAT_SECONDS` 和 `CATTI_WORKER_POLL_SECONDS` 调整租约与轮询；心跳间隔必须小于租约的一半。主密钥必须是 32 字节随机值的 URL-safe Base64；用户模型 Key 使用逐条数据密钥的 AES-GCM 信封加密。
+
+## GPT 与中转站兼容
+
+模型配置页的“其他 OpenAI-compatible”默认使用 Chat Completions；Base URL 填到版本根路径（通常以 `/v1` 结束），不要填完整的 `/chat/completions` 路径。评阅会在用户消息中明确要求一个小写 `json` 对象；遇到不支持 `response_format` 的中转时，会自动回退到普通文本 JSON 请求。GPT-5 系列会自动省略不兼容的 `temperature`，优先使用 `max_completion_tokens`，若网关只接受旧字段则自动回退。可在模型配置中显式选择 Responses 或 Chat Completions，适配只提供其中一种接口的中转站。
+
+上线前先调用 `/api/v1/admin/migration/dry-run` 比较账号、业务表、所有权、文件数与哈希。没有 Supabase 云配置时，应用不会发起云端连接并继续使用 SQLite、本地文件、Windows 凭据库和内联任务。
 
 ## 验证
 

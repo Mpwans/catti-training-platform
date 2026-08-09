@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1591,6 +1592,49 @@ def test_cloud_evaluation_is_queued_and_owner_can_poll_task(tmp_path, monkeypatc
     assert failed["status"] == "failed"
     assert failed["attempt_count"] == 1
     assert "真实模型" in failed["error"]
+
+
+def test_embedded_worker_processes_cloud_queue_without_a_second_service(
+    tmp_path, monkeypatch
+):
+    app_module = configure_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app_module, "task_mode", lambda: "embedded")
+    monkeypatch.setenv("CATTI_WORKER_POLL_SECONDS", "0.2")
+
+    with TestClient(app_module.app) as client:
+        registration = client.post(
+            "/api/auth/register",
+            json={
+                "email": "embedded@example.test",
+                "password": "test-password-123",
+                "display_name": "Embedded Worker",
+            },
+        )
+        assert registration.status_code == 200
+        client.headers["X-CSRF-Token"] = registration.json()["csrf_token"]
+        material = client.post(
+            "/api/materials",
+            json={"title": "Embedded queue", "text": "本文", "language_pair": "ja-zh"},
+        ).json()
+        queued = client.post(
+            "/api/evaluations",
+            json={
+                "material_id": material["id"],
+                "text": "译文",
+                "provider_ids": ["missing-provider"],
+            },
+        )
+        assert queued.status_code == 200
+        task_id = queued.json()["task"]["id"]
+
+        deadline = time.monotonic() + 5
+        task = client.get(f"/api/v1/tasks/{task_id}").json()
+        while task["status"] in {"queued", "running"} and time.monotonic() < deadline:
+            time.sleep(0.05)
+            task = client.get(f"/api/v1/tasks/{task_id}").json()
+
+    assert task["status"] == "failed"
+    assert "真实模型" in task["error"]
 
 
 def _worker_evaluation_fixture(app_module, client, user, provider_ids):
