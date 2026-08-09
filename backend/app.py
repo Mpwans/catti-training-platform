@@ -6348,6 +6348,14 @@ def build_reference_body(language_pair: str, prompt: str, source: str, user_tran
 GPT5_MODEL_PATTERN = re.compile(r"(?<![a-z0-9])gpt[-_]?5(?:[._-]|$)", re.IGNORECASE)
 DEEPSEEK_MODEL_PATTERN = re.compile(r"(?<![a-z0-9])deepseek(?:[._-]|$)", re.IGNORECASE)
 REASONING_EXHAUSTION_RETRY_MAX_TOKENS = 16_384
+# A full CATTI report can be large, but requesting an 8k completion from an
+# OpenAI-shaped relay is a frequent source of gateway timeouts.  The previous
+# desktop fallback used a ~3k request, which is ample for the report schema.
+# Keep direct vendor endpoints unconstrained; use a conservative envelope for
+# intermediate gateways and one smaller retry if their gateway times out.
+RELAY_STRUCTURED_OUTPUT_MAX_TOKENS = 3_000
+RELAY_GATEWAY_RETRY_MAX_TOKENS = 2_048
+DIRECT_MODEL_API_HOSTS = frozenset({"api.openai.com", "api.deepseek.com"})
 
 
 def is_gpt5_family(provider: dict[str, Any]) -> bool:
@@ -6370,6 +6378,27 @@ def is_official_openai_endpoint(provider: dict[str, Any]) -> bool:
     configured_base = str(provider.get("base_url") or "https://api.openai.com/v1")
     host = (urlparse(configured_base).hostname or "").lower()
     return host == "api.openai.com"
+
+
+def is_indirect_model_gateway(provider: dict[str, Any]) -> bool:
+    """Whether requests traverse an OpenAI-compatible relay instead of a direct API.
+
+    A relay can accept a short connection check while imposing much tighter
+    output and upstream time limits on a long structured request.  The host is
+    intentionally used instead of the saved provider type: users commonly
+    save a GPT relay as either ``openai`` or ``openai_compatible``.
+    """
+
+    host = (urlparse(provider_base_url(provider)).hostname or "").lower()
+    return host not in DIRECT_MODEL_API_HOSTS
+
+
+def relay_structured_output_budget(provider: dict[str, Any], requested_tokens: int) -> int:
+    """Keep long JSON jobs within the envelope most compatible relays support."""
+
+    if is_indirect_model_gateway(provider):
+        return min(requested_tokens, RELAY_STRUCTURED_OUTPUT_MAX_TOKENS)
+    return requested_tokens
 
 
 def resolved_provider_api_style(provider: dict[str, Any]) -> str:
@@ -6630,6 +6659,15 @@ def is_responses_transport_fallback_error(error: Exception) -> bool:
     ) or ("/responses" in message and "not found" in message)
 
 
+def is_chat_gateway_timeout(error: Exception) -> bool:
+    """Identify an upstream 5xx returned by a Chat Completions relay."""
+
+    message = str(error).lower()
+    if "responses api" in message:
+        return False
+    return any(f"http {status}" in message for status in (502, 503, 504))
+
+
 def expanded_reasoning_retry_budget(max_tokens: int) -> int:
     """Give a DeepSeek-style hidden reasoning pass room to reach final JSON.
 
@@ -6666,8 +6704,8 @@ async def portable_json_completion(
     active_provider = dict(provider)
     active_messages = messages_with_json_instruction(messages)
     use_json_mode = True
-    active_max_tokens = max_tokens
-    seen_attempts: set[tuple[str, bool, bool, bool, bool, bool, int, bool]] = set()
+    active_max_tokens = relay_structured_output_budget(active_provider, max_tokens)
+    seen_attempts: set[tuple[str, bool, bool, bool, bool, bool, int, bool, bool]] = set()
     last_error: Exception | None = None
 
     for _ in range(9):
@@ -6680,6 +6718,7 @@ async def portable_json_completion(
             bool(active_provider.get("_use_legacy_max_tokens")),
             active_max_tokens,
             bool(active_provider.get("_retried_reasoning_exhaustion")),
+            bool(active_provider.get("_retried_relay_gateway")),
         )
         if signature in seen_attempts:
             break
@@ -6720,10 +6759,40 @@ async def portable_json_completion(
                 active_provider["_use_legacy_max_tokens"] = True
                 continue
             if (
+                is_parameter_error(error, "max_tokens")
+                and is_gpt5_family(active_provider)
+                and active_provider.get("_use_legacy_max_tokens")
+            ):
+                # A few GPT relays only accept the modern field.  This branch
+                # matters after the compact gateway retry below, where we try
+                # the older field first to match older OpenAI-compatible APIs.
+                active_provider["_use_legacy_max_tokens"] = False
+                continue
+            if (
                 resolved_provider_api_style(active_provider) == "responses"
                 and is_responses_transport_fallback_error(error)
             ):
                 active_provider["api_style"] = "chat_completions"
+                continue
+            if (
+                is_indirect_model_gateway(active_provider)
+                and is_chat_gateway_timeout(error)
+                and not active_provider.get("_retried_relay_gateway")
+            ):
+                # The caller has received a real gateway 5xx, not a local
+                # timeout.  Retry exactly once with the older OpenAI-shaped
+                # request that relays tend to handle best: a smaller output
+                # allowance and prompt-directed JSON instead of response_format.
+                # This closely matches the former desktop fallback while
+                # retaining strict JSON parsing on our side.
+                active_provider["_retried_relay_gateway"] = True
+                if is_gpt5_family(active_provider):
+                    active_provider["_use_legacy_max_tokens"] = True
+                active_max_tokens = min(
+                    active_max_tokens,
+                    RELAY_GATEWAY_RETRY_MAX_TOKENS,
+                )
+                use_json_mode = False
                 continue
             if is_reasoning_exhaustion(error) and not active_provider.get(
                 "_retried_reasoning_exhaustion"

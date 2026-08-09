@@ -368,6 +368,61 @@ def test_portable_json_completion_falls_back_when_relay_rejects_response_format(
     assert [attempt["json_mode"] for attempt in attempts] == [True, False]
 
 
+def test_portable_json_completion_retries_gateway_timeout_with_compact_relay_request(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **kwargs):
+        attempts.append(
+            {
+                "max_tokens": kwargs["max_tokens"],
+                "json_mode": kwargs["json_mode"],
+                "legacy_max_tokens": bool(provider.get("_use_legacy_max_tokens")),
+            }
+        )
+        if len(attempts) == 1:
+            raise ValueError("HTTP 504：Gateway Timeout")
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "gpt-5-codex",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert attempts == [
+        {"max_tokens": 3000, "json_mode": True, "legacy_max_tokens": False},
+        {"max_tokens": 2048, "json_mode": False, "legacy_max_tokens": True},
+    ]
+    assert app_module.relay_structured_output_budget(
+        {"provider_type": "openai", "base_url": "https://api.openai.com/v1"},
+        8192,
+    ) == 8192
+    fallback_payload = app_module.chat_completion_payload(
+        {**provider, "_use_legacy_max_tokens": True},
+        [{"role": "user", "content": "Return one json object."}],
+        max_tokens=2048,
+        json_mode=False,
+    )
+    assert fallback_payload["max_tokens"] == 2048
+    assert "max_completion_tokens" not in fallback_payload
+    assert "response_format" not in fallback_payload
+
+
 def test_portable_json_completion_retries_without_temperature_for_generic_relay(monkeypatch):
     app_module = importlib.import_module("backend.app")
     attempts = []
