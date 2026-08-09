@@ -51,24 +51,6 @@ type View =
   | "settings"
   | "admin"
   | "trash";
-type WorkspaceSection =
-  | "home"
-  | "library"
-  | "translations"
-  | "review"
-  | "terms"
-  | "settings"
-  | "admin";
-const workspaceSectionForView: Partial<Record<View, WorkspaceSection>> = {
-  home: "home",
-  library: "library",
-  translations: "translations",
-  practice: "home",
-  review: "review",
-  terms: "terms",
-  settings: "settings",
-  admin: "admin",
-};
 type PublicContentResourceType =
   | "materials"
   | "translations"
@@ -125,9 +107,6 @@ type Material = {
     note: string;
     created_at: string;
   } | null;
-  detail_loaded?: boolean;
-  segment_count?: number;
-  reference_count?: number;
 };
 
 type Segment = {
@@ -471,7 +450,6 @@ type Bootstrap = {
   subscriptions?: Subscription[];
   subscriptionItems?: SubscriptionItem[];
 };
-type WorkspacePayload = Partial<Bootstrap>;
 const severityName: Record<Severity, string> = {
   critical: "严重",
   major: "主要",
@@ -492,51 +470,6 @@ function decode<T>(value: string, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function mergeMaterialSummaries(
-  current: Material[],
-  incoming: Material[],
-): Material[] {
-  const byId = new Map(current.map((material) => [material.id, material]));
-  return incoming.map((material) => {
-    if (material.detail_loaded) return material;
-    const cached = byId.get(material.id);
-    if (
-      !cached?.detail_loaded ||
-      cached.current_revision_id !== material.current_revision_id
-    )
-      return material;
-    return {
-      ...material,
-      current_text: cached.current_text,
-      references: cached.references,
-      ai_references: cached.ai_references,
-      segments: cached.segments,
-      pending_extraction: material.pending_extraction,
-      detail_loaded: true,
-    };
-  });
-}
-
-function mergeWorkspacePayload(
-  current: Bootstrap,
-  payload: WorkspacePayload,
-): Bootstrap {
-  return {
-    owner: payload.owner ?? current.owner,
-    materials: payload.materials
-      ? mergeMaterialSummaries(current.materials, payload.materials)
-      : current.materials,
-    sources: payload.sources ?? current.sources,
-    providers: payload.providers ?? current.providers,
-    terms: payload.terms ?? current.terms,
-    translations: payload.translations ?? current.translations,
-    reviewItems: payload.reviewItems ?? current.reviewItems,
-    prompts: payload.prompts ?? current.prompts,
-    subscriptions: payload.subscriptions ?? current.subscriptions,
-    subscriptionItems: payload.subscriptionItems ?? current.subscriptionItems,
-  };
 }
 
 function prettyTime(value: number) {
@@ -684,14 +617,7 @@ export function CattiApp() {
     subscriptions: [],
     subscriptionItems: [],
   });
-  const [workspaceLoading, setWorkspaceLoading] = useState<
-    Set<WorkspaceSection>
-  >(() => new Set());
-  const workspaceLoadedSectionsRef = useRef<Set<WorkspaceSection>>(new Set());
-  const workspaceRequestsRef = useRef<
-    Map<WorkspaceSection, Promise<void>>
-  >(new Map());
-  const workspaceEpochRef = useRef(0);
+  const [translationsSyncing, setTranslationsSyncing] = useState(false);
   const [selectedMaterialId, setSelectedMaterialId] = useState("");
   const [activeTranslationId, setActiveTranslationId] = useState<string | null>(
     null,
@@ -775,12 +701,9 @@ export function CattiApp() {
   const resetUserScopedState = () => {
     evaluationTaskControllerRef.current?.abort();
     evaluationTaskControllerRef.current = null;
-    workspaceEpochRef.current += 1;
-    workspaceLoadedSectionsRef.current.clear();
-    workspaceRequestsRef.current.clear();
     setView("home");
     setAdminVisited(false);
-    setWorkspaceLoading(new Set());
+    setTranslationsSyncing(false);
     setSelectedMaterialId("");
     setActiveTranslationId(null);
     setTranslation("");
@@ -1346,7 +1269,7 @@ export function CattiApp() {
         : [...current, term],
     );
 
-  const refreshAll = async (quiet = false) => {
+  const refresh = async (quiet = false) => {
     try {
       const next = await request<Bootstrap>("/api/bootstrap");
       setData(next);
@@ -1367,103 +1290,19 @@ export function CattiApp() {
     }
   };
 
-  const loadWorkspaceSection = useCallback(
-    async (
-      section: WorkspaceSection,
-      { force = false, quiet = true }: { force?: boolean; quiet?: boolean } = {},
-    ) => {
-      const inFlight = workspaceRequestsRef.current.get(section);
-      if (inFlight) return inFlight;
-      if (!force && workspaceLoadedSectionsRef.current.has(section)) return;
-
-      const epoch = workspaceEpochRef.current;
-      const task = (async () => {
-        setWorkspaceLoading((current) => {
-          const next = new Set(current);
-          next.add(section);
-          return next;
-        });
-        try {
-          const payload = await request<WorkspacePayload>(
-            `/api/workspace?section=${section}`,
-          );
-          if (workspaceEpochRef.current !== epoch) return;
-          setData((current) => mergeWorkspacePayload(current, payload));
-          if (payload.materials) {
-            setSelectedMaterialId((current) => {
-              if (payload.materials?.some((item) => item.id === current))
-                return current;
-              return payload.materials?.[0]?.id ?? "";
-            });
-          }
-          if (payload.providers) {
-            setSelectedProviders((current) => {
-              const verified =
-                payload.providers
-                  ?.filter(
-                    (item) =>
-                      item.enabled && item.connection_status === "verified",
-                  )
-                  .map((item) => item.id) ?? [];
-              return current.length
-                ? current.filter((id) => verified.includes(id))
-                : verified.slice(0, 2);
-            });
-          }
-          workspaceLoadedSectionsRef.current.add(section);
-        } catch (error) {
-          if (!quiet && workspaceEpochRef.current === epoch)
-            setMessage(
-              error instanceof Error
-                ? error.message
-                : "工作区数据暂时无法同步，请稍后重试。",
-            );
-        } finally {
-          if (workspaceEpochRef.current === epoch) {
-            setWorkspaceLoading((current) => {
-              const next = new Set(current);
-              next.delete(section);
-              return next;
-            });
-          }
-          if (workspaceRequestsRef.current.get(section) === task)
-            workspaceRequestsRef.current.delete(section);
-        }
-      })();
-      workspaceRequestsRef.current.set(section, task);
-      return task;
-    },
-    [],
-  );
-
-  const refresh = async (quiet = false) => {
-    if (view === "trash") {
-      await refreshAll(quiet);
-      return;
+  const refreshTranslationLibrary = useCallback(async () => {
+    setTranslationsSyncing(true);
+    try {
+      const translations = await request<TranslationRecord[]>(
+        "/api/translations",
+      );
+      setData((current) => ({ ...current, translations }));
+    } catch {
+      // Keep the last successful library view visible if a background sync fails.
+    } finally {
+      setTranslationsSyncing(false);
     }
-    const section = workspaceSectionForView[view] ?? "home";
-    await loadWorkspaceSection(section, { force: true, quiet });
-    if (view === "practice" && selectedMaterialId) {
-      try {
-        const material = await request<Material>(
-          `/api/materials/${selectedMaterialId}`,
-        );
-        setData((current) => ({
-          ...current,
-          materials: current.materials.map((item) =>
-            item.id === material.id ? material : item,
-          ),
-        }));
-      } catch (error) {
-        if (!quiet)
-          setMessage(
-            error instanceof Error
-              ? error.message
-              : "材料详情暂时无法同步，请稍后重试。",
-          );
-      }
-    }
-  };
+  }, []);
 
   const updateContentVisibility = useCallback(
     (
@@ -1509,21 +1348,19 @@ export function CattiApp() {
   );
 
   useEffect(() => {
-    if (!auth?.authenticated) return;
-    const section = workspaceSectionForView[view];
-    if (!section) return;
+    if (view !== "translations" || !auth?.authenticated) return;
     const handle = window.setTimeout(
-      () => void loadWorkspaceSection(section),
+      () => void refreshTranslationLibrary(),
       0,
     );
     return () => window.clearTimeout(handle);
-  }, [auth?.authenticated, loadWorkspaceSection, view]);
+  }, [auth?.authenticated, refreshTranslationLibrary, view]);
 
   const completeAuth = async () => {
     const status = await loadAccountSession();
     resetUserScopedState();
     setAuth(status);
-    await loadWorkspaceSection("home", { force: true });
+    await refresh(true);
     setMessage(
       status.auth_mode === "supabase"
         ? "已登录云端账号，数据按账号隔离保存。"
@@ -1583,9 +1420,20 @@ export function CattiApp() {
           );
           return;
         }
-        await loadWorkspaceSection("home", { force: true });
+        const next = await request<Bootstrap>("/api/bootstrap");
         if (!active || attempt !== authAttemptRef.current) return;
-        setMessage("工作台摘要已就绪，其他页面会按需同步。");
+        setData(next);
+        if (next.materials[0]) setSelectedMaterialId(next.materials[0].id);
+        setSelectedProviders(
+          next.providers
+            .filter(
+              (item) =>
+                item.enabled && item.connection_status === "verified",
+            )
+            .slice(0, 2)
+            .map((item) => item.id),
+        );
+        setMessage("本地资料库已就绪");
       } catch (reason) {
         if (!active || attempt !== authAttemptRef.current) return;
         if (!sessionLoaded) {
@@ -1607,7 +1455,7 @@ export function CattiApp() {
       active = false;
       authController.dispose();
     };
-  }, [authRetryKey, loadWorkspaceSection]);
+  }, [authRetryKey]);
 
   useEffect(() => {
     if (!timerRunning || timer === 0) return;
@@ -1623,48 +1471,7 @@ export function CattiApp() {
   }, [timer]);
 
   useEffect(() => {
-    if (
-      view !== "practice" ||
-      !practiceMaterialId ||
-      !auth?.authenticated ||
-      selectedMaterial?.detail_loaded
-    )
-      return;
-    let active = true;
-    void request<Material>(`/api/materials/${practiceMaterialId}`)
-      .then((material) => {
-        if (!active) return;
-        setData((current) => ({
-          ...current,
-          materials: current.materials.map((item) =>
-            item.id === material.id ? material : item,
-          ),
-        }));
-        setSourceDraft(material.current_text);
-      })
-      .catch((error) => {
-        if (active)
-          setMessage(
-            error instanceof Error ? error.message : "材料正文加载失败，请重试。",
-          );
-      });
-    return () => {
-      active = false;
-    };
-  }, [
-    auth?.authenticated,
-    practiceMaterialId,
-    selectedMaterial?.detail_loaded,
-    view,
-  ]);
-
-  useEffect(() => {
-    if (
-      view !== "practice" ||
-      !practiceMaterialId ||
-      !auth?.authenticated ||
-      !selectedMaterial?.detail_loaded
-    )
+    if (view !== "practice" || !practiceMaterialId || !auth?.authenticated)
       return;
     const materialId = practiceMaterialId;
     const revisionId = practiceRevisionId;
@@ -1741,7 +1548,6 @@ export function CattiApp() {
     practiceRevisionId,
     activeTranslationId,
     auth?.authenticated,
-    selectedMaterial?.detail_loaded,
     verifiedProviderIds,
     view,
   ]);
@@ -3031,7 +2837,7 @@ export function CattiApp() {
                       <span>{item.difficulty}</span>
                       <span>{item.language_pair === "zh-ja" ? "中译日" : "日译中"}</span>
                       <span>
-                        {item.segment_count ?? item.segments.length} 个翻译段
+                        {item.segments.length} 个翻译段
                       </span>
                     </div>
                     <footer>
@@ -3163,7 +2969,7 @@ export function CattiApp() {
             translations={data.translations ?? []}
             materials={data.materials}
             busy={busy}
-            syncing={workspaceLoading.has("translations")}
+            syncing={translationsSyncing}
             canSubmit={canSubmit}
             onAdd={() =>
               setTranslationEditor({
@@ -3240,9 +3046,7 @@ export function CattiApp() {
                 </div>
                 <button
                   className={`draft-save-button ${draftStatus}`}
-                  disabled={
-                    !selectedMaterial?.detail_loaded || draftStatus === "saving"
-                  }
+                  disabled={!selectedMaterial || draftStatus === "saving"}
                   onClick={() => void savePracticeDraft()}
                 >
                   {draftStatus === "saving"
@@ -3255,14 +3059,14 @@ export function CattiApp() {
                 </button>
                 <button
                   className="secondary-button compact"
-                  disabled={!selectedMaterial?.detail_loaded}
+                  disabled={!selectedMaterial}
                   onClick={saveCurrentTranslationToLibrary}
                 >
                   {activeTranslationId ? "更新译文库" : "存入译文库"}
                 </button>
               </div>
             </div>
-            {selectedMaterial?.detail_loaded ? (
+            {selectedMaterial ? (
               <div className="practice-layout">
                 <article className="editor-panel source-panel">
                   <header>
@@ -3719,13 +3523,7 @@ export function CattiApp() {
                 </aside>
               </div>
             ) : (
-              <Empty
-                label={
-                  selectedMaterial
-                    ? "正在载入材料正文、分段和参考译文…"
-                    : "请先在资料库导入一份材料。"
-                }
-              />
+              <Empty label="请先在资料库导入一份材料。" />
             )}
             {latestEvaluation && (
               <Report evaluation={latestEvaluation} languagePair={selectedMaterial.language_pair} onFocus={openIssue} onHover={setActiveIssue} />

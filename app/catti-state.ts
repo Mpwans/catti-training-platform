@@ -291,7 +291,6 @@ export function materialMatchesLibraryFilter(
     status?: string;
     language_pair?: string;
     references?: unknown[];
-    reference_count?: number;
   },
   filter: string,
   query: string,
@@ -305,8 +304,7 @@ export function materialMatchesLibraryFilter(
   if (filter === "mine") return material.is_owner !== false;
   if (filter === "public")
     return material.visibility === "public" && material.status === "published";
-  if (filter === "reference")
-    return Boolean(material.reference_count ?? material.references?.length);
+  if (filter === "reference") return Boolean(material.references?.length);
   if (filter === "ja-zh" || filter === "zh-ja")
     return material.language_pair === filter;
   return true;
