@@ -393,6 +393,10 @@ type TrashItem = {
   name: string;
   trashed_at?: string;
 };
+type TrashPendingAction = "restore" | "delete" | "empty";
+
+const trashItemKey = (item: Pick<TrashItem, "id" | "kind">) =>
+  `${item.kind}:${item.id}`;
 
 type ModelResult = {
   id: string;
@@ -742,12 +746,26 @@ export function CattiApp() {
   const [libraryFilter, setLibraryFilter] = useState("all");
   const [libraryQuery, setLibraryQuery] = useState("");
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
+  const [trashLoaded, setTrashLoaded] = useState(false);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashPendingAction, setTrashPendingAction] =
+    useState<{ action: TrashPendingAction; itemKey?: string } | null>(null);
   const [reviewDetail, setReviewDetail] = useState<ReviewItem | null>(null);
   const [modelDetail, setModelDetail] = useState<ModelResult | null>(null);
   const [taskCenterOpen, setTaskCenterOpen] = useState(false);
   const [taskCenterReady, setTaskCenterReady] = useState(false);
   const [taskCenterLoading, setTaskCenterLoading] = useState(false);
   const [taskCenterTasks, setTaskCenterTasks] = useState<TaskCenterItem[]>([]);
+  const [referenceAction, setReferenceAction] = useState<
+    "confirm" | "archive" | "delete" | null
+  >(null);
+  const trashLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const trashCacheGenerationRef = useRef(0);
+  const trashMutationVersionRef = useRef(0);
+  const workspaceMutationVersionRef = useRef(0);
+  const workspaceReconciliationTimerRef = useRef<number | null>(null);
+  const workspaceReconciliationRunningRef = useRef(false);
+  const workspaceReconciliationQueuedRef = useRef(false);
   const draftStore = useMemo(
     () => createCattiDraftStore({ userId: auth?.user?.id }),
     [auth?.user?.id],
@@ -786,6 +804,7 @@ export function CattiApp() {
     setReferenceWindowOpen(false);
     setReferenceEditor(null);
     setActiveReferenceId("");
+    setReferenceAction(null);
     setActiveSegmentId(null);
     setTimer(60 * 60);
     setTimerRunning(false);
@@ -795,6 +814,19 @@ export function CattiApp() {
     setDraftSavedAt(null);
     setDraftError(null);
     setAccountCenterOpen(false);
+    trashCacheGenerationRef.current += 1;
+    trashLoadPromiseRef.current = null;
+    trashMutationVersionRef.current += 1;
+    setTrashItems([]);
+    setTrashLoaded(false);
+    setTrashLoading(false);
+    setTrashPendingAction(null);
+    workspaceMutationVersionRef.current += 1;
+    workspaceReconciliationQueuedRef.current = false;
+    if (workspaceReconciliationTimerRef.current !== null) {
+      window.clearTimeout(workspaceReconciliationTimerRef.current);
+      workspaceReconciliationTimerRef.current = null;
+    }
     saveSequenceRef.current = 0;
     saveQueueRef.current = Promise.resolve();
     restoredFiltersForUserRef.current = "";
@@ -1231,7 +1263,7 @@ export function CattiApp() {
     if (!draft.id) return;
     setBusy(true);
     try {
-      await request<Material>(`/api/materials/${draft.id}`, {
+      const updated = await request<Material>(`/api/materials/${draft.id}`, {
         method: "PUT",
         body: JSON.stringify({
           title: draft.title,
@@ -1243,7 +1275,13 @@ export function CattiApp() {
           language_pair: draft.language_pair,
         }),
       });
-      await refresh(true);
+      setData((current) => ({
+        ...current,
+        materials: current.materials.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+      }));
+      markWorkspaceChanged();
       setMaterialEditor(null);
       setMessage("材料信息和分类已保存；原文及其历史版本没有被覆盖。 ");
     } catch (error) {
@@ -1259,18 +1297,46 @@ export function CattiApp() {
       )
     )
       return;
+    const originalIndex = data.materials.findIndex(
+      (item) => item.id === material.id,
+    );
+    const previousSelectedMaterialId = selectedMaterialId;
+    const replacementMaterialId =
+      selectedMaterialId === material.id
+        ? data.materials.find((item) => item.id !== material.id)?.id ?? ""
+        : null;
     setBusy(true);
+    setData((current) => ({
+      ...current,
+      materials: current.materials.filter((item) => item.id !== material.id),
+    }));
+    if (replacementMaterialId !== null)
+      setSelectedMaterialId(replacementMaterialId);
+    setMessage("正在归档材料…");
     try {
       await request<{ ok: boolean }>(`/api/materials/${material.id}`, {
         method: "DELETE",
       });
-      if (selectedMaterialId === material.id)
-        setSelectedMaterialId(
-          data.materials.find((item) => item.id !== material.id)?.id ?? "",
-        );
-      await refresh(true);
+      addTrashItem({
+        id: material.id,
+        kind: "material",
+        name: material.title,
+        trashed_at: new Date().toISOString(),
+      });
+      markWorkspaceChanged();
       setMessage("材料已归档，可保留历史记录并避免误删。 ");
     } catch (error) {
+      setData((current) => {
+        if (current.materials.some((item) => item.id === material.id))
+          return current;
+        const materials = [...current.materials];
+        materials.splice(Math.max(0, originalIndex), 0, material);
+        return { ...current, materials };
+      });
+      if (replacementMaterialId !== null)
+        setSelectedMaterialId((current) =>
+          current === replacementMaterialId ? previousSelectedMaterialId : current,
+        );
       setMessage(error instanceof Error ? error.message : "材料归档失败");
     } finally {
       setBusy(false);
@@ -1280,7 +1346,7 @@ export function CattiApp() {
     if (!draft.id) return;
     setBusy(true);
     try {
-      await request<Source>(`/api/sources/${draft.id}`, {
+      const updated = await request<Source>(`/api/sources/${draft.id}`, {
         method: "PUT",
         body: JSON.stringify({
           name: draft.name,
@@ -1293,7 +1359,18 @@ export function CattiApp() {
           notes: draft.notes || null,
         }),
       });
-      await refresh(true);
+      setData((current) => ({
+        ...current,
+        sources: current.sources.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+        materials: current.materials.map((item) =>
+          item.source_id === updated.id
+            ? { ...item, source_name: updated.name }
+            : item,
+        ),
+      }));
+      markWorkspaceChanged();
       setSourceEditor(null);
       setMessage("来源配置已更新。 ");
     } catch (error) {
@@ -1309,14 +1386,33 @@ export function CattiApp() {
       )
     )
       return;
+    const originalIndex = data.sources.findIndex((item) => item.id === source.id);
     setBusy(true);
+    setData((current) => ({
+      ...current,
+      sources: current.sources.filter((item) => item.id !== source.id),
+    }));
+    setMessage("正在归档来源…");
     try {
       await request<{ ok: boolean }>(`/api/sources/${source.id}`, {
         method: "DELETE",
       });
-      await refresh(true);
+      addTrashItem({
+        id: source.id,
+        kind: "source",
+        name: source.name,
+        trashed_at: new Date().toISOString(),
+      });
+      markWorkspaceChanged();
       setMessage("来源已归档。 ");
     } catch (error) {
+      setData((current) => {
+        if (current.sources.some((item) => item.id === source.id))
+          return current;
+        const sources = [...current.sources];
+        sources.splice(Math.max(0, originalIndex), 0, source);
+        return { ...current, sources };
+      });
       setMessage(error instanceof Error ? error.message : "来源归档失败");
     } finally {
       setBusy(false);
@@ -1430,6 +1526,12 @@ export function CattiApp() {
         `/api/translations/${translationRecord.id}`,
         { method: "DELETE" },
       );
+      addTrashItem({
+        id: translationRecord.id,
+        kind: "translation",
+        name: translationRecord.title,
+        trashed_at: new Date().toISOString(),
+      });
       setMessage("译文已从活跃译文库归档。");
     } catch (error) {
       setData((current) => {
@@ -1519,25 +1621,119 @@ export function CattiApp() {
         : [...current, term],
     );
 
-  const refresh = async (quiet = false) => {
+  const refresh = async (
+    quiet = false,
+    expectedMutationVersion?: number,
+  ): Promise<boolean> => {
     try {
       const next = await request<Bootstrap>("/api/bootstrap");
+      if (
+        expectedMutationVersion !== undefined &&
+        expectedMutationVersion !== workspaceMutationVersionRef.current
+      )
+        return false;
       setData(next);
-      if (!next.materials.some((item) => item.id === selectedMaterialId))
-        setSelectedMaterialId(next.materials[0]?.id ?? "");
-      if (!selectedProviders.length)
-        setSelectedProviders(
-          next.providers
-            .filter(
-              (item) => item.enabled && item.connection_status === "verified",
-            )
-            .slice(0, 2)
-            .map((item) => item.id),
-        );
+      // A delayed reconciliation must not overwrite a selection the learner
+      // changed after the local mutation was already rendered.  Initial and
+      // explicit full refreshes retain the original selection repair logic.
+      if (expectedMutationVersion === undefined) {
+        if (!next.materials.some((item) => item.id === selectedMaterialId))
+          setSelectedMaterialId(next.materials[0]?.id ?? "");
+        if (!selectedProviders.length)
+          setSelectedProviders(
+            next.providers
+              .filter(
+                (item) => item.enabled && item.connection_status === "verified",
+              )
+              .slice(0, 2)
+              .map((item) => item.id),
+          );
+      }
       if (!quiet) setMessage("本地资料库已就绪");
+      return true;
     } catch {
-      setMessage("本地 API 尚未启动。界面已加载，启动后端后即可保存与评阅。");
+      if (!quiet)
+        setMessage("本地 API 尚未启动。界面已加载，启动后端后即可保存与评阅。");
+      return false;
     }
+  };
+
+  const queueWorkspaceReconciliation = () => {
+    workspaceReconciliationQueuedRef.current = true;
+    if (
+      workspaceReconciliationTimerRef.current !== null ||
+      workspaceReconciliationRunningRef.current
+    )
+      return;
+    workspaceReconciliationTimerRef.current = window.setTimeout(() => {
+      workspaceReconciliationTimerRef.current = null;
+      const reconcile = async () => {
+        workspaceReconciliationRunningRef.current = true;
+        workspaceReconciliationQueuedRef.current = false;
+        const version = workspaceMutationVersionRef.current;
+        await refresh(true, version);
+        workspaceReconciliationRunningRef.current = false;
+        if (workspaceReconciliationQueuedRef.current)
+          queueWorkspaceReconciliation();
+      };
+      void reconcile();
+    }, 600);
+  };
+
+  const markWorkspaceChanged = () => {
+    workspaceMutationVersionRef.current += 1;
+    queueWorkspaceReconciliation();
+  };
+
+  const addTrashItem = (item: TrashItem) => {
+    trashMutationVersionRef.current += 1;
+    setTrashItems((current) => [
+      item,
+      ...current.filter((currentItem) => trashItemKey(currentItem) !== trashItemKey(item)),
+    ]);
+  };
+
+  const removeTrashItem = (item: TrashItem) => {
+    trashMutationVersionRef.current += 1;
+    setTrashItems((current) =>
+      current.filter((currentItem) => trashItemKey(currentItem) !== trashItemKey(item)),
+    );
+  };
+
+  const loadTrash = async (force = false): Promise<void> => {
+    if (!force && trashLoaded) return;
+    if (trashLoadPromiseRef.current) return trashLoadPromiseRef.current;
+
+    const cacheGeneration = trashCacheGenerationRef.current;
+    const mutationVersion = trashMutationVersionRef.current;
+    let shouldReload = false;
+    let pending: Promise<void> | null = null;
+    setTrashLoading(true);
+    const run = async () => {
+      try {
+        const result = await request<{ items: TrashItem[] }>("/api/trash");
+        if (cacheGeneration !== trashCacheGenerationRef.current) return;
+        if (mutationVersion !== trashMutationVersionRef.current) {
+          shouldReload = true;
+          return;
+        }
+        setTrashItems(result.items || []);
+        setTrashLoaded(true);
+      } catch (error) {
+        if (cacheGeneration !== trashCacheGenerationRef.current) return;
+        setTrashLoaded(false);
+        setMessage(error instanceof Error ? error.message : "读取回收站失败");
+      } finally {
+        if (trashLoadPromiseRef.current === pending)
+          trashLoadPromiseRef.current = null;
+        if (cacheGeneration !== trashCacheGenerationRef.current) return;
+        setTrashLoading(false);
+        if (shouldReload) void loadTrash(true);
+      }
+    };
+    pending = run();
+    trashLoadPromiseRef.current = pending;
+    return pending;
   };
 
   const refreshTranslationLibrary = useCallback(async () => {
@@ -2502,6 +2698,12 @@ export function CattiApp() {
     setMessage("复盘项已移入回收站，正在同步…");
     try {
       await request(`/api/review-items/${item.id}`, { method: "DELETE" });
+      addTrashItem({
+        id: item.id,
+        kind: "review",
+        name: item.title,
+        trashed_at: new Date().toISOString(),
+      });
       setMessage("复盘项已移入回收站，可恢复或永久删除。");
     } catch (error) {
       setData((current) => {
@@ -2562,22 +2764,43 @@ export function CattiApp() {
   };
 
   const confirmAiReference = async (reference: AiReference) => {
+    if (referenceBusy || referenceAction) return;
+    setReferenceAction("confirm");
     try {
       const confirmed = await request<ReferenceTranslation>(
         `/api/reference-generations/results/${reference.id}/confirm`,
         { method: "POST" },
       );
-      await refresh(true);
       setReferenceTranslations((current) =>
         dedupeReferences([confirmed, ...current]),
       );
       setReferenceResults((current) =>
         current.filter((item) => item.id !== reference.id),
       );
+      setData((current) => ({
+        ...current,
+        materials: current.materials.map((material) =>
+          material.id === selectedMaterial?.id
+            ? {
+                ...material,
+                references: dedupeReferences([
+                  confirmed,
+                  ...material.references,
+                ]),
+                ai_references: (material.ai_references || []).filter(
+                  (item) => item.id !== reference.id,
+                ),
+              }
+            : material,
+        ),
+      }));
+      markWorkspaceChanged();
       setActiveReferenceId(confirmed.id);
       setMessage("已人工确认并加入参考译文库；原模型版本仍保留。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "确认参考译文失败");
+    } finally {
+      setReferenceAction(null);
     }
   };
 
@@ -2601,6 +2824,16 @@ export function CattiApp() {
       setReferenceTranslations((current) =>
         current.map((item) => (item.id === updated.id ? updated : item)),
       );
+      setData((current) => ({
+        ...current,
+        materials: current.materials.map((material) => ({
+          ...material,
+          references: material.references.map((item) =>
+            item.id === updated.id ? updated : item,
+          ),
+        })),
+      }));
+      markWorkspaceChanged();
       setReferenceEditor(null);
       setMessage(`参考译文已保存为 v${updated.version ?? 1}，旧版本仍保留。`);
     } catch (error) {
@@ -2612,20 +2845,71 @@ export function CattiApp() {
     reference: ReferenceTranslation,
   ) => {
     if (!window.confirm(`归档参考译文“${reference.source_label}”吗？`)) return;
+    if (referenceBusy || referenceAction) return;
+    const originalIndex = referenceTranslations.findIndex(
+      (item) => item.id === reference.id,
+    );
+    const previousActiveReferenceId = activeReferenceId;
+    const referenceMaterialIds = new Set(
+      data.materials
+        .filter((material) =>
+          material.references.some((item) => item.id === reference.id),
+        )
+        .map((material) => material.id),
+    );
+    setReferenceAction("archive");
+    setReferenceTranslations((current) =>
+      current.filter((item) => item.id !== reference.id),
+    );
+    setData((current) => ({
+      ...current,
+      materials: current.materials.map((material) => ({
+        ...material,
+        references: material.references.filter((item) => item.id !== reference.id),
+      })),
+    }));
+    setActiveReferenceId("");
+    setMessage("正在归档参考译文…");
     try {
       await request(`/api/references/${reference.id}`, { method: "DELETE" });
-      setReferenceTranslations((current) =>
-        current.filter((item) => item.id !== reference.id),
-      );
+      addTrashItem({
+        id: reference.id,
+        kind: "reference",
+        name: reference.source_label || "参考译文",
+        trashed_at: new Date().toISOString(),
+      });
+      markWorkspaceChanged();
       setActiveReferenceId("");
       setMessage("参考译文已移入回收站。");
     } catch (error) {
+      setReferenceTranslations((current) => {
+        if (current.some((item) => item.id === reference.id)) return current;
+        const references = [...current];
+        references.splice(Math.max(0, originalIndex), 0, reference);
+        return references;
+      });
+      setData((current) => ({
+        ...current,
+        materials: current.materials.map((material) => ({
+          ...material,
+          references:
+            !referenceMaterialIds.has(material.id) ||
+            material.references.some((item) => item.id === reference.id)
+            ? material.references
+            : [reference, ...material.references],
+        })),
+      }));
+      setActiveReferenceId(previousActiveReferenceId);
       setMessage(error instanceof Error ? error.message : "参考译文归档失败");
+    } finally {
+      setReferenceAction(null);
     }
   };
 
   const deleteGeneratedReference = async (reference: AiReference) => {
     if (!window.confirm("删除这个尚未确认的模型生成结果吗？")) return;
+    if (referenceBusy || referenceAction) return;
+    setReferenceAction("delete");
     try {
       await request(`/api/reference-generations/results/${reference.id}`, {
         method: "DELETE",
@@ -2633,10 +2917,22 @@ export function CattiApp() {
       setReferenceResults((current) =>
         current.filter((item) => item.id !== reference.id),
       );
+      setData((current) => ({
+        ...current,
+        materials: current.materials.map((material) => ({
+          ...material,
+          ai_references: (material.ai_references || []).filter(
+            (item) => item.id !== reference.id,
+          ),
+        })),
+      }));
+      markWorkspaceChanged();
       setActiveReferenceId("");
       setMessage("未确认的模型参考译文已删除。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "删除生成结果失败");
+    } finally {
+      setReferenceAction(null);
     }
   };
 
@@ -2708,46 +3004,95 @@ export function CattiApp() {
     }
   };
 
-  const loadTrash = async () => {
+  const restoreTrash = async (item: TrashItem) => {
+    if (trashPendingAction) return;
+    setTrashPendingAction({
+      action: "restore",
+      itemKey: trashItemKey(item),
+    });
     try {
-      const result = await request<{ items: TrashItem[] }>("/api/trash");
-      setTrashItems(result.items || []);
+      await request(`/api/trash/${item.kind}/${item.id}/restore`, {
+        method: "POST",
+      });
+      removeTrashItem(item);
+      markWorkspaceChanged();
+      setMessage(`已恢复“${item.name}”。`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "读取回收站失败");
+      setMessage(error instanceof Error ? error.message : "恢复回收站项目失败");
+    } finally {
+      setTrashPendingAction(null);
     }
   };
-  const restoreTrash = async (item: TrashItem) => {
-    await request(`/api/trash/${item.kind}/${item.id}/restore`, {
-      method: "POST",
-    });
-    await refresh(true);
-    await loadTrash();
-    setMessage(`已恢复“${item.name}”。`);
-  };
   const deleteTrash = async (item: TrashItem) => {
-    const dependencies =
-      item.kind === "material"
-        ? await request<Record<string, number>>(
-            `/api/trash/material/${item.id}/dependencies`,
-          )
-        : null;
-    const suffix = dependencies
-      ? `\n关联作答 ${dependencies.attempts}、译文 ${dependencies.translations}、词条 ${dependencies.terms}、复盘 ${dependencies.reviews}。默认保留学习资产并解除关联。`
-      : "";
-    if (!window.confirm(`永久删除“${item.name}”吗？此操作不可恢复。${suffix}`))
-      return;
-    await request(`/api/trash/${item.kind}/${item.id}`, {
-      method: "DELETE",
-      body: JSON.stringify({
-        delete_attempts: false,
-        delete_translations: false,
-        delete_terms: false,
-        delete_reviews: false,
-      }),
+    if (trashPendingAction) return;
+    setTrashPendingAction({
+      action: "delete",
+      itemKey: trashItemKey(item),
     });
-    await refresh(true);
-    await loadTrash();
-    setMessage("已永久删除；默认保留的学习资产已解除材料关联。");
+    try {
+      const dependencies =
+        item.kind === "material"
+          ? await request<Record<string, number>>(
+              `/api/trash/material/${item.id}/dependencies`,
+            )
+          : null;
+      const suffix = dependencies
+        ? `\n关联作答 ${dependencies.attempts}、译文 ${dependencies.translations}、词条 ${dependencies.terms}、复盘 ${dependencies.reviews}。默认保留学习资产并解除关联。`
+        : "";
+      if (!window.confirm(`永久删除“${item.name}”吗？此操作不可恢复。${suffix}`))
+        return;
+      await request(`/api/trash/${item.kind}/${item.id}`, {
+        method: "DELETE",
+        body: JSON.stringify({
+          delete_attempts: false,
+          delete_translations: false,
+          delete_terms: false,
+          delete_reviews: false,
+        }),
+      });
+      removeTrashItem(item);
+      markWorkspaceChanged();
+      setMessage("已永久删除；默认保留的学习资产已解除材料关联。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "永久删除回收站项目失败");
+    } finally {
+      setTrashPendingAction(null);
+    }
+  };
+
+  const emptyTrash = async () => {
+    if (trashPendingAction) return;
+    if (
+      !window.confirm(
+        "清空回收站中的译文、参考译文、术语、复盘项与来源吗？材料及其依赖需逐项确认，默认不会批量删除。",
+      )
+    )
+      return;
+    const kinds: TrashItem["kind"][] = [
+      "translation",
+      "reference",
+      "term",
+      "review",
+      "source",
+    ];
+    setTrashPendingAction({ action: "empty" });
+    try {
+      await request("/api/trash/empty", {
+        method: "POST",
+        body: JSON.stringify({ kinds, delete_dependencies: false }),
+      });
+      const removedKinds = new Set(kinds);
+      trashMutationVersionRef.current += 1;
+      setTrashItems((current) =>
+        current.filter((item) => !removedKinds.has(item.kind)),
+      );
+      markWorkspaceChanged();
+      setMessage("回收站已清理；材料仍需逐项确认永久删除。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "清理回收站失败");
+    } finally {
+      setTrashPendingAction(null);
+    }
   };
 
   const openTermEditor = (draft?: Partial<TermDraft>) => {
@@ -2836,6 +3181,12 @@ export function CattiApp() {
         terms: current.terms.filter((item) => item.id !== term.id),
       }));
       setTermPanels((current) => current.filter((item) => item.id !== term.id));
+      addTrashItem({
+        id: term.id,
+        kind: "term",
+        name: term.japanese || term.chinese,
+        trashed_at: new Date().toISOString(),
+      });
       setMessage("词条已删除。 ");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "词条删除失败");
@@ -2855,6 +3206,12 @@ export function CattiApp() {
     ...(hasAdminAccess ? ([['admin', '管理后台', '◇']] as const) : []),
     ["trash", "回收站", "♲"],
   ] as const;
+  const workspaceIsSyncing =
+    busy ||
+    referenceBusy ||
+    Boolean(referenceAction) ||
+    trashLoading ||
+    Boolean(trashPendingAction);
 
   return (
     <main className="app-shell">
@@ -2910,7 +3267,14 @@ export function CattiApp() {
             </h1>
           </div>
           <div className="topbar-actions">
-            <span className="status-message">{message}</span>
+            <span
+              className={`status-message${workspaceIsSyncing ? " is-pending" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              {workspaceIsSyncing && <i aria-hidden="true" />}
+              {message}
+            </span>
             {auth?.authenticated && (
               <TaskCenter
                 tasks={taskCenterTasks}
@@ -4295,7 +4659,17 @@ export function CattiApp() {
           />
         )}
 
-        {view === "trash" && <TrashPage items={trashItems} busy={busy} onRestore={restoreTrash} onDelete={deleteTrash} onEmpty={async () => { if (!window.confirm("清空回收站中的译文、参考译文、术语、复盘项与来源吗？材料及其依赖需逐项确认，默认不会批量删除。")) return; await request("/api/trash/empty", { method: "POST", body: JSON.stringify({ kinds: ["translation", "reference", "term", "review", "source"], delete_dependencies: false }) }); await refresh(true); await loadTrash(); setMessage("回收站已清理；材料仍需逐项确认永久删除。"); }} />}
+        {view === "trash" && (
+          <TrashPage
+            items={trashItems}
+            busy={busy}
+            loading={trashLoading}
+            pendingAction={trashPendingAction}
+            onRestore={restoreTrash}
+            onDelete={deleteTrash}
+            onEmpty={emptyTrash}
+          />
+        )}
 
         {hasAdminAccess && adminVisited && (
           <div hidden={view !== "admin"}>
@@ -4411,6 +4785,8 @@ export function CattiApp() {
             onSegmentHover={setActiveSegmentId}
             canSubmit={canSubmit}
             currentUserId={currentUser.id}
+            busy={referenceBusy || Boolean(referenceAction)}
+            pendingAction={referenceAction}
             onSubmit={(item) =>
               submitPublicContent(
                 {
@@ -4616,6 +4992,8 @@ function ReferenceWorkspace({
   onSegmentHover,
   canSubmit,
   currentUserId,
+  busy,
+  pendingAction,
   onSubmit,
   onConfirm,
   onEdit,
@@ -4629,6 +5007,8 @@ function ReferenceWorkspace({
   onSegmentHover: (id: string | null) => void;
   canSubmit: boolean;
   currentUserId: string;
+  busy: boolean;
+  pendingAction: "confirm" | "archive" | "delete" | null;
   onSubmit: (item: WorkspaceReference) => Promise<void>;
   onConfirm: (item: WorkspaceReference) => void;
   onEdit: (item: WorkspaceReference) => void;
@@ -4676,27 +5056,44 @@ function ReferenceWorkspace({
                 active.status !== "published" && (
                   <button
                     className="secondary-button compact"
+                    disabled={busy}
                     onClick={() => void onSubmit(active)}
                   >
                     投稿公共库
                   </button>
                 )}
-              <button className="secondary-button compact" onClick={() => onEdit(active)}>
+              <button
+                className="secondary-button compact"
+                disabled={busy}
+                onClick={() => onEdit(active)}
+              >
                 编辑
               </button>
-              <button className="danger-button compact" onClick={() => onArchive(active)}>
-                归档
+              <button
+                className="danger-button compact"
+                disabled={busy}
+                onClick={() => onArchive(active)}
+              >
+                {pendingAction === "archive" ? "归档中…" : "归档"}
               </button>
             </>
           ) : (
             <>
               {active.status === "completed" && (
-                <button className="secondary-button compact" onClick={() => onConfirm(active)}>
-                  人工确认
+                <button
+                  className="secondary-button compact"
+                  disabled={busy}
+                  onClick={() => onConfirm(active)}
+                >
+                  {pendingAction === "confirm" ? "确认中…" : "人工确认"}
                 </button>
               )}
-              <button className="danger-button compact" onClick={() => onDeleteGenerated(active)}>
-                删除
+              <button
+                className="danger-button compact"
+                disabled={busy}
+                onClick={() => onDeleteGenerated(active)}
+              >
+                {pendingAction === "delete" ? "删除中…" : "删除"}
               </button>
             </>
           )}
@@ -6216,9 +6613,101 @@ function ReviewDetails({ item, onOpenPractice }: { item: ReviewItem; onOpenPract
   return <div className="review-details"><span className={`severity-pill ${item.severity}`}>{severityName[item.severity]}</span><p className="eyebrow">{item.category || "其他"}</p><h2>{item.title}</h2><p>{item.body || issue?.reason || "暂无详细说明"}</p>{issue && <><div className="drawer-block"><b>对应原文</b><p>{issue.source_quote || "旧记录未定位"}</p></div><div className="drawer-block"><b>对应个人译文</b><p>{issue.target_quote || "旧记录未定位"}</p></div><div className="drawer-block"><b>建议</b><p>{issue.suggestion || "暂无建议"}</p></div>{!issue.is_manual && <small>模型置信度 {Math.round((issue.confidence || 0) * 100)}%</small>}</>}<div className="drawer-block"><b>模型来源</b><p>{providers.join(" · ") || "人工记录"}</p></div><div className="drawer-block"><b>复习历史</b>{item.events?.length ? item.events.map((event) => <p key={event.id}>{dateLabel(event.created_at)} · {event.action === "again" ? "再看" : event.action === "hard" ? "较难" : event.action === "mastered" ? "掌握" : event.action}</p>) : <p>暂无复习操作</p>}</div>{item.material_id && <button className="secondary-button full" onClick={onOpenPractice}>打开关联练习</button>}</div>;
 }
 
-function TrashPage({ items, busy, onRestore, onDelete, onEmpty }: { items: TrashItem[]; busy: boolean; onRestore: (item: TrashItem) => Promise<void>; onDelete: (item: TrashItem) => Promise<void>; onEmpty: () => Promise<void> }) {
+function TrashPage({
+  items,
+  busy,
+  loading,
+  pendingAction,
+  onRestore,
+  onDelete,
+  onEmpty,
+}: {
+  items: TrashItem[];
+  busy: boolean;
+  loading: boolean;
+  pendingAction: { action: TrashPendingAction; itemKey?: string } | null;
+  onRestore: (item: TrashItem) => Promise<void>;
+  onDelete: (item: TrashItem) => Promise<void>;
+  onEmpty: () => Promise<void>;
+}) {
   const kindName: Record<TrashItem["kind"], string> = { material: "材料", translation: "译文", reference: "参考译文", term: "术语", review: "复盘项", source: "来源" };
-  return <section className="page-content trash-page"><div className="translation-library-hero"><div><p className="eyebrow">可恢复归档</p><h2>统一回收站</h2><p>归档内容先进入这里。永久删除材料前会显示依赖清单，默认保留译文、词条与复盘资产。</p></div><button className="danger-button" disabled={busy || !items.length} onClick={() => void onEmpty()}>清理非材料项目</button></div><section className="surface-card">{items.length ? items.map((item) => <div className="trash-row" key={`${item.kind}-${item.id}`}><span className="pill">{kindName[item.kind]}</span><div><b>{item.name}</b><small>{item.trashed_at ? new Date(item.trashed_at).toLocaleString("zh-CN") : "归档时间未知"}</small></div><button className="secondary-button" disabled={busy} onClick={() => void onRestore(item)}>恢复</button><button className="danger-button" disabled={busy} onClick={() => void onDelete(item)}>永久删除</button></div>) : <Empty label="回收站是空的。归档的材料、译文、术语和来源会出现在这里。" />}</section></section>;
+  const pendingLabel =
+    pendingAction?.action === "restore"
+      ? "正在恢复项目…"
+      : pendingAction?.action === "delete"
+        ? "正在永久删除项目…"
+        : pendingAction?.action === "empty"
+          ? "正在清理回收站…"
+          : loading
+            ? "正在加载回收站…"
+            : "";
+  const actionsDisabled = busy || loading || Boolean(pendingAction);
+  return (
+    <section className="page-content trash-page">
+      <div className="translation-library-hero">
+        <div>
+          <p className="eyebrow">可恢复归档</p>
+          <h2>统一回收站</h2>
+          <p>归档内容先进入这里。永久删除材料前会显示依赖清单，默认保留译文、词条与复盘资产。</p>
+          {pendingLabel && (
+            <p className="eyebrow" role="status" aria-live="polite">
+              {pendingLabel}
+            </p>
+          )}
+        </div>
+        <button
+          className="danger-button"
+          disabled={actionsDisabled || !items.length}
+          onClick={() => void onEmpty()}
+        >
+          {pendingAction?.action === "empty" ? "清理中…" : "清理非材料项目"}
+        </button>
+      </div>
+      <section className="surface-card">
+        {loading && !items.length ? (
+          <Empty label="正在加载回收站…" />
+        ) : items.length ? (
+          items.map((item) => {
+            const itemKey = trashItemKey(item);
+            const isPending = pendingAction?.itemKey === itemKey;
+            return (
+              <div className="trash-row" key={itemKey}>
+                <span className="pill">{kindName[item.kind]}</span>
+                <div>
+                  <b>{item.name}</b>
+                  <small>
+                    {item.trashed_at
+                      ? new Date(item.trashed_at).toLocaleString("zh-CN")
+                      : "归档时间未知"}
+                  </small>
+                </div>
+                <button
+                  className="secondary-button"
+                  disabled={actionsDisabled}
+                  onClick={() => void onRestore(item)}
+                >
+                  {isPending && pendingAction?.action === "restore"
+                    ? "恢复中…"
+                    : "恢复"}
+                </button>
+                <button
+                  className="danger-button"
+                  disabled={actionsDisabled}
+                  onClick={() => void onDelete(item)}
+                >
+                  {isPending && pendingAction?.action === "delete"
+                    ? "删除中…"
+                    : "永久删除"}
+                </button>
+              </div>
+            );
+          })
+        ) : (
+          <Empty label="回收站是空的。归档的材料、译文、术语和来源会出现在这里。" />
+        )}
+      </section>
+    </section>
+  );
 }
 
 function Metric({

@@ -128,6 +128,9 @@ button { cursor: pointer; }
 .model-answer-issues dd { margin:0; color:#4e626b; font-size:11px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (max-width:800px) { .sticky-review-overview { position:static; }.trash-row { grid-template-columns:auto 1fr; }.trash-row button { grid-row:2; }.translation-annotation { min-height:220px; } }
 .library-sync-status { margin:9px 0 0 !important; color:#68818a !important; font-size:10px !important; }
+.status-message.is-pending { display:inline-flex; align-items:center; gap:7px; max-width:340px; border:1px solid #e1d1ad; border-radius:999px; background:#fff9ec; color:#826535; padding:6px 10px; font-weight:700; transition:background .18s ease,color .18s ease; }
+.status-message.is-pending i { width:7px; height:7px; flex:none; border-radius:50%; background:#c7974e; animation:workspace-sync-pulse 1.15s ease-in-out infinite; }
+@keyframes workspace-sync-pulse { 0%,100% { opacity:.42; transform:scale(.8); } 50% { opacity:1; transform:scale(1); } }
 .admin-refreshing { margin:16px 0 0; border:1px solid #e0e8e5; border-radius:6px; background:#f8faf8; padding:10px 12px; color:#75878d; font-size:11px; }
 @media (max-width: 800px) { .library-manage-filter,.translation-filter { grid-template-columns:1fr; }.translation-library-hero,.source-manage-row { align-items:stretch; flex-direction:column; }.translation-library-hero .primary-button { width:100%; }.library-manage-actions { justify-content:flex-start; }.translation-editor-form { min-width:0; } }
 

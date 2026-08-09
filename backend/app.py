@@ -8091,21 +8091,57 @@ def delete_term(term_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+TRASH_ITEMS_QUERY = """
+    SELECT id, name, trashed_at, kind
+    FROM (
+        SELECT id, title AS name, updated_at AS trashed_at, 'material' AS kind
+        FROM materials
+        WHERE owner_id = ? AND status = 'archived'
+        UNION ALL
+        SELECT id, title AS name, updated_at AS trashed_at, 'translation' AS kind
+        FROM translation_records
+        WHERE owner_id = ? AND archived = 1
+        UNION ALL
+        SELECT id, japanese AS name, updated_at AS trashed_at, 'term' AS kind
+        FROM terms
+        WHERE owner_id = ? AND archived = 1
+        UNION ALL
+        SELECT id, name, created_at AS trashed_at, 'source' AS kind
+        FROM sources
+        WHERE owner_id = ? AND status = 'archived'
+        UNION ALL
+        SELECT id, source_label AS name, updated_at AS trashed_at, 'reference' AS kind
+        FROM reference_translations
+        WHERE owner_id = ? AND archived = 1
+        UNION ALL
+        SELECT id, title AS name, updated_at AS trashed_at, 'review' AS kind
+        FROM review_items
+        WHERE owner_id = ? AND archived = 1
+    ) AS archived_items
+"""
+TRASH_KIND_ORDER = {
+    "material": 0,
+    "translation": 1,
+    "term": 2,
+    "source": 3,
+    "reference": 4,
+    "review": 5,
+}
+
+
 def trash_payload(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for item in rows(connection, "SELECT id, title AS name, updated_at AS trashed_at FROM materials WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)):
-        result.append({**item, "kind": "material"})
-    for item in rows(connection, "SELECT id, title AS name, updated_at AS trashed_at FROM translation_records WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
-        result.append({**item, "kind": "translation"})
-    for item in rows(connection, "SELECT id, japanese AS name, updated_at AS trashed_at FROM terms WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
-        result.append({**item, "kind": "term"})
-    for item in rows(connection, "SELECT id, name, created_at AS trashed_at FROM sources WHERE owner_id = ? AND status = 'archived'", (OWNER_ID,)):
-        result.append({**item, "kind": "source"})
-    for item in rows(connection, "SELECT id, source_label AS name, updated_at AS trashed_at FROM reference_translations WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
-        result.append({**item, "kind": "reference"})
-    for item in rows(connection, "SELECT id, title AS name, updated_at AS trashed_at FROM review_items WHERE owner_id = ? AND archived = 1", (OWNER_ID,)):
-        result.append({**item, "kind": "review"})
-    return sorted(result, key=lambda item: item.get("trashed_at") or "", reverse=True)
+    result = rows(connection, TRASH_ITEMS_QUERY, (OWNER_ID,) * 6)
+    # The legacy implementation collected kinds in this order before using a
+    # stable timestamp sort. Retain that tie breaker while avoiding database-
+    # specific ordering for empty or legacy timestamp values.
+    return sorted(
+        result,
+        key=lambda item: (
+            item.get("trashed_at") or "",
+            -TRASH_KIND_ORDER[item["kind"]],
+        ),
+        reverse=True,
+    )
 
 
 @app.get("/api/trash")

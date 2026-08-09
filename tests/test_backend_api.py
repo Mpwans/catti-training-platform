@@ -1321,6 +1321,86 @@ def test_archived_reference_is_listed_in_trash(tmp_path, monkeypatch):
     assert any(item["kind"] == "reference" and item["id"] == reference["id"] for item in trash)
 
 
+def test_trash_payload_uses_one_query_and_preserves_kinds_order_and_ownership(tmp_path, monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    make_client(tmp_path, monkeypatch)
+    owner_id = app_module.DEFAULT_OWNER_ID
+    connection = app_module.connect()
+    connection.execute(
+        """INSERT INTO materials
+        (id, owner_id, title, difficulty, catti_type, language_pair, visibility, status, content_hash, created_at, updated_at)
+        VALUES ('trash-material', ?, 'Material', 'L2', 'ja-zh', 'ja-zh', 'private', 'archived', 'hash', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')""",
+        (owner_id,),
+    )
+    connection.execute(
+        """INSERT INTO translation_records
+        (id, owner_id, title, text, category, tags_json, visibility, status, archived, created_at, updated_at)
+        VALUES ('trash-translation', ?, 'Translation', 'text', 'category', '[]', 'private', 'draft', 1, '2026-01-02T00:00:00+00:00', '2026-01-02T00:00:00+00:00')""",
+        (owner_id,),
+    )
+    connection.execute(
+        """INSERT INTO terms
+        (id, owner_id, japanese, chinese, status, next_review_at, created_at, updated_at, archived)
+        VALUES ('trash-term', ?, 'Term', '词条', 'new', '2026-01-03T00:00:00+00:00', '2026-01-03T00:00:00+00:00', '2026-01-03T00:00:00+00:00', 1)""",
+        (owner_id,),
+    )
+    connection.execute(
+        """INSERT INTO sources
+        (id, owner_id, name, kind, trust_level, fetch_mode, rights_status, visibility, status, created_at)
+        VALUES ('trash-source', ?, 'Source', 'website', 'high', 'manual', 'cleared', 'private', 'archived', '2026-01-05T00:00:00+00:00')""",
+        (owner_id,),
+    )
+    connection.execute(
+        """INSERT INTO reference_translations
+        (id, material_id, text, source_label, verification_status, created_at, owner_id, archived, updated_at)
+        VALUES ('trash-reference', 'trash-material', 'reference text', 'Reference', 'verified', '2026-01-05T00:00:00+00:00', ?, 1, '2026-01-05T00:00:00+00:00')""",
+        (owner_id,),
+    )
+    connection.execute(
+        """INSERT INTO review_items
+        (id, owner_id, title, severity, status, next_review_at, created_at, archived, updated_at)
+        VALUES ('trash-review', ?, 'Review', 'major', 'new', '2026-01-06T00:00:00+00:00', '2026-01-06T00:00:00+00:00', 1, '2026-01-06T00:00:00+00:00')""",
+        (owner_id,),
+    )
+    connection.execute(
+        """INSERT INTO translation_records
+        (id, owner_id, title, text, category, tags_json, visibility, status, archived, created_at, updated_at)
+        VALUES ('other-owner-translation', 'other-owner', 'Private', 'text', 'category', '[]', 'private', 'draft', 1, '2099-01-01T00:00:00+00:00', '2099-01-01T00:00:00+00:00')"""
+    )
+    connection.commit()
+
+    class CountingConnection:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.queries = []
+
+        def execute(self, query, values=()):
+            self.queries.append(query)
+            return self.wrapped.execute(query, values)
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+    counted_connection = CountingConnection(connection)
+    owner_token = app_module.CURRENT_OWNER_ID.set(owner_id)
+    try:
+        items = app_module.trash_payload(counted_connection)
+    finally:
+        app_module.CURRENT_OWNER_ID.reset(owner_token)
+        connection.close()
+
+    assert len(counted_connection.queries) == 1
+    assert counted_connection.queries[0].count("UNION ALL") == 5
+    assert items == [
+        {"id": "trash-review", "name": "Review", "trashed_at": "2026-01-06T00:00:00+00:00", "kind": "review"},
+        {"id": "trash-source", "name": "Source", "trashed_at": "2026-01-05T00:00:00+00:00", "kind": "source"},
+        {"id": "trash-reference", "name": "Reference", "trashed_at": "2026-01-05T00:00:00+00:00", "kind": "reference"},
+        {"id": "trash-term", "name": "Term", "trashed_at": "2026-01-03T00:00:00+00:00", "kind": "term"},
+        {"id": "trash-translation", "name": "Translation", "trashed_at": "2026-01-02T00:00:00+00:00", "kind": "translation"},
+        {"id": "trash-material", "name": "Material", "trashed_at": "2026-01-01T00:00:00+00:00", "kind": "material"},
+    ]
+
+
 def test_blank_segment_draft_is_saved_and_stale_write_is_ignored(tmp_path, monkeypatch):
     client = make_client(tmp_path, monkeypatch)
     material = create_material(client)
