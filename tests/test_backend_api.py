@@ -68,6 +68,104 @@ def test_material_language_pair_is_persisted(tmp_path, monkeypatch):
     assert material["language_pair"] == "zh-ja"
     assert material["catti_type"] == "中译日"
 
+
+def test_smart_text_import_preview_is_reviewable_before_persisting(tmp_path, monkeypatch):
+    client = make_client(tmp_path, monkeypatch)
+    original_text = """
+    原文标题：学びを支える道具
+
+    来源：练习用转载文本
+
+    デジタル技術は人々の学び方を変えつつあり、使い手には判断力が求められる。
+
+    便利な道具ほど、目的を意識して使わなければ学習の質を高めることはできない。
+
+    第 1 页
+    """
+    before = client.get("/api/bootstrap").json()["materials"]
+
+    preview = client.post(
+        "/api/materials/import-text/preview",
+        json={"text": original_text, "mode": "smart", "language_pair": "ja-zh"},
+    )
+
+    assert preview.status_code == 200
+    result = preview.json()
+    assert result["mode"] == "smart"
+    assert result["detected_title"] == "学びを支える道具"
+    assert any(block["role"] == "metadata" and not block["included"] for block in result["blocks"])
+    assert any(block["role"] == "footer" and not block["included"] for block in result["blocks"])
+    assert client.get("/api/bootstrap").json()["materials"] == before
+
+    confirmed = client.post(
+        "/api/materials/import-text",
+        json={
+            "title": "学びを支える道具",
+            "topic": "教育",
+            "difficulty": "二级",
+            "catti_type": "日译中",
+            "language_pair": "ja-zh",
+            "recognition_mode": "smart",
+            "blocks": result["blocks"],
+        },
+    )
+
+    assert confirmed.status_code == 200
+    material = confirmed.json()
+    assert "来源" not in material["current_text"]
+    assert "第 1 页" not in material["current_text"]
+    assert material["current_text"].startswith("学びを支える道具")
+    assert len(material["segments"]) == 3
+
+
+def test_ai_text_import_preview_returns_editable_suggestions(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    provider = {
+        "id": "provider-test",
+        "label": "测试模型",
+        "provider_type": "openai_compatible",
+        "model": "test-model",
+        "base_url": "https://example.test/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    async def fake_completion(*_args, **_kwargs):
+        return json.dumps(
+            {
+                "detected_title": "AI 识别标题",
+                "blocks": [
+                    {"text": "AI 识别标题", "role": "title", "included": True, "confidence": 0.95},
+                    {"text": "これは確認用の本文です。", "role": "body", "included": True, "confidence": 0.84},
+                    {"text": "来源：示例", "role": "metadata", "included": False, "confidence": 0.91},
+                ],
+                "warnings": ["请核对术语和段落。"],
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(app_module, "get_api_key", lambda _provider: "test-key")
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    preview = asyncio.run(
+        app_module.ai_text_import_preview(
+            provider,
+            app_module.TextImportPreviewInput(
+                text="AI 识别标题\n\nこれは確認用の本文です。\n\n来源：示例",
+                mode="ai",
+                language_pair="ja-zh",
+            ),
+        )
+    )
+
+    assert preview["mode"] == "ai"
+    assert preview["detected_title"] == "AI 识别标题"
+    assert preview["blocks"][1]["text"] == "これは確認用の本文です。"
+    assert preview["blocks"][2]["included"] is False
+    assert preview["warnings"][0].startswith("AI 仅提供校准建议")
+
+
 def test_language_direction_inference_only_reclassifies_clear_chinese_text():
     app_module = importlib.import_module("backend.app")
     assert app_module.infer_language_pair("数字技术正在改变人们的学习方式，使用者需要保持判断力。") == "zh-ja"

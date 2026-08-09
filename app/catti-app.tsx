@@ -161,6 +161,24 @@ type WebImportPreview = {
   warnings: string[];
 };
 
+type TextImportBlock = {
+  id: string;
+  sort_order: number;
+  text: string;
+  role: "title" | "body" | "header" | "footer" | "metadata";
+  included: boolean;
+  confidence: number;
+};
+
+type TextImportPreview = {
+  mode: "smart" | "ai";
+  detected_title: string;
+  blocks: TextImportBlock[];
+  warnings: string[];
+  quality_score: number;
+  provider_label?: string;
+};
+
 type Provider = {
   id: string;
   label: string;
@@ -3100,6 +3118,7 @@ export function CattiApp() {
             {showAddMaterial && (
               <MaterialForm
                 sources={data.sources}
+                providers={data.providers}
                 onClose={() => setShowAddMaterial(false)}
                 onCreate={async (payload) => {
                   const material = await request<Material>("/api/materials", {
@@ -3140,6 +3159,22 @@ export function CattiApp() {
                   setMessage(
                     "校准后的网页原文、对齐参考译文与原始快照已导入私人资料库。",
                   );
+                }}
+                onPreviewText={(payload) =>
+                  request<TextImportPreview>("/api/materials/import-text/preview", {
+                    method: "POST",
+                    body: JSON.stringify(payload),
+                  })
+                }
+                onImportText={async (payload) => {
+                  const material = await request<Material>(
+                    "/api/materials/import-text",
+                    { method: "POST", body: JSON.stringify(payload) },
+                  );
+                  await refresh(true);
+                  setShowAddMaterial(false);
+                  setSelectedMaterialId(material.id);
+                  setMessage("已按确认后的文本块导入私人资料库。 ");
                 }}
               />
             )}
@@ -6639,28 +6674,76 @@ function SourceForm({
 
 function MaterialForm({
   sources,
+  providers,
   onClose,
   onCreate,
   onUpload,
   onPreviewUrl,
   onImportUrl,
+  onPreviewText,
+  onImportText,
 }: {
   sources: Source[];
+  providers: Provider[];
   onClose: () => void;
   onCreate: (payload: Record<string, string>) => Promise<void>;
   onUpload: (payload: FormData) => Promise<void>;
   onPreviewUrl: (payload: Record<string, unknown>) => Promise<WebImportPreview>;
   onImportUrl: (payload: Record<string, unknown>) => Promise<void>;
+  onPreviewText: (payload: Record<string, unknown>) => Promise<TextImportPreview>;
+  onImportText: (payload: Record<string, unknown>) => Promise<void>;
 }) {
   const [mode, setMode] = useState<"paste" | "file" | "url">("paste");
   const [languagePair, setLanguagePair] = useState<"ja-zh" | "zh-ja">(
     "ja-zh",
   );
+  const [pasteText, setPasteText] = useState("");
+  const [textImportMode, setTextImportMode] = useState<"direct" | "smart" | "ai">("direct");
+  const [textPreview, setTextPreview] = useState<TextImportPreview | null>(null);
+  const [textPreviewBusy, setTextPreviewBusy] = useState(false);
+  const [textPreviewError, setTextPreviewError] = useState("");
+  const [textAiProviderId, setTextAiProviderId] = useState("");
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const [webPreview, setWebPreview] = useState<WebImportPreview | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [wechatCaptureRequired, setWechatCaptureRequired] = useState(false);
   const [capturedContent, setCapturedContent] = useState("");
+
+  const availableTextAiProviders = providers.filter(
+    (provider) =>
+      Boolean(provider.enabled) &&
+      Boolean(provider.key_present) &&
+      !Boolean(provider.is_demo) &&
+      provider.connection_status === "verified",
+  );
+
+  const resetTextPreview = () => {
+    setTextPreview(null);
+    setTextPreviewError("");
+  };
+
+  const updateTextBlock = (id: string, update: Partial<TextImportBlock>) =>
+    setTextPreview((current) =>
+      current
+        ? {
+            ...current,
+            blocks: current.blocks.map((block) =>
+              block.id === id ? { ...block, ...update } : block,
+            ),
+          }
+        : current,
+    );
+
+  const moveTextBlock = (index: number, direction: -1 | 1) =>
+    setTextPreview((current) => {
+      if (!current) return current;
+      const target = index + direction;
+      if (target < 0 || target >= current.blocks.length) return current;
+      const blocks = current.blocks.slice();
+      [blocks[index], blocks[target]] = [blocks[target], blocks[index]];
+      return { ...current, blocks };
+    });
 
   const updateWebPair = (id: string, update: Partial<WebImportPair>) =>
     setWebPreview((current) =>
@@ -6710,9 +6793,75 @@ function MaterialForm({
       catti_type: languagePair === "zh-ja" ? "中译日" : "日译中",
     };
     if (mode === "paste") {
+      const text = pasteText.trim();
+      if (!text) {
+        setTextPreviewError("请先粘贴需要导入的原文。");
+        return;
+      }
+      if (textImportMode !== "direct") {
+        if (!textPreview) {
+          if (textImportMode === "ai" && !textAiProviderId) {
+            setTextPreviewError("请先选择一个已完成连接测试的模型。 ");
+            return;
+          }
+          setTextPreviewBusy(true);
+          setTextPreviewError("");
+          try {
+            const preview = await onPreviewText({
+              text,
+              title: common.title,
+              language_pair: languagePair,
+              mode: textImportMode,
+              ...(textImportMode === "ai"
+                ? { provider_id: textAiProviderId }
+                : {}),
+            });
+            setTextPreview(preview);
+            if (
+              preview.detected_title &&
+              titleInputRef.current &&
+              !titleInputRef.current.value.trim()
+            ) {
+              titleInputRef.current.value = preview.detected_title;
+            }
+          } catch (error) {
+            setTextPreviewError(
+              error instanceof Error ? error.message : "文本识别失败",
+            );
+          } finally {
+            setTextPreviewBusy(false);
+          }
+          return;
+        }
+        const confirmedBlocks = textPreview.blocks
+          .map((block, index) => ({ ...block, sort_order: index + 1 }))
+          .filter(
+            (block) =>
+              block.included &&
+              block.text.trim() &&
+              (block.role === "title" || block.role === "body"),
+          );
+        if (
+          !confirmedBlocks.some(
+            (block) => block.role === "title" || block.role === "body",
+          )
+        ) {
+          setTextPreviewError("请至少保留一个标题或正文块后再导入。 ");
+          return;
+        }
+        await onImportText({
+          ...common,
+          title: String(form.get("title") || "").trim(),
+          source_url: String(form.get("source_url") || ""),
+          difficulty: "二级",
+          recognition_mode: textPreview.mode,
+          blocks: confirmedBlocks,
+        });
+        return;
+      }
       await onCreate({
         ...common,
-        text: String(form.get("text")),
+        text,
         source_url: String(form.get("source_url")),
         difficulty: "二级",
       });
@@ -6797,6 +6946,7 @@ function MaterialForm({
             setPreviewError("");
             setWechatCaptureRequired(false);
             setCapturedContent("");
+            resetTextPreview();
           }}
         >
           粘贴文本
@@ -6810,6 +6960,7 @@ function MaterialForm({
             setPreviewError("");
             setWechatCaptureRequired(false);
             setCapturedContent("");
+            resetTextPreview();
           }}
         >
           导入文件
@@ -6820,6 +6971,7 @@ function MaterialForm({
           onClick={() => {
             setMode("url");
             setPreviewError("");
+            resetTextPreview();
           }}
         >
           导入网页
@@ -6828,7 +6980,14 @@ function MaterialForm({
       <div className="form-two">
         <label>
           标题
-          <input name="title" required placeholder="材料标题" />
+          <input
+            name="title"
+            ref={titleInputRef}
+            required={
+              mode !== "paste" || textImportMode === "direct" || Boolean(textPreview)
+            }
+            placeholder="材料标题"
+          />
         </label>
         <label>
           主题
@@ -6841,9 +7000,10 @@ function MaterialForm({
           name="language_pair"
           value={languagePair}
           disabled={Boolean(webPreview)}
-          onChange={(event) =>
-            setLanguagePair(event.target.value as "ja-zh" | "zh-ja")
-          }
+          onChange={(event) => {
+            setLanguagePair(event.target.value as "ja-zh" | "zh-ja");
+            resetTextPreview();
+          }}
         >
           <option value="ja-zh">日译中</option>
           <option value="zh-ja">中译日</option>
@@ -6862,6 +7022,81 @@ function MaterialForm({
       </label>
       {mode === "paste" && (
         <>
+          <div
+            className="calibration-options text-import-options"
+            role="radiogroup"
+            aria-label="粘贴文本处理方式"
+          >
+            <span>导入处理</span>
+            <label>
+              <input
+                type="radio"
+                name="text_import_mode"
+                checked={textImportMode === "direct"}
+                onChange={() => {
+                  setTextImportMode("direct");
+                  resetTextPreview();
+                }}
+              />
+              直接导入
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="text_import_mode"
+                checked={textImportMode === "smart"}
+                onChange={() => {
+                  setTextImportMode("smart");
+                  resetTextPreview();
+                }}
+              />
+              智能识别后确认
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="text_import_mode"
+                checked={textImportMode === "ai"}
+                onChange={() => {
+                  setTextImportMode("ai");
+                  resetTextPreview();
+                }}
+              />
+              AI 辅助校准后确认
+            </label>
+          </div>
+          {textImportMode === "smart" && (
+            <p className="form-note">
+              系统会按段落识别标题、正文和可能的来源说明；结果不会自动保存，需由你逐段确认。
+            </p>
+          )}
+          {textImportMode === "ai" && (
+            <label>
+              用于 AI 校准的模型
+              <select
+                value={textAiProviderId}
+                onChange={(event) => {
+                  setTextAiProviderId(event.target.value);
+                  resetTextPreview();
+                }}
+              >
+                <option value="">选择已测试模型…</option>
+                {availableTextAiProviders.map((provider) => (
+                  <option value={provider.id} key={provider.id}>
+                    {provider.label} · {provider.model}
+                  </option>
+                ))}
+              </select>
+              <small className="form-note">
+                仅在你点击“AI 校准并进入确认”后，原文才会发送给所选模型；AI 只给建议，不会自动导入。
+              </small>
+            </label>
+          )}
+          {textImportMode === "ai" && !availableTextAiProviders.length && (
+            <p className="web-import-warning" role="status">
+              暂无已完成连接测试的模型。请先到“配置模型”保存并测试一个模型，或改用智能识别。
+            </p>
+          )}
           <label>
             原文 URL（可选）
             <input name="source_url" placeholder="https://…" />
@@ -6871,9 +7106,153 @@ function MaterialForm({
             <textarea
               name="text"
               required
+              value={pasteText}
+              onChange={(event) => {
+                setPasteText(event.target.value);
+                resetTextPreview();
+              }}
               placeholder={`粘贴${languagePair === "zh-ja" ? "中文" : "日文"}原文，导入后仍可通过“保存原文”创建修订版本。`}
             />
           </label>
+          {textPreviewError && (
+            <p className="web-import-error" role="alert">
+              {textPreviewError}
+            </p>
+          )}
+          {textPreview && (
+            <section className="calibration-panel text-calibration" aria-label="文本导入校准台">
+              <div className="section-title">
+                <div>
+                  <p className="eyebrow">
+                    {textPreview.mode === "ai" ? "AI 文本校准" : "智能文本识别"}
+                  </p>
+                  <h2>确认后才会导入</h2>
+                  <p className="calibration-note">
+                    识别质量 {Math.round(textPreview.quality_score * 100)}%
+                    {textPreview.provider_label
+                      ? ` · 建议模型：${textPreview.provider_label}`
+                      : " · 规则识别"}
+                  </p>
+                </div>
+                <button type="button" className="secondary-button" onClick={resetTextPreview}>
+                  重新识别
+                </button>
+              </div>
+              {textPreview.detected_title && (
+                <p className="web-detected-title">
+                  识别标题：{textPreview.detected_title}{" "}
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      if (titleInputRef.current) {
+                        titleInputRef.current.value = textPreview.detected_title;
+                      }
+                    }}
+                  >
+                    使用此标题
+                  </button>
+                </p>
+              )}
+              {textPreview.warnings.map((warning, index) => (
+                <p className="web-import-warning" key={`${warning}-${index}`}>
+                  {warning}
+                </p>
+              ))}
+              <p className="calibration-note">
+                只有标为“标题”或“正文”且勾选“导入”的文本块会保存；若要保留来源或页眉内容，请先改为正文。
+              </p>
+              <div className="calibration-blocks">
+                {textPreview.blocks.map((block, index) => (
+                  <div
+                    className={`calibration-block ${block.included ? "included" : "excluded"}`}
+                    key={block.id}
+                  >
+                    <div className="calibration-block-head">
+                      <span>文本块 {index + 1}</span>
+                      <span>置信度 {Math.round(block.confidence * 100)}%</span>
+                      <select
+                        aria-label={`第 ${index + 1} 个文本块类型`}
+                        value={block.role}
+                        onChange={(event) =>
+                          updateTextBlock(block.id, {
+                            role: event.target.value as TextImportBlock["role"],
+                          })
+                        }
+                      >
+                        <option value="title">标题</option>
+                        <option value="body">正文</option>
+                        <option value="header">页眉</option>
+                        <option value="footer">页脚</option>
+                        <option value="metadata">来源/说明</option>
+                      </select>
+                      <label className="block-include">
+                        <input
+                          type="checkbox"
+                          checked={block.included}
+                          onChange={(event) =>
+                            updateTextBlock(block.id, {
+                              included: event.target.checked,
+                            })
+                          }
+                        />
+                        导入
+                      </label>
+                    </div>
+                    <textarea
+                      aria-label={`第 ${index + 1} 个文本块`}
+                      value={block.text}
+                      onChange={(event) =>
+                        updateTextBlock(block.id, { text: event.target.value })
+                      }
+                    />
+                    <div className="calibration-actions">
+                      <button
+                        type="button"
+                        disabled={index === 0}
+                        onClick={() => moveTextBlock(index, -1)}
+                      >
+                        上移
+                      </button>
+                      <button
+                        type="button"
+                        disabled={index === textPreview.blocks.length - 1}
+                        onClick={() => moveTextBlock(index, 1)}
+                      >
+                        下移
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() =>
+                  setTextPreview((current) =>
+                    current
+                      ? {
+                          ...current,
+                          blocks: [
+                            ...current.blocks,
+                            {
+                              id: `local-text-${Date.now()}`,
+                              sort_order: current.blocks.length + 1,
+                              text: "",
+                              role: "body",
+                              included: true,
+                              confidence: 0.5,
+                            },
+                          ],
+                        }
+                      : current,
+                  )
+                }
+              >
+                添加文本块
+              </button>
+            </section>
+          )}
         </>
       )}
       {mode === "file" && (
@@ -7103,6 +7482,7 @@ function MaterialForm({
         type="submit"
         disabled={
           previewBusy ||
+          textPreviewBusy ||
           (mode === "url" &&
             wechatCaptureRequired &&
             !capturedContent.trim())
@@ -7116,9 +7496,19 @@ function MaterialForm({
               : previewBusy
                 ? "正在分析网页…"
                 : wechatCaptureRequired
-                  ? "分析已复制正文"
+                ? "分析已复制正文"
                 : "分析网页内容"
-            : "导入私人资料库"}
+            : textPreview
+              ? "确认校准并导入"
+              : textPreviewBusy
+                ? textImportMode === "ai"
+                  ? "正在 AI 校准…"
+                  : "正在智能识别…"
+                : textImportMode === "smart"
+                  ? "智能识别并进入确认"
+                  : textImportMode === "ai"
+                    ? "AI 校准并进入确认"
+                    : "导入私人资料库"}
       </button>
     </form>
   );

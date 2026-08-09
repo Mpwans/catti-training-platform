@@ -1332,6 +1332,31 @@ class ApplyExtractionInput(BaseModel):
     reason: str = "导入校准后保存"
 
 
+class TextImportPreviewInput(BaseModel):
+    text: str = Field(min_length=1, max_length=200_000)
+    title: str = Field(default="", max_length=160)
+    language_pair: Literal["ja-zh", "zh-ja"] = "ja-zh"
+    mode: Literal["smart", "ai"] = "smart"
+    provider_id: str | None = None
+
+
+class TextImportBlockInput(BaseModel):
+    id: str | None = None
+    sort_order: int = Field(default=0, ge=0)
+    text: str = Field(min_length=1, max_length=200_000)
+    role: Literal["title", "body", "header", "footer", "metadata"] = "body"
+    included: bool = True
+    confidence: float = Field(default=0.7, ge=0, le=1)
+
+
+class TextImportConfirmInput(MaterialMetadataInput):
+    reference_text: str | None = None
+    reference_label: str = "用户录入参考译文"
+    reference_source_url: str | None = None
+    recognition_mode: Literal["smart", "ai"]
+    blocks: list[TextImportBlockInput] = Field(min_length=1, max_length=500)
+
+
 class ProviderInput(BaseModel):
     label: str = Field(min_length=1, max_length=80)
     provider_type: Literal["openai", "deepseek", "openai_compatible"] = "openai_compatible"
@@ -2995,6 +3020,192 @@ WECHAT_NOISE_PATTERN = re.compile(
 
 def clean_web_block_text(value: str) -> str:
     return re.sub(r"[\t\f\v\u00a0 ]+", " ", value).strip()
+
+
+TEXT_IMPORT_AI_MAX_CHARACTERS = 60_000
+TEXT_IMPORT_METADATA_LABELS = (
+    "来源",
+    "出处",
+    "作者",
+    "编辑",
+    "校对",
+    "发布时间",
+    "发布",
+    "日期",
+    "字数",
+    "版权",
+    "版权声明",
+    "免责声明",
+    "微信公众号",
+    "微信号",
+    "参考译文",
+    "译文",
+    "翻译",
+)
+TEXT_IMPORT_TITLE_LABELS = ("标题", "原文标题", "日文标题", "中文标题")
+TEXT_IMPORT_NOISE_PATTERN = re.compile(
+    r"^(?:注[：:]|免责声明|本文仅供|原文和翻译内容不代表|"
+    r"(?:欢迎|请).*(?:关注|扫码)|公众号|微信号|编辑[：:]|校对[：:]|"
+    r"转载(?:请|需)|版权(?:归|所有)|阅读原文)"
+)
+
+
+def clean_text_import_block(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[\t\f\v\u00a0 ]+", " ", line).strip() for line in normalized.split("\n")]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def split_text_import_blocks(value: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKC", value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    paragraphs = [clean_text_import_block(item) for item in re.split(r"\n\s*\n+", normalized)]
+    paragraphs = [item for item in paragraphs if item]
+    # A copied web or PDF excerpt frequently has only physical line breaks.
+    # Keep each line reviewable instead of guessing how to merge it; the user
+    # can combine or reorder blocks in the confirmation panel.
+    if len(paragraphs) <= 1:
+        paragraphs = [clean_text_import_block(item) for item in normalized.splitlines()]
+        paragraphs = [item for item in paragraphs if item]
+    return paragraphs
+
+
+def compact_text_import_block(value: str) -> str:
+    return re.sub(r"\s+|\d+", "", value).lower()
+
+
+def text_import_block_role(text: str, index: int, repeated: bool, has_title: bool) -> tuple[str, bool, float, str]:
+    normalized = text.strip()
+    one_line = normalized.replace("\n", " ")
+    label_match = re.match(r"^([^：:]{1,20})[：:]\s*(.*)$", one_line)
+    if label_match:
+        label, value = label_match.group(1).strip(), label_match.group(2).strip()
+        if label in TEXT_IMPORT_TITLE_LABELS and value:
+            return "title", True, 0.98, value
+        if label in TEXT_IMPORT_METADATA_LABELS:
+            return "metadata", False, 0.98, value or one_line
+    if re.fullmatch(r"(?:第?\s*\d+\s*(?:页|/\s*\d+)?|\d+)", one_line):
+        return "footer", False, 0.99, normalized
+    if TEXT_IMPORT_NOISE_PATTERN.search(one_line):
+        return "metadata", False, 0.93, normalized
+    if repeated:
+        return ("header" if index == 0 else "footer"), False, 0.88, normalized
+    compact = re.sub(r"\s+", "", one_line)
+    if not has_title and index <= 1 and 1 <= len(compact) <= 120 and not re.search(r"[。！？!?]$", compact):
+        return "title", True, 0.74, normalized
+    return "body", True, 0.76, normalized
+
+
+def smart_text_import_preview(text: str) -> dict[str, Any]:
+    raw_blocks = split_text_import_blocks(text)
+    occurrences: dict[str, int] = {}
+    for item in raw_blocks:
+        key = compact_text_import_block(item)
+        if key:
+            occurrences[key] = occurrences.get(key, 0) + 1
+    blocks: list[dict[str, Any]] = []
+    detected_title = ""
+    has_title = False
+    excluded_count = 0
+    for index, item in enumerate(raw_blocks, 1):
+        key = compact_text_import_block(item)
+        role, included, confidence, cleaned = text_import_block_role(
+            item,
+            index - 1,
+            occurrences.get(key, 0) >= 2,
+            has_title,
+        )
+        if not cleaned:
+            continue
+        if role == "title" and not detected_title:
+            detected_title = cleaned.replace("\n", " ")
+            has_title = True
+        if not included:
+            excluded_count += 1
+        blocks.append(
+            {
+                "id": f"smart-text-{len(blocks) + 1}",
+                "sort_order": len(blocks) + 1,
+                "text": cleaned,
+                "role": role,
+                "included": included,
+                "confidence": confidence,
+            }
+        )
+    if not blocks:
+        raise HTTPException(status_code=422, detail="未识别到可确认的文本块")
+    body_characters = sum(
+        len(block["text"]) for block in blocks if block["included"] and block["role"] in {"title", "body"}
+    )
+    total_characters = sum(len(block["text"]) for block in blocks) or 1
+    quality_score = round(min(1, (body_characters / total_characters) * min(1, body_characters / 350)), 2)
+    warnings = [
+        f"已按段落整理为 {len(blocks)} 个可编辑文本块；确认前请逐段检查内容和顺序。"
+    ]
+    if excluded_count:
+        warnings.append(f"已将 {excluded_count} 个疑似页眉、页脚、来源或说明块默认排除；如识别有误可改回正文。")
+    if not detected_title:
+        warnings.append("未可靠识别标题；可继续使用你填写的材料标题。")
+    return {
+        "mode": "smart",
+        "detected_title": detected_title,
+        "blocks": blocks,
+        "warnings": warnings,
+        "quality_score": quality_score,
+    }
+
+
+def normalize_ai_text_import_preview(data: dict[str, Any], source_text: str) -> dict[str, Any]:
+    raw_blocks = data.get("blocks")
+    if not isinstance(raw_blocks, list):
+        raise ValueError("模型没有返回 blocks 数组")
+    blocks: list[dict[str, Any]] = []
+    total_output_length = 0
+    allowed_roles = {"title", "body", "header", "footer", "metadata"}
+    for item in raw_blocks:
+        if not isinstance(item, dict):
+            continue
+        cleaned = clean_text_import_block(str(item.get("text") or ""))
+        if not cleaned:
+            continue
+        total_output_length += len(cleaned)
+        if total_output_length > max(2_000, len(source_text) * 2):
+            raise ValueError("模型返回的校准内容异常过长")
+        role = str(item.get("role") or "body")
+        if role not in allowed_roles:
+            role = "body"
+        confidence_value = item.get("confidence", 0.7)
+        try:
+            confidence = max(0.0, min(1.0, float(confidence_value)))
+        except (TypeError, ValueError):
+            confidence = 0.7
+        included_value = item.get("included", role in {"title", "body"})
+        included = included_value if isinstance(included_value, bool) else str(included_value).lower() not in {"0", "false", "no"}
+        blocks.append(
+            {
+                "id": f"ai-text-{len(blocks) + 1}",
+                "sort_order": len(blocks) + 1,
+                "text": cleaned,
+                "role": role,
+                "included": included,
+                "confidence": round(confidence, 2),
+            }
+        )
+    if not blocks or not any(block["included"] and block["role"] in {"title", "body"} for block in blocks):
+        raise ValueError("模型没有返回可导入的标题或正文块")
+    detected_title = clean_text_import_block(str(data.get("detected_title") or "")).replace("\n", " ")
+    if not detected_title:
+        detected_title = next((block["text"].replace("\n", " ") for block in blocks if block["role"] == "title"), "")
+    warnings = [str(item).strip() for item in data.get("warnings", []) if str(item).strip()][:6]
+    warnings.insert(0, "AI 仅提供校准建议；请逐段确认，不会自动保存或替你提交。")
+    return {
+        "mode": "ai",
+        "detected_title": detected_title,
+        "blocks": blocks,
+        "warnings": warnings,
+        "quality_score": round(
+            sum(block["confidence"] for block in blocks) / len(blocks), 2
+        ),
+    }
 
 
 def is_wechat_noise(text: str) -> bool:
@@ -4851,6 +5062,60 @@ def create_material(payload: MaterialInput) -> dict[str, Any]:
     return persist_material(payload)
 
 
+@app.post("/api/materials/import-text/preview")
+async def preview_text_import(payload: TextImportPreviewInput) -> dict[str, Any]:
+    if payload.mode == "smart":
+        return smart_text_import_preview(payload.text)
+    if not payload.provider_id:
+        raise HTTPException(status_code=422, detail="请选择一个已完成连接测试的模型，再进行 AI 校准。")
+    connection = connect()
+    provider = row(
+        connection,
+        """SELECT * FROM provider_profiles
+        WHERE id = ? AND owner_id = ? AND enabled = 1 AND is_demo = 0
+          AND connection_status = 'verified'""",
+        (payload.provider_id, OWNER_ID),
+    )
+    connection.close()
+    if not provider:
+        raise HTTPException(status_code=422, detail="所选模型不可用；请先在模型配置中保存并完成连接测试。")
+    preview = await ai_text_import_preview(provider, payload)
+    preview["provider_label"] = provider["label"]
+    return preview
+
+
+@app.post("/api/materials/import-text")
+def create_confirmed_text_import(payload: TextImportConfirmInput) -> dict[str, Any]:
+    ordered_blocks = sorted(enumerate(payload.blocks), key=lambda item: (item[1].sort_order, item[0]))
+    included = [
+        block
+        for _, block in ordered_blocks
+        if block.included and block.role in {"title", "body"} and block.text.strip()
+    ]
+    text = "\n\n".join(block.text.strip() for block in included)
+    if not text:
+        raise HTTPException(status_code=422, detail="请至少保留一个标题或正文块后再导入。")
+    material = MaterialInput(
+        title=payload.title,
+        text=text,
+        source_id=payload.source_id or None,
+        source_url=payload.source_url or None,
+        topic=payload.topic,
+        difficulty=payload.difficulty,
+        catti_type=payload.catti_type,
+        language_pair=payload.language_pair,
+        reference_text=payload.reference_text or None,
+        reference_label=payload.reference_label,
+        reference_source_url=payload.reference_source_url or None,
+    )
+    extraction_method = (
+        "text_ai_calibrated"
+        if payload.recognition_mode == "ai"
+        else "text_smart_recognized"
+    )
+    return persist_material(material, extraction_method=extraction_method)
+
+
 @app.post("/api/materials/upload")
 async def upload_material(
     file: UploadFile = File(...),
@@ -5868,6 +6133,67 @@ async def raw_chat_completion(provider: dict[str, Any], api_key: str, messages: 
         finish_reason = choice.get("finish_reason", "unknown")
         raise ValueError(f"模型未返回可用文本（finish_reason={finish_reason}，响应包含字段：{', '.join(message.keys()) or '无'}）")
     return content
+
+
+async def ai_text_import_preview(provider: dict[str, Any], payload: TextImportPreviewInput) -> dict[str, Any]:
+    if len(payload.text) > TEXT_IMPORT_AI_MAX_CHARACTERS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"AI 校准一次最多处理 {TEXT_IMPORT_AI_MAX_CHARACTERS:,} 个字符；请先拆分文本或改用智能识别。",
+        )
+    api_key = get_api_key(provider)
+    if not api_key:
+        raise HTTPException(status_code=422, detail="未能读取该模型的 API Key，请重新保存并测试模型配置。")
+    source_label = "中文原文" if payload.language_pair == "zh-ja" else "日文原文"
+    instructions = (
+        "你是翻译训练材料的导入校准助手。只输出一个 JSON 对象，不要输出 Markdown、解释或思考过程。"
+        "不得翻译、改写、概括、补写或删除原文的实质内容；你的职责仅是恢复段落、标记标题/正文/页眉/页脚/元数据，并给出是否默认保留的建议。"
+        "输出格式必须是："
+        '{"detected_title":"", "blocks":[{"text":"","role":"title|body|header|footer|metadata","included":true,"confidence":0.0}],"warnings":[""]}。'
+        "所有 block.text 必须来自输入原文；不确定时保留为 body 并在 warnings 说明。"
+    )
+    messages = [
+        {"role": "system", "content": instructions},
+        {
+            "role": "user",
+            "content": f"请校准以下{source_label}，供用户逐段确认后再导入：\n\n【原始文本】\n{payload.text}",
+        },
+    ]
+
+    async def request_preview(active_provider: dict[str, Any], active_messages: list[dict[str, str]]) -> dict[str, Any]:
+        content = await raw_chat_completion(
+            active_provider,
+            api_key,
+            active_messages,
+            max_tokens=8_000,
+            json_mode=True,
+        )
+        return normalize_ai_text_import_preview(parse_model_json(content), payload.text)
+
+    try:
+        try:
+            return await request_preview(provider, messages)
+        except Exception as first_error:
+            retry_messages = [
+                {
+                    "role": "system",
+                    "content": "上次输出不符合要求。只输出完整 JSON 对象；不得翻译、改写或编造原文。" + instructions,
+                },
+                messages[1],
+            ]
+            active_provider = (
+                {**provider, "thinking_mode": "disabled", "reasoning_effort": "standard"}
+                if is_reasoning_exhaustion(first_error)
+                else provider
+            )
+            return await request_preview(active_provider, retry_messages)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"AI 校准失败：{readable_model_error(error, provider.get('timeout_seconds'))}",
+        ) from error
 
 
 @app.post("/api/providers/{provider_id}/test")
