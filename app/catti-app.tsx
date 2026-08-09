@@ -161,21 +161,13 @@ type WebImportPreview = {
   warnings: string[];
 };
 
-type TextImportBlock = {
-  id: string;
-  sort_order: number;
-  text: string;
-  role: "title" | "body" | "header" | "footer" | "metadata";
-  included: boolean;
-  confidence: number;
-};
-
 type TextImportPreview = {
   mode: "smart" | "ai";
+  language_pair: "ja-zh" | "zh-ja";
   detected_title: string;
-  blocks: TextImportBlock[];
+  reference_label: string;
+  pairs: WebImportPair[];
   warnings: string[];
-  quality_score: number;
   provider_label?: string;
 };
 
@@ -3174,7 +3166,7 @@ export function CattiApp() {
                   await refresh(true);
                   setShowAddMaterial(false);
                   setSelectedMaterialId(material.id);
-                  setMessage("已按确认后的文本块导入私人资料库。 ");
+                  setMessage("已按确认后的双语段落导入资料库，参考译文已同步保存。 ");
                 }}
               />
             )}
@@ -6723,27 +6715,39 @@ function MaterialForm({
     setTextPreviewError("");
   };
 
-  const updateTextBlock = (id: string, update: Partial<TextImportBlock>) =>
+  const updateTextPair = (id: string, update: Partial<WebImportPair>) =>
     setTextPreview((current) =>
       current
         ? {
             ...current,
-            blocks: current.blocks.map((block) =>
-              block.id === id ? { ...block, ...update } : block,
+            pairs: current.pairs.map((pair) =>
+              pair.id === id ? { ...pair, ...update } : pair,
             ),
           }
         : current,
     );
 
-  const moveTextBlock = (index: number, direction: -1 | 1) =>
+  const moveTextPair = (index: number, direction: -1 | 1) =>
     setTextPreview((current) => {
       if (!current) return current;
       const target = index + direction;
-      if (target < 0 || target >= current.blocks.length) return current;
-      const blocks = current.blocks.slice();
-      [blocks[index], blocks[target]] = [blocks[target], blocks[index]];
-      return { ...current, blocks };
+      if (target < 0 || target >= current.pairs.length) return current;
+      const pairs = current.pairs.slice();
+      [pairs[index], pairs[target]] = [pairs[target], pairs[index]];
+      return { ...current, pairs };
     });
+
+  const swapTextDirection = () => {
+    if (!textPreview) return;
+    const language_pair =
+      textPreview.language_pair === "zh-ja" ? "ja-zh" : "zh-ja";
+    setLanguagePair(language_pair);
+    setTextPreview({
+      ...textPreview,
+      language_pair,
+      pairs: swapBilingualPairs(textPreview.pairs),
+    });
+  };
 
   const updateWebPair = (id: string, update: Partial<WebImportPair>) =>
     setWebPreview((current) =>
@@ -6817,6 +6821,7 @@ function MaterialForm({
                 : {}),
             });
             setTextPreview(preview);
+            setLanguagePair(preview.language_pair);
             if (
               preview.detected_title &&
               titleInputRef.current &&
@@ -6833,20 +6838,15 @@ function MaterialForm({
           }
           return;
         }
-        const confirmedBlocks = textPreview.blocks
-          .map((block, index) => ({ ...block, sort_order: index + 1 }))
-          .filter(
-            (block) =>
-              block.included &&
-              block.text.trim() &&
-              (block.role === "title" || block.role === "body"),
-          );
-        if (
-          !confirmedBlocks.some(
-            (block) => block.role === "title" || block.role === "body",
-          )
-        ) {
-          setTextPreviewError("请至少保留一个标题或正文块后再导入。 ");
+        const confirmedPairs = textPreview.pairs.filter(
+          (pair) => pair.included && pair.source_text.trim(),
+        );
+        if (!confirmedPairs.length) {
+          setTextPreviewError("请至少保留一组有原文内容的双语段落。 ");
+          return;
+        }
+        if (!confirmedPairs.some((pair) => pair.reference_text.trim())) {
+          setTextPreviewError("请至少保留一组包含参考译文的双语段落。 ");
           return;
         }
         await onImportText({
@@ -6854,8 +6854,12 @@ function MaterialForm({
           title: String(form.get("title") || "").trim(),
           source_url: String(form.get("source_url") || ""),
           difficulty: "二级",
+          language_pair: textPreview.language_pair,
+          catti_type:
+            textPreview.language_pair === "zh-ja" ? "中译日" : "日译中",
           recognition_mode: textPreview.mode,
-          blocks: confirmedBlocks,
+          reference_label: textPreview.reference_label,
+          pairs: confirmedPairs,
         });
         return;
       }
@@ -6999,7 +7003,7 @@ function MaterialForm({
         <select
           name="language_pair"
           value={languagePair}
-          disabled={Boolean(webPreview)}
+          disabled={Boolean(webPreview || textPreview)}
           onChange={(event) => {
             setLanguagePair(event.target.value as "ja-zh" | "zh-ja");
             resetTextPreview();
@@ -7050,7 +7054,7 @@ function MaterialForm({
                   resetTextPreview();
                 }}
               />
-              智能识别后确认
+              智能识别双语段落后确认
             </label>
             <label>
               <input
@@ -7062,17 +7066,17 @@ function MaterialForm({
                   resetTextPreview();
                 }}
               />
-              AI 辅助校准后确认
+              AI 辅助双语配对后确认
             </label>
           </div>
           {textImportMode === "smart" && (
             <p className="form-note">
-              系统会按段落识别标题、正文和可能的来源说明；结果不会自动保存，需由你逐段确认。
+              系统会识别交替出现的中日原文和译文段落，并在导入前让你逐组确认；结果不会自动保存。
             </p>
           )}
           {textImportMode === "ai" && (
             <label>
-              用于 AI 校准的模型
+              用于 AI 双语配对的模型
               <select
                 value={textAiProviderId}
                 onChange={(event) => {
@@ -7088,7 +7092,7 @@ function MaterialForm({
                 ))}
               </select>
               <small className="form-note">
-                仅在你点击“AI 校准并进入确认”后，原文才会发送给所选模型；AI 只给建议，不会自动导入。
+                仅在你点击“AI 配对并进入确认”后，粘贴的双语文本才会发送给所选模型；AI 只给配对建议，不会自动导入。
               </small>
             </label>
           )}
@@ -7102,7 +7106,11 @@ function MaterialForm({
             <input name="source_url" placeholder="https://…" />
           </label>
           <label>
-            {languagePair === "zh-ja" ? "中文原文" : "日文原文"}
+            {textImportMode === "direct"
+              ? languagePair === "zh-ja"
+                ? "中文原文"
+                : "日文原文"
+              : "交替的原文与译文"}
             <textarea
               name="text"
               required
@@ -7111,7 +7119,11 @@ function MaterialForm({
                 setPasteText(event.target.value);
                 resetTextPreview();
               }}
-              placeholder={`粘贴${languagePair === "zh-ja" ? "中文" : "日文"}原文，导入后仍可通过“保存原文”创建修订版本。`}
+              placeholder={
+                textImportMode === "direct"
+                  ? `粘贴${languagePair === "zh-ja" ? "中文" : "日文"}原文，导入后仍可通过“保存原文”创建修订版本。`
+                  : "保留段落换行粘贴：原文段落、对应译文段落、下一段原文、下一段译文……"
+              }
             />
           </label>
           {textPreviewError && (
@@ -7120,23 +7132,43 @@ function MaterialForm({
             </p>
           )}
           {textPreview && (
-            <section className="calibration-panel text-calibration" aria-label="文本导入校准台">
-              <div className="section-title">
+            <section
+              className="web-calibration text-pair-calibration"
+              aria-label="双语文本识别确认"
+            >
+              <div className="web-calibration-heading">
                 <div>
                   <p className="eyebrow">
-                    {textPreview.mode === "ai" ? "AI 文本校准" : "智能文本识别"}
+                    {textPreview.mode === "ai" ? "AI 双语配对" : "智能双语识别"}
                   </p>
-                  <h2>确认后才会导入</h2>
-                  <p className="calibration-note">
-                    识别质量 {Math.round(textPreview.quality_score * 100)}%
+                  <h3>确认原文与参考译文的段落配对</h3>
+                  <p>
+                    已识别 {textPreview.pairs.length} 组
+                    <span> · </span>
+                    {textPreview.language_pair === "zh-ja"
+                      ? "中文原文 → 日文参考译文"
+                      : "日文原文 → 中文参考译文"}
                     {textPreview.provider_label
-                      ? ` · 建议模型：${textPreview.provider_label}`
-                      : " · 规则识别"}
+                      ? ` · 模型：${textPreview.provider_label}`
+                      : " · 本地规则识别"}
                   </p>
                 </div>
-                <button type="button" className="secondary-button" onClick={resetTextPreview}>
-                  重新识别
-                </button>
+                <div className="text-pair-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={swapTextDirection}
+                  >
+                    交换原文与译文
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={resetTextPreview}
+                  >
+                    重新识别
+                  </button>
+                </div>
               </div>
               {textPreview.detected_title && (
                 <p className="web-detected-title">
@@ -7160,66 +7192,69 @@ function MaterialForm({
                 </p>
               ))}
               <p className="calibration-note">
-                只有标为“标题”或“正文”且勾选“导入”的文本块会保存；若要保留来源或页眉内容，请先改为正文。
+                确认保留的左侧原文会进入练习资料库，右侧译文会保存为该材料的参考译文；可直接修改、移动、删掉或补充每一组。
               </p>
-              <div className="calibration-blocks">
-                {textPreview.blocks.map((block, index) => (
+              <div className="web-pair-labels" aria-hidden="true">
+                <span>
+                  {textPreview.language_pair === "zh-ja" ? "中文原文" : "日文原文"}
+                </span>
+                <span>
+                  {textPreview.language_pair === "zh-ja"
+                    ? "日文参考译文"
+                    : "中文参考译文"}
+                </span>
+              </div>
+              <div className="web-pair-list">
+                {textPreview.pairs.map((pair, index) => (
                   <div
-                    className={`calibration-block ${block.included ? "included" : "excluded"}`}
-                    key={block.id}
+                    className={`web-pair-row ${pair.included ? "" : "excluded"}`}
+                    key={pair.id}
                   >
-                    <div className="calibration-block-head">
-                      <span>文本块 {index + 1}</span>
-                      <span>置信度 {Math.round(block.confidence * 100)}%</span>
-                      <select
-                        aria-label={`第 ${index + 1} 个文本块类型`}
-                        value={block.role}
-                        onChange={(event) =>
-                          updateTextBlock(block.id, {
-                            role: event.target.value as TextImportBlock["role"],
-                          })
-                        }
-                      >
-                        <option value="title">标题</option>
-                        <option value="body">正文</option>
-                        <option value="header">页眉</option>
-                        <option value="footer">页脚</option>
-                        <option value="metadata">来源/说明</option>
-                      </select>
-                      <label className="block-include">
+                    <div className="web-pair-index">{index + 1}</div>
+                    <textarea
+                      aria-label={`第 ${index + 1} 组原文`}
+                      value={pair.source_text}
+                      onChange={(event) =>
+                        updateTextPair(pair.id, { source_text: event.target.value })
+                      }
+                    />
+                    <textarea
+                      aria-label={`第 ${index + 1} 组参考译文`}
+                      value={pair.reference_text}
+                      onChange={(event) =>
+                        updateTextPair(pair.id, { reference_text: event.target.value })
+                      }
+                    />
+                    <div className="web-pair-actions">
+                      <label>
                         <input
                           type="checkbox"
-                          checked={block.included}
+                          checked={pair.included}
                           onChange={(event) =>
-                            updateTextBlock(block.id, {
+                            updateTextPair(pair.id, {
                               included: event.target.checked,
                             })
                           }
                         />
-                        导入
+                        保留
                       </label>
-                    </div>
-                    <textarea
-                      aria-label={`第 ${index + 1} 个文本块`}
-                      value={block.text}
-                      onChange={(event) =>
-                        updateTextBlock(block.id, { text: event.target.value })
-                      }
-                    />
-                    <div className="calibration-actions">
                       <button
                         type="button"
+                        title="上移"
+                        aria-label={`上移第 ${index + 1} 组`}
                         disabled={index === 0}
-                        onClick={() => moveTextBlock(index, -1)}
+                        onClick={() => moveTextPair(index, -1)}
                       >
-                        上移
+                        ↑
                       </button>
                       <button
                         type="button"
-                        disabled={index === textPreview.blocks.length - 1}
-                        onClick={() => moveTextBlock(index, 1)}
+                        title="下移"
+                        aria-label={`下移第 ${index + 1} 组`}
+                        disabled={index === textPreview.pairs.length - 1}
+                        onClick={() => moveTextPair(index, 1)}
                       >
-                        下移
+                        ↓
                       </button>
                     </div>
                   </div>
@@ -7227,21 +7262,23 @@ function MaterialForm({
               </div>
               <button
                 type="button"
-                className="secondary-button"
+                className="secondary-button web-add-pair"
                 onClick={() =>
                   setTextPreview((current) =>
                     current
                       ? {
                           ...current,
-                          blocks: [
-                            ...current.blocks,
+                          pairs: [
+                            ...current.pairs,
                             {
-                              id: `local-text-${Date.now()}`,
-                              sort_order: current.blocks.length + 1,
-                              text: "",
-                              role: "body",
+                              id: `local-text-pair-${Date.now()}`,
+                              source_text: "",
+                              reference_text: "",
+                              source_language:
+                                current.language_pair === "zh-ja" ? "zh" : "ja",
+                              target_language:
+                                current.language_pair === "zh-ja" ? "ja" : "zh",
                               included: true,
-                              confidence: 0.5,
                             },
                           ],
                         }
@@ -7249,7 +7286,7 @@ function MaterialForm({
                   )
                 }
               >
-                添加文本块
+                添加一组
               </button>
             </section>
           )}
@@ -7462,7 +7499,7 @@ function MaterialForm({
           )}
         </>
       )}
-      {mode !== "url" && (
+      {mode !== "url" && !(mode === "paste" && textImportMode !== "direct") && (
         <>
           <label>
             参考译文（可选）
@@ -7499,15 +7536,15 @@ function MaterialForm({
                 ? "分析已复制正文"
                 : "分析网页内容"
             : textPreview
-              ? "确认校准并导入"
+              ? "确认双语段落并导入"
               : textPreviewBusy
                 ? textImportMode === "ai"
-                  ? "正在 AI 校准…"
-                  : "正在智能识别…"
+                  ? "正在 AI 配对…"
+                  : "正在识别双语段落…"
                 : textImportMode === "smart"
-                  ? "智能识别并进入确认"
+                  ? "智能识别双语段落"
                   : textImportMode === "ai"
-                    ? "AI 校准并进入确认"
+                    ? "AI 配对并进入确认"
                     : "导入私人资料库"}
       </button>
     </form>

@@ -1340,21 +1340,10 @@ class TextImportPreviewInput(BaseModel):
     provider_id: str | None = None
 
 
-class TextImportBlockInput(BaseModel):
-    id: str | None = None
-    sort_order: int = Field(default=0, ge=0)
-    text: str = Field(min_length=1, max_length=200_000)
-    role: Literal["title", "body", "header", "footer", "metadata"] = "body"
-    included: bool = True
-    confidence: float = Field(default=0.7, ge=0, le=1)
-
-
 class TextImportConfirmInput(MaterialMetadataInput):
-    reference_text: str | None = None
-    reference_label: str = "用户录入参考译文"
-    reference_source_url: str | None = None
     recognition_mode: Literal["smart", "ai"]
-    blocks: list[TextImportBlockInput] = Field(min_length=1, max_length=500)
+    reference_label: str = "双语文本识别（用户确认的参考译文）"
+    pairs: list[BilingualPairInput] = Field(min_length=1, max_length=500)
 
 
 class ProviderInput(BaseModel):
@@ -3208,6 +3197,67 @@ def normalize_ai_text_import_preview(data: dict[str, Any], source_text: str) -> 
     }
 
 
+def normalize_ai_bilingual_text_import_preview(
+    data: dict[str, Any],
+    source_text: str,
+) -> dict[str, Any]:
+    raw_pairs = data.get("pairs")
+    if not isinstance(raw_pairs, list):
+        raise ValueError("模型没有返回 pairs 数组")
+
+    source_compact = re.sub(r"\s+", "", source_text)
+    pairs: list[dict[str, Any]] = []
+    total_output_length = 0
+    for item in raw_pairs:
+        if not isinstance(item, dict):
+            continue
+        source = clean_web_block_text(str(item.get("source_text") or ""))
+        reference = clean_web_block_text(str(item.get("reference_text") or ""))
+        if not source:
+            continue
+        for value in (source, reference):
+            compact = re.sub(r"\s+", "", value)
+            if compact and compact not in source_compact:
+                raise ValueError("模型返回了输入中不存在的段落，已拒绝该结果")
+        total_output_length += len(source) + len(reference)
+        if total_output_length > max(4_000, len(source_text) * 2):
+            raise ValueError("模型返回的双语配对内容异常过长")
+        pairs.append(
+            {
+                "id": f"ai-pair-{len(pairs) + 1}",
+                "source_text": source,
+                "reference_text": reference,
+                "included": item.get("included", True) is not False,
+            }
+        )
+    if not pairs:
+        raise ValueError("模型没有返回可确认的双语段落")
+
+    detected_source_languages = [detect_web_language(pair["source_text"]) for pair in pairs]
+    source_language: Literal["ja", "zh"] = (
+        "ja"
+        if detected_source_languages.count("ja") > detected_source_languages.count("zh")
+        else "zh"
+    )
+    requested_pair = "ja-zh" if source_language == "ja" else "zh-ja"
+    target_language: Literal["ja", "zh"] = "zh" if source_language == "ja" else "ja"
+    for pair in pairs:
+        pair["source_language"] = source_language
+        pair["target_language"] = target_language
+
+    detected_title = clean_web_block_text(str(data.get("detected_title") or ""))[:160]
+    warnings = [str(item).strip() for item in data.get("warnings", []) if str(item).strip()][:6]
+    warnings.insert(0, "AI 仅提供双语段落配对建议；请逐组确认，不会自动保存或替你提交。")
+    return {
+        "mode": "ai",
+        "language_pair": requested_pair,
+        "detected_title": detected_title,
+        "reference_label": "粘贴双语文本（AI 配对，用户确认的参考译文）",
+        "pairs": pairs,
+        "warnings": warnings,
+    }
+
+
 def is_wechat_noise(text: str) -> bool:
     normalized = re.sub(r"^[▲△■●◆◇▶▷▼▽※*#\-\s]+", "", text)
     return len(normalized) < 160 and bool(WECHAT_NOISE_PATTERN.search(normalized))
@@ -3458,6 +3508,66 @@ def extract_wechat_captured_bilingual(content: str) -> dict[str, Any] | None:
         adapter="wechat_captured_bilingual",
         minimum_pairs=1,
     )
+
+
+def pasted_bilingual_text_blocks(content: str) -> tuple[str, list[dict[str, Any]]]:
+    """Keep pasted bilingual paragraphs intact for local source/reference pairing."""
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    chunks = [clean_web_block_text(item) for item in re.split(r"\n\s*\n+", normalized)]
+    if len(chunks) < 3:
+        chunks = [clean_web_block_text(item) for item in normalized.splitlines()]
+
+    detected_title = ""
+    blocks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in chunks:
+        text = clean_web_block_text(item)
+        if not text:
+            continue
+        labelled = re.match(r"^([^：:]{1,20})[：:]\s*(.+)$", text)
+        if labelled and labelled.group(1).strip() in TEXT_IMPORT_TITLE_LABELS:
+            if not detected_title:
+                detected_title = labelled.group(2).strip()
+            continue
+        if labelled and labelled.group(1).strip() in TEXT_IMPORT_METADATA_LABELS:
+            continue
+        compact = re.sub(r"\s+", "", text)
+        if len(compact) < 2 or compact in seen:
+            continue
+        if is_wechat_noise(text):
+            continue
+        seen.add(compact)
+        blocks.append(
+            {
+                "order": len(blocks),
+                "text": text,
+                "language": detect_web_language(text),
+            }
+        )
+    return detected_title, blocks
+
+
+def smart_pasted_bilingual_preview(text: str) -> dict[str, Any]:
+    """Recognize alternating Japanese/Chinese paragraphs without persisting anything."""
+    detected_title, blocks = pasted_bilingual_text_blocks(text)
+    result = build_wechat_bilingual_result(
+        blocks,
+        detected_title,
+        adapter="pasted_bilingual",
+        minimum_pairs=1,
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=422,
+            detail="未能识别出连续的中日双语段落。请保留原文和译文之间的换行，并确保每段原文后紧跟对应译文。",
+        )
+    result["mode"] = "smart"
+    result["reference_label"] = "粘贴双语文本（用户确认的参考译文）"
+    result["warnings"] = [
+        f"已识别 {len(result['pairs'])} 组中日原文与译文段落。确认前请逐组核对对应关系。",
+        "确认保留的原文会进入练习资料库，右侧译文会保存为该材料的参考译文。",
+    ]
+    return result
 
 
 def extract_web_content(content: bytes, url: str) -> dict[str, Any]:
@@ -5065,7 +5175,7 @@ def create_material(payload: MaterialInput) -> dict[str, Any]:
 @app.post("/api/materials/import-text/preview")
 async def preview_text_import(payload: TextImportPreviewInput) -> dict[str, Any]:
     if payload.mode == "smart":
-        return smart_text_import_preview(payload.text)
+        return smart_pasted_bilingual_preview(payload.text)
     if not payload.provider_id:
         raise HTTPException(status_code=422, detail="请选择一个已完成连接测试的模型，再进行 AI 校准。")
     connection = connect()
@@ -5086,15 +5196,21 @@ async def preview_text_import(payload: TextImportPreviewInput) -> dict[str, Any]
 
 @app.post("/api/materials/import-text")
 def create_confirmed_text_import(payload: TextImportConfirmInput) -> dict[str, Any]:
-    ordered_blocks = sorted(enumerate(payload.blocks), key=lambda item: (item[1].sort_order, item[0]))
     included = [
-        block
-        for _, block in ordered_blocks
-        if block.included and block.role in {"title", "body"} and block.text.strip()
+        pair
+        for pair in payload.pairs
+        if pair.included and pair.source_text.strip()
     ]
-    text = "\n\n".join(block.text.strip() for block in included)
+    text = "\n\n".join(pair.source_text.strip() for pair in included)
     if not text:
-        raise HTTPException(status_code=422, detail="请至少保留一个标题或正文块后再导入。")
+        raise HTTPException(status_code=422, detail="请至少保留一组有原文内容的双语段落后再导入。")
+    reference_text = "\n\n".join(
+        pair.reference_text.strip()
+        for pair in included
+        if pair.reference_text.strip()
+    )
+    if not reference_text:
+        raise HTTPException(status_code=422, detail="请至少保留一组包含参考译文的双语段落后再导入。")
     material = MaterialInput(
         title=payload.title,
         text=text,
@@ -5104,14 +5220,14 @@ def create_confirmed_text_import(payload: TextImportConfirmInput) -> dict[str, A
         difficulty=payload.difficulty,
         catti_type=payload.catti_type,
         language_pair=payload.language_pair,
-        reference_text=payload.reference_text or None,
+        reference_text=reference_text,
         reference_label=payload.reference_label,
-        reference_source_url=payload.reference_source_url or None,
+        reference_source_url=payload.source_url or None,
     )
     extraction_method = (
-        "text_ai_calibrated"
+        "pasted_bilingual_ai"
         if payload.recognition_mode == "ai"
-        else "text_smart_recognized"
+        else "pasted_bilingual_smart"
     )
     return persist_material(material, extraction_method=extraction_method)
 
@@ -6144,19 +6260,19 @@ async def ai_text_import_preview(provider: dict[str, Any], payload: TextImportPr
     api_key = get_api_key(provider)
     if not api_key:
         raise HTTPException(status_code=422, detail="未能读取该模型的 API Key，请重新保存并测试模型配置。")
-    source_label = "中文原文" if payload.language_pair == "zh-ja" else "日文原文"
     instructions = (
-        "你是翻译训练材料的导入校准助手。只输出一个 JSON 对象，不要输出 Markdown、解释或思考过程。"
-        "不得翻译、改写、概括、补写或删除原文的实质内容；你的职责仅是恢复段落、标记标题/正文/页眉/页脚/元数据，并给出是否默认保留的建议。"
+        "你是翻译训练材料的双语导入配对助手。只输出一个 JSON 对象，不要输出 Markdown、解释或思考过程。"
+        "输入可能是一段原文、一段对应译文交替排列的中日双语文本。你的职责仅是识别原文方向并配对对应段落。"
+        "不得翻译、改写、概括、补写或删除任何实质内容；所有 source_text 和 reference_text 必须逐字来自输入文本。"
+        "不确定的对应关系不要凭空配对：可以保留 source_text、将 reference_text 留空，并在 warnings 中说明。"
         "输出格式必须是："
-        '{"detected_title":"", "blocks":[{"text":"","role":"title|body|header|footer|metadata","included":true,"confidence":0.0}],"warnings":[""]}。'
-        "所有 block.text 必须来自输入原文；不确定时保留为 body 并在 warnings 说明。"
+        '{"detected_title":"", "language_pair":"ja-zh|zh-ja", "pairs":[{"source_text":"","reference_text":"","included":true}],"warnings":[""]}。'
     )
     messages = [
         {"role": "system", "content": instructions},
         {
             "role": "user",
-            "content": f"请校准以下{source_label}，供用户逐段确认后再导入：\n\n【原始文本】\n{payload.text}",
+            "content": f"请识别并配对以下中日双语文本，供用户逐组确认后再导入：\n\n【原始文本】\n{payload.text}",
         },
     ]
 
@@ -6168,7 +6284,10 @@ async def ai_text_import_preview(provider: dict[str, Any], payload: TextImportPr
             max_tokens=8_000,
             json_mode=True,
         )
-        return normalize_ai_text_import_preview(parse_model_json(content), payload.text)
+        return normalize_ai_bilingual_text_import_preview(
+            parse_model_json(content),
+            payload.text,
+        )
 
     try:
         try:
@@ -6177,7 +6296,7 @@ async def ai_text_import_preview(provider: dict[str, Any], payload: TextImportPr
             retry_messages = [
                 {
                     "role": "system",
-                    "content": "上次输出不符合要求。只输出完整 JSON 对象；不得翻译、改写或编造原文。" + instructions,
+                    "content": "上次输出不符合要求。只输出完整 JSON 对象；不得翻译、改写、编造或凭空配对。" + instructions,
                 },
                 messages[1],
             ]

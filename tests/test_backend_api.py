@@ -78,9 +78,11 @@ def test_smart_text_import_preview_is_reviewable_before_persisting(tmp_path, mon
 
     デジタル技術は人々の学び方を変えつつあり、使い手には判断力が求められる。
 
+    数字技术正在改变人们的学习方式，使用者也需要具备判断力。
+
     便利な道具ほど、目的を意識して使わなければ学習の質を高めることはできない。
 
-    第 1 页
+    工具越便利，越要明确使用目的，才能真正提高学习质量。
     """
     before = client.get("/api/bootstrap").json()["materials"]
 
@@ -92,9 +94,11 @@ def test_smart_text_import_preview_is_reviewable_before_persisting(tmp_path, mon
     assert preview.status_code == 200
     result = preview.json()
     assert result["mode"] == "smart"
+    assert result["language_pair"] == "ja-zh"
     assert result["detected_title"] == "学びを支える道具"
-    assert any(block["role"] == "metadata" and not block["included"] for block in result["blocks"])
-    assert any(block["role"] == "footer" and not block["included"] for block in result["blocks"])
+    assert len(result["pairs"]) == 2
+    assert result["pairs"][0]["source_text"].startswith("デジタル技術")
+    assert result["pairs"][0]["reference_text"].startswith("数字技术")
     assert client.get("/api/bootstrap").json()["materials"] == before
 
     confirmed = client.post(
@@ -106,16 +110,19 @@ def test_smart_text_import_preview_is_reviewable_before_persisting(tmp_path, mon
             "catti_type": "日译中",
             "language_pair": "ja-zh",
             "recognition_mode": "smart",
-            "blocks": result["blocks"],
+            "reference_label": result["reference_label"],
+            "pairs": result["pairs"],
         },
     )
 
     assert confirmed.status_code == 200
     material = confirmed.json()
-    assert "来源" not in material["current_text"]
-    assert "第 1 页" not in material["current_text"]
-    assert material["current_text"].startswith("学びを支える道具")
-    assert len(material["segments"]) == 3
+    assert material["current_text"].startswith("デジタル技術")
+    assert "数字技术" not in material["current_text"]
+    assert len(material["segments"]) == 2
+    references = client.get(f"/api/materials/{material['id']}/references")
+    assert references.status_code == 200
+    assert references.json()["references"][0]["text"].startswith("数字技术")
 
 
 def test_ai_text_import_preview_returns_editable_suggestions(monkeypatch):
@@ -136,10 +143,13 @@ def test_ai_text_import_preview_returns_editable_suggestions(monkeypatch):
         return json.dumps(
             {
                 "detected_title": "AI 识别标题",
-                "blocks": [
-                    {"text": "AI 识别标题", "role": "title", "included": True, "confidence": 0.95},
-                    {"text": "これは確認用の本文です。", "role": "body", "included": True, "confidence": 0.84},
-                    {"text": "来源：示例", "role": "metadata", "included": False, "confidence": 0.91},
+                "language_pair": "ja-zh",
+                "pairs": [
+                    {
+                        "source_text": "これは確認用の本文です。",
+                        "reference_text": "这是用于确认的参考译文。",
+                        "included": True,
+                    },
                 ],
                 "warnings": ["请核对术语和段落。"],
             },
@@ -152,7 +162,7 @@ def test_ai_text_import_preview_returns_editable_suggestions(monkeypatch):
         app_module.ai_text_import_preview(
             provider,
             app_module.TextImportPreviewInput(
-                text="AI 识别标题\n\nこれは確認用の本文です。\n\n来源：示例",
+                text="AI 识别标题\n\nこれは確認用の本文です。\n\n这是用于确认的参考译文。",
                 mode="ai",
                 language_pair="ja-zh",
             ),
@@ -161,9 +171,10 @@ def test_ai_text_import_preview_returns_editable_suggestions(monkeypatch):
 
     assert preview["mode"] == "ai"
     assert preview["detected_title"] == "AI 识别标题"
-    assert preview["blocks"][1]["text"] == "これは確認用の本文です。"
-    assert preview["blocks"][2]["included"] is False
-    assert preview["warnings"][0].startswith("AI 仅提供校准建议")
+    assert preview["language_pair"] == "ja-zh"
+    assert preview["pairs"][0]["source_text"] == "これは確認用の本文です。"
+    assert preview["pairs"][0]["reference_text"] == "这是用于确认的参考译文。"
+    assert preview["warnings"][0].startswith("AI 仅提供双语段落配对建议")
 
 
 def test_language_direction_inference_only_reclassifies_clear_chinese_text():
