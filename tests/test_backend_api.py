@@ -261,6 +261,80 @@ def test_gpt5_compatible_chat_request_omits_temperature_and_includes_json(monkey
     assert "json" in payload["messages"][-1]["content"]
 
 
+def test_auto_api_style_uses_chat_completions_for_openai_relay():
+    app_module = importlib.import_module("backend.app")
+
+    assert app_module.resolved_provider_api_style(
+        {
+            "provider_type": "openai",
+            "model": "gpt-5-relay",
+            "base_url": "https://relay.example/v1",
+            "api_style": "auto",
+        }
+    ) == "chat_completions"
+    assert app_module.resolved_provider_api_style(
+        {
+            "provider_type": "openai",
+            "model": "gpt-5",
+            "base_url": "https://api.openai.com/v1",
+            "api_style": "auto",
+        }
+    ) == "responses"
+
+
+def test_deepseek_named_compatible_payload_disables_thinking():
+    app_module = importlib.import_module("backend.app")
+
+    payload = app_module.chat_completion_payload(
+        {
+            "provider_type": "openai_compatible",
+            "model": "deepseek-v4-pro",
+            "thinking_mode": "disabled",
+            "reasoning_effort": "standard",
+        },
+        [{"role": "user", "content": "请返回 JSON。"}],
+        max_tokens=512,
+        json_mode=True,
+    )
+
+    assert payload["thinking"] == {"type": "disabled"}
+    assert payload["response_format"] == {"type": "json_object"}
+
+
+def test_portable_json_completion_retries_without_unsupported_thinking(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **_kwargs):
+        attempts.append(provider.copy())
+        if not provider.get("_omit_thinking"):
+            raise ValueError("HTTP 400：unknown field thinking")
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "deepseek-v4-pro",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "auto",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "请评阅。"}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert len(attempts) == 2
+    assert attempts[1]["_omit_thinking"] is True
+
+
 def test_portable_json_completion_falls_back_when_relay_rejects_response_format(monkeypatch):
     app_module = importlib.import_module("backend.app")
     attempts = []

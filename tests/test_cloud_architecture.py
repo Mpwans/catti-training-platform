@@ -1075,6 +1075,39 @@ def test_enqueue_reuses_completed_task_for_same_owner_and_idempotency_key(
     assert repeated["status"] == "completed"
 
 
+def test_enqueue_replaces_completed_evaluation_when_its_report_failed(
+    tmp_path, monkeypatch
+):
+    app_module = configure_app(tmp_path, monkeypatch)
+
+    first = app_module.enqueue_processing_task(
+        "evaluation", {"request": 1}, idempotency_key="failed-evaluation"
+    )
+    connection = app_module.connect()
+    connection.execute(
+        """UPDATE processing_tasks
+        SET status = 'completed', result_json = ? WHERE id = ?""",
+        (json.dumps({"report": {"status": "failed"}}), first["id"]),
+    )
+    connection.commit()
+    connection.close()
+
+    repeated = app_module.enqueue_processing_task(
+        "evaluation", {"request": 1}, idempotency_key="failed-evaluation"
+    )
+
+    assert repeated["id"] != first["id"]
+    assert repeated["status"] == "queued"
+    connection = app_module.connect()
+    original = dict(
+        connection.execute(
+            "SELECT idempotency_key FROM processing_tasks WHERE id = ?", (first["id"],)
+        ).fetchone()
+    )
+    connection.close()
+    assert original["idempotency_key"].endswith(f":superseded:{first['id']}")
+
+
 def test_enqueue_allows_repeated_null_idempotency_keys(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
 

@@ -296,6 +296,40 @@ def is_unique_integrity_error(error: BaseException) -> bool:
     return getattr(original, "sqlstate", None) == "23505"
 
 
+def reusable_processing_task(kind: str, task: dict[str, Any]) -> bool:
+    """Keep duplicate clicks idempotent without freezing failed evaluations.
+
+    A queued or running task is always the same in-flight action.  Evaluation
+    tasks are a special case once they finish: the worker itself can complete
+    successfully while every selected model has failed, which is represented in
+    ``result_json.report.status``.  Reusing that terminal task would make every
+    later click immediately replay its old error instead of trying the updated
+    model configuration or compatibility fallback.
+    """
+
+    status = str(task.get("status") or "")
+    if status in {"queued", "running"}:
+        return True
+    if kind != "evaluation" or status != "completed":
+        return False
+    try:
+        result = json.loads(task.get("result_json") or "null")
+    except (TypeError, json.JSONDecodeError):
+        return True
+    report = result.get("report") if isinstance(result, dict) else None
+    if not isinstance(report, dict) or report.get("status") is None:
+        # Preserve the legacy completed-task behaviour when there is no
+        # evaluation payload to classify.
+        return True
+    return report.get("status") == "completed"
+
+
+def superseded_task_idempotency_key(idempotency_key: str, task_id: str) -> str:
+    """Retain a terminal task for history while freeing its request key."""
+
+    return f"{idempotency_key}:superseded:{task_id}"
+
+
 def enqueue_processing_task(
     kind: str, payload: dict[str, Any], *, idempotency_key: str | None = None
 ) -> dict[str, Any]:
@@ -309,8 +343,21 @@ def enqueue_processing_task(
             (owner_id, idempotency_key),
         )
         if existing:
-            connection.close()
-            return existing
+            if reusable_processing_task(kind, existing):
+                connection.close()
+                return existing
+            # The original row remains visible in task history, but a terminal
+            # failed evaluation must not block a fresh user-requested attempt.
+            connection.execute(
+                """UPDATE processing_tasks SET idempotency_key = ?
+                WHERE id = ? AND owner_id = ? AND idempotency_key = ?""",
+                (
+                    superseded_task_idempotency_key(idempotency_key, existing["id"]),
+                    existing["id"],
+                    owner_id,
+                    idempotency_key,
+                ),
+            )
     task_id = identifier("task")
     created = now()
     try:
@@ -6299,6 +6346,7 @@ def build_reference_body(language_pair: str, prompt: str, source: str, user_tran
 
 
 GPT5_MODEL_PATTERN = re.compile(r"(?<![a-z0-9])gpt[-_]?5(?:[._-]|$)", re.IGNORECASE)
+DEEPSEEK_MODEL_PATTERN = re.compile(r"(?<![a-z0-9])deepseek(?:[._-]|$)", re.IGNORECASE)
 REASONING_EXHAUSTION_RETRY_MAX_TOKENS = 16_384
 
 
@@ -6308,12 +6356,37 @@ def is_gpt5_family(provider: dict[str, Any]) -> bool:
     return bool(GPT5_MODEL_PATTERN.search(str(provider.get("model") or "")))
 
 
+def is_deepseek_family(provider: dict[str, Any]) -> bool:
+    """Recognize DeepSeek models even when a relay is saved as generic OpenAI."""
+
+    return provider.get("provider_type") == "deepseek" or bool(
+        DEEPSEEK_MODEL_PATTERN.search(str(provider.get("model") or ""))
+    )
+
+
+def is_official_openai_endpoint(provider: dict[str, Any]) -> bool:
+    """Responses is the automatic default only for OpenAI's actual endpoint."""
+
+    configured_base = str(provider.get("base_url") or "https://api.openai.com/v1")
+    host = (urlparse(configured_base).hostname or "").lower()
+    return host == "api.openai.com"
+
+
 def resolved_provider_api_style(provider: dict[str, Any]) -> str:
     api_style = str(provider.get("api_style") or "auto").strip().lower()
     if api_style not in {"auto", "responses", "chat_completions"}:
         api_style = "auto"
     if api_style == "auto":
-        return "responses" if provider.get("provider_type") == "openai" else "chat_completions"
+        # Third-party GPT relays frequently expose an OpenAI-shaped model name
+        # but only implement Chat Completions.  Starting them on /responses
+        # creates an avoidable 404/504 before the compatibility fallback can
+        # recover, so reserve Responses auto-selection for the official host.
+        return (
+            "responses"
+            if provider.get("provider_type") == "openai"
+            and is_official_openai_endpoint(provider)
+            else "chat_completions"
+        )
     return api_style
 
 
@@ -6375,11 +6448,11 @@ def chat_completion_payload(
         payload["max_tokens"] = max_tokens
 
     thinking_mode = provider.get("thinking_mode") or "disabled"
-    if provider.get("provider_type") == "deepseek":
+    if is_deepseek_family(provider):
         # DeepSeek V4 exposes this as OpenAI-compatible `thinking` plus an
         # optional `reasoning_effort`. Keep disabled as the default because a
         # structured review must have room for a final JSON response.
-        if thinking_mode != "auto":
+        if thinking_mode != "auto" and not provider.get("_omit_thinking"):
             payload["thinking"] = {"type": thinking_mode}
         if thinking_mode == "enabled" and should_send_reasoning_effort(provider):
             payload["reasoning_effort"] = provider["reasoning_effort"]
@@ -6519,6 +6592,7 @@ def is_parameter_error(error: Exception, parameter: str) -> bool:
             "only ",
             "invalid",
             "unknown parameter",
+            "unknown field",
         )
     )
 
@@ -6593,15 +6667,16 @@ async def portable_json_completion(
     active_messages = messages_with_json_instruction(messages)
     use_json_mode = True
     active_max_tokens = max_tokens
-    seen_attempts: set[tuple[str, bool, bool, bool, bool, int, bool]] = set()
+    seen_attempts: set[tuple[str, bool, bool, bool, bool, bool, int, bool]] = set()
     last_error: Exception | None = None
 
-    for _ in range(8):
+    for _ in range(9):
         signature = (
             resolved_provider_api_style(active_provider),
             use_json_mode,
             bool(active_provider.get("_omit_temperature")),
             bool(active_provider.get("_omit_reasoning_effort")),
+            bool(active_provider.get("_omit_thinking")),
             bool(active_provider.get("_use_legacy_max_tokens")),
             active_max_tokens,
             bool(active_provider.get("_retried_reasoning_exhaustion")),
@@ -6629,6 +6704,13 @@ async def portable_json_completion(
                 "_omit_reasoning_effort"
             ):
                 active_provider["_omit_reasoning_effort"] = True
+                continue
+            if (
+                is_deepseek_family(active_provider)
+                and is_parameter_error(error, "thinking")
+                and not active_provider.get("_omit_thinking")
+            ):
+                active_provider["_omit_thinking"] = True
                 continue
             if (
                 is_parameter_error(error, "max_completion_tokens")
@@ -6677,13 +6759,14 @@ async def portable_text_completion(
     """Run a lightweight compatibility fallback for connection checks."""
 
     active_provider = dict(provider)
-    seen_attempts: set[tuple[str, bool, bool, bool]] = set()
+    seen_attempts: set[tuple[str, bool, bool, bool, bool]] = set()
     last_error: Exception | None = None
-    for _ in range(5):
+    for _ in range(6):
         signature = (
             resolved_provider_api_style(active_provider),
             bool(active_provider.get("_omit_temperature")),
             bool(active_provider.get("_omit_reasoning_effort")),
+            bool(active_provider.get("_omit_thinking")),
             bool(active_provider.get("_use_legacy_max_tokens")),
         )
         if signature in seen_attempts:
@@ -6707,6 +6790,13 @@ async def portable_text_completion(
                 "_omit_reasoning_effort"
             ):
                 active_provider["_omit_reasoning_effort"] = True
+                continue
+            if (
+                is_deepseek_family(active_provider)
+                and is_parameter_error(error, "thinking")
+                and not active_provider.get("_omit_thinking")
+            ):
+                active_provider["_omit_thinking"] = True
                 continue
             if (
                 is_parameter_error(error, "max_completion_tokens")
