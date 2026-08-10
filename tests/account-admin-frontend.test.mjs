@@ -364,10 +364,17 @@ test("eligible accounts can track and withdraw their own submissions", async () 
 
   assert.match(accountAdmin, /canSubmitPublicContent\(user\.role\)/);
   assert.match(accountAdmin, /const SUBMISSIONS_PER_PAGE = 8/);
+  assert.match(accountAdmin, /const submissionProgressCache = new Map/);
+  assert.match(accountAdmin, /function preloadMySubmissionProgress/);
   assert.match(
     accountAdmin,
-    /\/api\/v1\/submissions\/mine\?page=\$\{submissionPage\}&page_size=\$\{SUBMISSIONS_PER_PAGE\}/,
+    /\/api\/v1\/submissions\/mine\?page=\$\{page\}&page_size=\$\{SUBMISSIONS_PER_PAGE\}/,
   );
+  assert.match(
+    accountAdmin,
+    /preloadMySubmissionProgress\(userId, submissionPage, \{ force: true \}\)/,
+  );
+  assert.match(accountAdmin, /cachedMySubmissionProgress\(userId, submissionPage\)/);
   assert.match(accountAdmin, /total_pages/);
   assert.match(accountAdmin, /account-submission-pagination/);
   assert.match(accountAdmin, /`\/api\/v1\/submissions\/\$\{submission\.id\}\/withdraw`/);
@@ -375,6 +382,22 @@ test("eligible accounts can track and withdraw their own submissions", async () 
   assert.match(accountAdmin, /投稿进度/);
   assert.match(accountAdmin, /item\.status === "pending"/);
   assert.match(css, /\.account-submission-pagination\s*\{/);
+});
+
+test("account menu preloads one shared avatar and the first page of submission progress", async () => {
+  const accountAdmin = await readFile(
+    new URL("../app/account-admin.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(accountAdmin, /const accountAvatarCache = new Map/);
+  assert.match(accountAdmin, /function preloadAccountAvatar/);
+  assert.match(accountAdmin, /function invalidateAccountAvatar/);
+  assert.match(accountAdmin, /function useAccountPrefetch/);
+  assert.match(accountAdmin, /preloadAccountAvatar\(cacheKey, avatarVersion\)/);
+  assert.match(accountAdmin, /preloadMySubmissionProgress\(userId, 1\)/);
+  assert.match(accountAdmin, /cachedAvatarUrl\(cacheKey\)/);
+  assert.match(accountAdmin, /invalidateAccountAvatar\(user\.id\)/);
 });
 
 test("avatar selection crops and compresses common-size images before upload", async () => {

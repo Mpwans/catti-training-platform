@@ -52,6 +52,61 @@ export type SessionState = {
   } | null;
 };
 
+type AvatarCacheEntry = {
+  url: string | null;
+  pending?: Promise<string | null>;
+};
+
+const accountAvatarCache = new Map<string, AvatarCacheEntry>();
+
+function accountAvatarCacheKey(user: AccountUser, avatarVersion: number): string | null {
+  if (!user.avatar_key) return null;
+  return `${user.id}:${user.avatar_key}:${avatarVersion}`;
+}
+
+function cachedAvatarUrl(cacheKey: string | null): string | null {
+  if (!cacheKey) return null;
+  return accountAvatarCache.get(cacheKey)?.url ?? null;
+}
+
+function preloadAccountAvatar(
+  cacheKey: string | null,
+  avatarVersion: number,
+): Promise<string | null> {
+  if (!cacheKey) return Promise.resolve(null);
+  const cached = accountAvatarCache.get(cacheKey);
+  if (cached?.url) return Promise.resolve(cached.url);
+  if (cached?.pending) return cached.pending;
+  const pending = apiClient
+    .requestBlob(`/api/v1/me/avatar?v=${avatarVersion}`)
+    .then((blob) => {
+      const url = URL.createObjectURL(blob);
+      if (accountAvatarCache.get(cacheKey)?.pending !== pending) {
+        URL.revokeObjectURL(url);
+        return null;
+      }
+      accountAvatarCache.set(cacheKey, { url });
+      return url;
+    })
+    .catch(() => {
+      if (accountAvatarCache.get(cacheKey)?.pending === pending) {
+        accountAvatarCache.set(cacheKey, { url: null });
+      }
+      return null;
+    });
+  accountAvatarCache.set(cacheKey, { url: null, pending });
+  return pending;
+}
+
+function invalidateAccountAvatar(userId: string) {
+  const prefix = `${userId}:`;
+  for (const [cacheKey, entry] of accountAvatarCache) {
+    if (!cacheKey.startsWith(prefix)) continue;
+    if (entry.url) URL.revokeObjectURL(entry.url);
+    accountAvatarCache.delete(cacheKey);
+  }
+}
+
 type AccountMenuProps = {
   session: SessionState;
   avatarVersion: number;
@@ -66,29 +121,30 @@ function AccountAvatar({
   user: AccountUser;
   avatarVersion: number;
 }) {
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const cacheKey = accountAvatarCacheKey(user, avatarVersion);
+  const [avatarState, setAvatarState] = useState(() => ({
+    cacheKey,
+    url: cachedAvatarUrl(cacheKey),
+  }));
+  const avatarUrl =
+    avatarState.cacheKey === cacheKey
+      ? avatarState.url
+      : cachedAvatarUrl(cacheKey);
 
   useEffect(() => {
-    if (!user.avatar_key) return;
+    if (!cacheKey) return;
     let active = true;
-    let objectUrl: string | null = null;
-    apiClient
-      .requestBlob(`/api/v1/me/avatar?v=${avatarVersion}`)
-      .then((blob) => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(blob);
-        setAvatarUrl(objectUrl);
-      })
-      .catch(() => {
-        if (active) setAvatarUrl(null);
-      });
+    void preloadAccountAvatar(cacheKey, avatarVersion).then((url) => {
+      if (active) {
+        setAvatarState({ cacheKey, url });
+      }
+    });
     return () => {
       active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [avatarVersion, user.avatar_key]);
+  }, [avatarVersion, cacheKey]);
 
-  if (user.avatar_key && avatarUrl)
+  if (cacheKey && avatarUrl)
     return (
       <span
         aria-hidden="true"
@@ -101,6 +157,17 @@ function AccountAvatar({
   return <span aria-hidden="true">{user.display_name.trim().slice(0, 1) || "我"}</span>;
 }
 
+function useAccountPrefetch(user: AccountUser | null, avatarVersion: number) {
+  const cacheKey = user ? accountAvatarCacheKey(user, avatarVersion) : null;
+  const userId = user?.id ?? "";
+  const canTrackSubmissions = Boolean(user && canSubmitPublicContent(user.role));
+
+  useEffect(() => {
+    if (cacheKey) void preloadAccountAvatar(cacheKey, avatarVersion);
+    if (canTrackSubmissions && userId) void preloadMySubmissionProgress(userId, 1);
+  }, [avatarVersion, cacheKey, canTrackSubmissions, userId]);
+}
+
 export function AccountMenu({
   session,
   avatarVersion,
@@ -110,6 +177,8 @@ export function AccountMenu({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const user = session.user;
+
+  useAccountPrefetch(user, avatarVersion);
 
   useEffect(() => {
     if (!open) return;
@@ -224,6 +293,89 @@ type MySubmissionsPage = {
   page_size: number;
   total_pages: number;
 };
+
+type SubmissionProgressCacheEntry = {
+  data?: MySubmissionsPage;
+  pending?: Promise<MySubmissionsPage>;
+};
+
+type SubmissionProgressState = {
+  cacheKey: string;
+  data: MySubmissionsPage | null;
+  loading: boolean;
+};
+
+const submissionProgressCache = new Map<string, SubmissionProgressCacheEntry>();
+
+function submissionProgressCacheKey(userId: string, page: number): string {
+  return `${userId}:submission-progress:${page}`;
+}
+
+function cachedMySubmissionProgress(
+  userId: string,
+  page: number,
+): MySubmissionsPage | null {
+  return submissionProgressCache.get(submissionProgressCacheKey(userId, page))?.data ?? null;
+}
+
+function preloadMySubmissionProgress(
+  userId: string,
+  page: number,
+  { force = false }: { force?: boolean } = {},
+): Promise<MySubmissionsPage> {
+  const cacheKey = submissionProgressCacheKey(userId, page);
+  const cached = submissionProgressCache.get(cacheKey);
+  if (cached?.data && !force) return Promise.resolve(cached.data);
+  if (cached?.pending) return cached.pending;
+  const pending = request<MySubmissionsPage>(
+    `/api/v1/submissions/mine?page=${page}&page_size=${SUBMISSIONS_PER_PAGE}`,
+  )
+    .then((result) => {
+      const data: MySubmissionsPage = {
+        ...result,
+        items: result.items ?? [],
+        page: result.page || page,
+        page_size: result.page_size || SUBMISSIONS_PER_PAGE,
+        total: result.total ?? 0,
+        total_pages: Math.max(1, result.total_pages || 1),
+      };
+      if (submissionProgressCache.get(cacheKey)?.pending === pending) {
+        submissionProgressCache.set(cacheKey, { data });
+      }
+      return data;
+    })
+    .catch((reason) => {
+      if (submissionProgressCache.get(cacheKey)?.pending === pending) {
+        if (cached?.data) {
+          submissionProgressCache.set(cacheKey, { data: cached.data });
+        } else {
+          submissionProgressCache.delete(cacheKey);
+        }
+      }
+      throw reason;
+    });
+  submissionProgressCache.set(cacheKey, { data: cached?.data, pending });
+  return pending;
+}
+
+function updateCachedMySubmissionProgress(
+  userId: string,
+  page: number,
+  updated: MySubmission,
+) {
+  const cacheKey = submissionProgressCacheKey(userId, page);
+  const cached = submissionProgressCache.get(cacheKey);
+  if (!cached?.data) return;
+  submissionProgressCache.set(cacheKey, {
+    ...cached,
+    data: {
+      ...cached.data,
+      items: cached.data.items.map((item) =>
+        item.id === updated.id ? { ...item, ...updated } : item,
+      ),
+    },
+  });
+}
 
 const MY_SUBMISSION_RESOURCE_LABELS: Record<MySubmission["resource_type"], string> = {
   material: "材料",
@@ -533,6 +685,8 @@ export function AccountCenter({
   onMessage,
 }: AccountCenterProps) {
   const user = session.user;
+  const userId = user?.id ?? "";
+  const canTrackSubmissions = Boolean(user && canSubmitPublicContent(user.role));
   const [displayName, setDisplayName] = useState(user?.display_name ?? "");
   const [username, setUsername] = useState(user?.username ?? "");
   const [busy, setBusy] = useState(false);
@@ -544,11 +698,13 @@ export function AccountCenter({
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newEmail, setNewEmail] = useState(user?.email ?? "");
-  const [submissions, setSubmissions] = useState<MySubmission[]>([]);
   const [submissionPage, setSubmissionPage] = useState(1);
-  const [submissionTotal, setSubmissionTotal] = useState(0);
-  const [submissionTotalPages, setSubmissionTotalPages] = useState(1);
-  const [submissionsLoading, setSubmissionsLoading] = useState(true);
+  const [submissionProgress, setSubmissionProgress] =
+    useState<SubmissionProgressState>(() => {
+      const cacheKey = userId ? submissionProgressCacheKey(userId, 1) : "";
+      const data = userId ? cachedMySubmissionProgress(userId, 1) : null;
+      return { cacheKey, data, loading: !data };
+    });
   const [submissionReasonAction, setSubmissionReasonAction] =
     useState<ReasonAction | null>(null);
   const [avatarCropDraft, setAvatarCropDraft] = useState<AvatarCropDraft | null>(null);
@@ -581,15 +737,12 @@ export function AccountCenter({
     [avatarCropDraft],
   );
 
-  const userId = user?.id ?? "";
-  const canTrackSubmissions = Boolean(user && canSubmitPublicContent(user.role));
-
   useEffect(() => {
-    if (!open || !canTrackSubmissions) return;
+    if (!open || !canTrackSubmissions || !userId) return;
+    const cacheKey = submissionProgressCacheKey(userId, submissionPage);
+    const cached = cachedMySubmissionProgress(userId, submissionPage);
     let active = true;
-    request<MySubmissionsPage>(
-      `/api/v1/submissions/mine?page=${submissionPage}&page_size=${SUBMISSIONS_PER_PAGE}`,
-    )
+    void preloadMySubmissionProgress(userId, submissionPage, { force: true })
       .then((result) => {
         if (!active) return;
         const totalPages = Math.max(1, result.total_pages || 1);
@@ -597,16 +750,13 @@ export function AccountCenter({
           setSubmissionPage(totalPages);
           return;
         }
-        setSubmissions(result.items ?? []);
-        setSubmissionTotal(result.total ?? 0);
-        setSubmissionTotalPages(totalPages);
+        setSubmissionProgress({ cacheKey, data: result, loading: false });
       })
       .catch((reason) => {
-        if (active)
+        if (active) {
           setError(reason instanceof Error ? reason.message : "投稿进度加载失败");
-      })
-      .finally(() => {
-        if (active) setSubmissionsLoading(false);
+          setSubmissionProgress({ cacheKey, data: cached, loading: false });
+        }
       });
     return () => {
       active = false;
@@ -615,16 +765,36 @@ export function AccountCenter({
 
   if (!open || !user) return null;
 
+  const activeSubmissionCacheKey = submissionProgressCacheKey(userId, submissionPage);
+  const cachedSubmissionProgress = cachedMySubmissionProgress(userId, submissionPage);
+  const currentSubmissionProgress =
+    submissionProgress.cacheKey === activeSubmissionCacheKey
+      ? submissionProgress
+      : {
+          cacheKey: activeSubmissionCacheKey,
+          data: cachedSubmissionProgress,
+          loading: !cachedSubmissionProgress,
+        };
+  const submissions = currentSubmissionProgress.data?.items ?? [];
+  const submissionTotal = currentSubmissionProgress.data?.total ?? 0;
+  const submissionTotalPages = Math.max(
+    1,
+    currentSubmissionProgress.data?.total_pages ?? 1,
+  );
+  const submissionsLoading = currentSubmissionProgress.loading;
+
   const closeAccountCenter = () => {
     setAvatarCropDraft(null);
-    setSubmissionsLoading(true);
     setSubmissionPage(1);
     onClose();
   };
 
   const changeSubmissionPage = (nextPage: number) => {
-    setSubmissionsLoading(true);
-    setSubmissionPage(Math.max(1, Math.min(submissionTotalPages, nextPage)));
+    const page = Math.max(1, Math.min(submissionTotalPages, nextPage));
+    const cacheKey = submissionProgressCacheKey(userId, page);
+    const cached = cachedMySubmissionProgress(userId, page);
+    setSubmissionPage(page);
+    setSubmissionProgress({ cacheKey, data: cached, loading: !cached });
   };
 
   const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
@@ -690,6 +860,7 @@ export function AccountCenter({
     setError("");
     try {
       await request("/api/v1/me/avatar", { method: "POST", body });
+      invalidateAccountAvatar(user.id);
       onProfileUpdated({ ...user, avatar_key: `uploaded-${Date.now()}` });
       onAvatarChanged();
       onMessage("头像已更新。");
@@ -707,6 +878,7 @@ export function AccountCenter({
     setError("");
     try {
       await request("/api/v1/me/avatar", { method: "DELETE" });
+      invalidateAccountAvatar(user.id);
       onProfileUpdated({ ...user, avatar_key: null });
       onAvatarChanged();
       onMessage("头像已删除。");
@@ -829,13 +1001,22 @@ export function AccountCenter({
               body: JSON.stringify({ reason }),
             },
           );
-          setSubmissions((items) =>
-            items.map((item) =>
-              item.id === submission.id
-                ? { ...item, ...updated, status: updated.status || "withdrawn" }
-                : item,
-            ),
-          );
+          const resolved = { ...updated, status: updated.status || "withdrawn" };
+          updateCachedMySubmissionProgress(userId, submissionPage, resolved);
+          setSubmissionProgress((current) => {
+            if (current.cacheKey !== activeSubmissionCacheKey || !current.data) {
+              return current;
+            }
+            return {
+              ...current,
+              data: {
+                ...current.data,
+                items: current.data.items.map((item) =>
+                  item.id === submission.id ? { ...item, ...resolved } : item,
+                ),
+              },
+            };
+          });
           setSubmissionReasonAction(null);
           onMessage(`“${title}”的投稿已撤回。`);
         } catch (reason) {
