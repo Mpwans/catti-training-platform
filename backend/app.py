@@ -5349,13 +5349,23 @@ def set_public_content_record_publication(
         )
     else:
         raise HTTPException(status_code=409, detail="未知的公共内容快照类型")
-    connection.execute(
-        """UPDATE public_content_records
-        SET visibility = ?, status = ?, updated_at = ?,
-            published_at = CASE WHEN ? THEN ? ELSE published_at END
-        WHERE id = ?""",
-        (visibility, status, timestamp, 1 if published else 0, timestamp, record["id"]),
-    )
+    # Keep the two updates separate instead of relying on SQLite's integer
+    # truthiness in ``CASE WHEN ?``. PostgreSQL correctly requires a real
+    # boolean there, and this explicit form works on both database engines.
+    if published:
+        connection.execute(
+            """UPDATE public_content_records
+            SET visibility = ?, status = ?, updated_at = ?, published_at = ?
+            WHERE id = ?""",
+            (visibility, status, timestamp, timestamp, record["id"]),
+        )
+    else:
+        connection.execute(
+            """UPDATE public_content_records
+            SET visibility = ?, status = ?, updated_at = ?
+            WHERE id = ?""",
+            (visibility, status, timestamp, record["id"]),
+        )
     return row(
         connection, "SELECT * FROM public_content_records WHERE id = ?", (record["id"],)
     ) or record

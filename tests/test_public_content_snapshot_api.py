@@ -315,3 +315,76 @@ def test_interactive_pdf_reprocess_reuses_ready_draft_without_task_center_rows(
     ).fetchone()[0]
     connection.close()
     assert task_count == 0
+
+
+def test_publication_update_is_postgres_boolean_safe(tmp_path, monkeypatch):
+    """Publishing must not rely on SQLite accepting 0/1 as CASE booleans."""
+
+    app_module = configure_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app_module, "now", lambda: "2026-08-10T00:00:00+00:00")
+
+    class Cursor:
+        def __init__(self, result=None):
+            self.result = result
+
+        def fetchone(self):
+            return self.result
+
+    class RecordingConnection:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, query, values=()):
+            self.calls.append((query, values))
+            if "SELECT * FROM materials" in query:
+                return Cursor({"id": "public-material"})
+            if "SELECT * FROM public_content_records" in query:
+                return Cursor(
+                    {
+                        "id": "public-record",
+                        "visibility": "public",
+                        "status": "published",
+                    }
+                )
+            return Cursor()
+
+    record = {
+        "id": "public-record",
+        "public_resource_type": "material",
+        "public_resource_id": "public-material",
+    }
+    connection = RecordingConnection()
+
+    app_module.set_public_content_record_publication(
+        connection, record, published=True
+    )
+    publish_update = next(
+        (query, values)
+        for query, values in connection.calls
+        if "UPDATE public_content_records" in query
+    )
+    assert "CASE WHEN" not in publish_update[0]
+    assert publish_update[1] == (
+        "public",
+        "published",
+        "2026-08-10T00:00:00+00:00",
+        "2026-08-10T00:00:00+00:00",
+        "public-record",
+    )
+
+    connection.calls.clear()
+    app_module.set_public_content_record_publication(
+        connection, record, published=False
+    )
+    unpublish_update = next(
+        (query, values)
+        for query, values in connection.calls
+        if "UPDATE public_content_records" in query
+    )
+    assert "published_at" not in unpublish_update[0]
+    assert unpublish_update[1] == (
+        "private",
+        "draft",
+        "2026-08-10T00:00:00+00:00",
+        "public-record",
+    )
