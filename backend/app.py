@@ -5,6 +5,7 @@ import csv
 import logging
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -14,6 +15,8 @@ import sqlite3
 import statistics
 import socket
 import secrets
+import threading
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -92,6 +95,12 @@ CURRENT_WORKER_ID: ContextVar[str | None] = ContextVar(
 CURRENT_LEASE_TOKEN: ContextVar[str | None] = ContextVar(
     "current_lease_token", default=None
 )
+CURRENT_PDF_PERFORMANCE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "current_pdf_performance", default=None
+)
+CURRENT_REQUEST_PERFORMANCE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "current_request_performance", default=None
+)
 LEASE_GUARD: ContextVar[Callable[[], bool | None] | None] = ContextVar(
     "lease_guard", default=None
 )
@@ -152,7 +161,225 @@ PASSWORDS = PasswordHasher()
 KEYRING_SERVICE = "CATTI-JA-ZH-Study"
 RATE_LIMITER = InMemoryRateLimiter()
 LOGGER = logging.getLogger(__name__)
+# Uvicorn owns the configured stderr handler in the deployed ASGI process.
+# Route structured request measurements through it so INFO events are emitted
+# with Uvicorn's normal default log level instead of relying on the root logger.
+WEB_PERFORMANCE_LOGGER = logging.getLogger("uvicorn.error")
 AVATAR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+OCR_ENGINE: Any | None = None
+OCR_ENGINE_INIT_LOCK = threading.Lock()
+OCR_INFERENCE_LOCK = threading.Lock()
+
+
+WEB_PERFORMANCE_FIELDS = (
+    "auth_ms",
+    "jwks_ms",
+    "jwt_verify_ms",
+    "supabase_user_ms",
+    "user_lookup_ms",
+    "profile_query_ms",
+    "materials_ms",
+    "translations_ms",
+    "settings_ms",
+    "admin_or_permission_ms",
+    "users_query_ms",
+    "stats_query_ms",
+    "reviews_query_ms",
+    "query_ms",
+    "count_query_ms",
+    "other_db_ms",
+    "db_acquisition_ms",
+    "db_query_ms",
+    "serialization_ms",
+)
+
+
+def request_performance() -> dict[str, Any] | None:
+    return CURRENT_REQUEST_PERFORMANCE.get()
+
+
+def record_request_timing(field: str, elapsed_ms: float) -> None:
+    performance = request_performance()
+    if performance is None:
+        return
+    performance[field] = round(float(performance.get(field, 0.0)) + elapsed_ms, 3)
+
+
+@contextmanager
+def request_performance_stage(field: str):
+    started_at = time.perf_counter()
+    try:
+        yield
+    finally:
+        record_request_timing(field, (time.perf_counter() - started_at) * 1000)
+
+
+def record_external_http_request(_service: str) -> None:
+    performance = request_performance()
+    if performance is not None:
+        performance["external_http_request_count"] = int(
+            performance.get("external_http_request_count", 0)
+        ) + 1
+
+
+def mark_response_payload_ready() -> None:
+    performance = request_performance()
+    if performance is not None:
+        performance["payload_ready_at"] = time.perf_counter()
+
+
+def log_web_request_performance(
+    performance: dict[str, Any], *, status_code: int, total_ms: float
+) -> None:
+    payload = {
+        "event": "web_request_performance",
+        "request_id": performance["request_id"],
+        "method": performance["method"],
+        "path": performance["path"],
+        "status_code": status_code,
+        "total_ms": round(total_ms, 3),
+        "sql_query_count": int(performance.get("sql_query_count", 0)),
+        "external_http_request_count": int(
+            performance.get("external_http_request_count", 0)
+        ),
+    }
+    payload.update(
+        {
+            field: round(float(performance.get(field, 0.0)), 3)
+            for field in WEB_PERFORMANCE_FIELDS
+        }
+    )
+    WEB_PERFORMANCE_LOGGER.info(
+        "%s", json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+class PerformanceCursor:
+    """Accumulate fetch costs without recording SQL or parameter values."""
+
+    def __init__(self, cursor: Any):
+        self._cursor = cursor
+
+    def fetchone(self) -> Any:
+        with request_performance_stage("db_query_ms"):
+            return self._cursor.fetchone()
+
+    def fetchall(self) -> Any:
+        with request_performance_stage("db_query_ms"):
+            return self._cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class PerformanceConnection:
+    """Transparent request-scoped DB timing wrapper for SQLite and PostgreSQL."""
+
+    def __init__(self, connection: Any):
+        self._connection = connection
+
+    def execute(self, query: str, values: tuple[Any, ...] = ()) -> PerformanceCursor:
+        performance = request_performance()
+        if performance is not None:
+            performance["sql_query_count"] = int(
+                performance.get("sql_query_count", 0)
+            ) + 1
+        with request_performance_stage("db_query_ms"):
+            cursor = self._connection.execute(query, values)
+        return PerformanceCursor(cursor)
+
+    def executescript(self, script: str) -> Any:
+        with request_performance_stage("db_query_ms"):
+            return self._connection.executescript(script)
+
+    def __enter__(self) -> "PerformanceConnection":
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *args: Any) -> Any:
+        return self._connection.__exit__(*args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+PDF_PERFORMANCE_FIELDS = (
+    "request_id",
+    "pdf_pages",
+    "file_size",
+    "upload_read_ms",
+    "text_extract_ms",
+    "storage_ms",
+    "layout_analysis_ms",
+    "ocr_used",
+    "ocr_candidate_pages",
+    "ocr_attempted_pages",
+    "ocr_success_pages",
+    "ocr_nonempty_pages",
+    "ocr_failed_pages",
+    # Kept for log-reader compatibility.  New code must use the explicit
+    # counters above; this field is an alias for attempted pages.
+    "ocr_pages",
+    "ocr_init_ms",
+    "ocr_inference_ms",
+    "database_write_ms",
+    "total_ms",
+)
+
+
+def new_pdf_performance(request_id: str | None, file_size: int = 0) -> dict[str, Any]:
+    return {
+        "request_id": request_id or "unknown",
+        "pdf_pages": None,
+        "file_size": int(file_size),
+        "upload_read_ms": 0.0,
+        "text_extract_ms": 0.0,
+        "storage_ms": 0.0,
+        "layout_analysis_ms": 0.0,
+        "ocr_used": False,
+        "ocr_candidate_pages": 0,
+        "ocr_attempted_pages": 0,
+        "ocr_success_pages": 0,
+        "ocr_nonempty_pages": 0,
+        "ocr_failed_pages": 0,
+        "ocr_pages": 0,
+        "ocr_init_ms": 0.0,
+        "ocr_inference_ms": 0.0,
+        "database_write_ms": 0.0,
+        "total_ms": 0.0,
+        # Wall-clock timestamp lets a later worker process include queue wait
+        # in total_ms without logging any user content.
+        "_started_at_epoch_ms": time.time() * 1000,
+    }
+
+
+def pdf_elapsed_ms(started_at: float) -> float:
+    return round((time.perf_counter() - started_at) * 1000, 2)
+
+
+def pdf_total_ms(performance: dict[str, Any], fallback_started_at: float) -> float:
+    started_at_epoch_ms = performance.get("_started_at_epoch_ms")
+    if isinstance(started_at_epoch_ms, (int, float)):
+        return round(max(0.0, time.time() * 1000 - started_at_epoch_ms), 2)
+    return pdf_elapsed_ms(fallback_started_at)
+
+
+def log_pdf_performance(
+    performance: dict[str, Any],
+    *,
+    event: str,
+    error_type: str | None = None,
+    queued: bool | None = None,
+) -> None:
+    record = {field: performance.get(field) for field in PDF_PERFORMANCE_FIELDS}
+    record["event"] = event
+    if error_type:
+        record["error_type"] = error_type
+    if queued is not None:
+        record["queued"] = queued
+    LOGGER.info("pdf_performance %s", json.dumps(record, ensure_ascii=False, sort_keys=True))
 
 
 def now() -> str:
@@ -419,12 +646,21 @@ def get_cipher() -> Fernet:
 
 
 def connect() -> Any:
-    return create_database_connection(
+    started_at = time.perf_counter()
+    connection = create_database_connection(
         SETTINGS.database_url,
         DB_PATH,
         value_adapter=lambda value: (
             CURRENT_OWNER_ID.get() or "" if isinstance(value, OwnerBinding) else value
         ),
+    )
+    record_request_timing(
+        "db_acquisition_ms", (time.perf_counter() - started_at) * 1000
+    )
+    return (
+        PerformanceConnection(connection)
+        if request_performance() is not None
+        else connection
     )
 
 
@@ -1990,14 +2226,32 @@ def platform_settings(connection: sqlite3.Connection) -> dict[str, bool]:
         return defaults
 
 
+@lru_cache(maxsize=8)
+def cloud_auth_provider(
+    supabase_url: str, audience: str, supabase_anon_key: str | None
+) -> SupabaseJWTAuthProvider:
+    """Keep PyJWKClient's built-in JWKS cache alive for this Python process."""
+
+    return SupabaseJWTAuthProvider(
+        supabase_url,
+        audience,
+        supabase_anon_key=supabase_anon_key,
+    )
+
+
 def authenticate_cloud_bearer(credential: str) -> dict[str, Any] | None:
     if not SETTINGS.supabase_url:
         return None
-    return SupabaseJWTAuthProvider(
-        SETTINGS.supabase_url,
-        SETTINGS.supabase_jwt_audience,
-        supabase_anon_key=SETTINGS.supabase_anon_key,
-    ).authenticate(credential)
+    with request_performance_stage("auth_ms"):
+        return cloud_auth_provider(
+            SETTINGS.supabase_url,
+            SETTINGS.supabase_jwt_audience,
+            SETTINGS.supabase_anon_key,
+        ).authenticate(
+            credential,
+            timing_observer=record_request_timing,
+            external_request_observer=record_external_http_request,
+        )
 
 
 def resolve_cloud_user(
@@ -2108,9 +2362,69 @@ def resolve_cloud_user(
     return resolved
 
 
+def resolve_cloud_request_user(credential: str) -> dict[str, Any] | None:
+    identity = authenticate_cloud_bearer(credential)
+    if not identity:
+        return None
+    with request_performance_stage("user_lookup_ms"):
+        connection = connect()
+        try:
+            return resolve_cloud_user(connection, identity)
+        finally:
+            connection.close()
+
+
+def resolve_local_request_user(
+    session_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    with request_performance_stage("user_lookup_ms"):
+        connection = connect()
+        try:
+            connection.execute("DELETE FROM sessions WHERE expires_at <= ?", (now(),))
+            active_session = row(
+                connection,
+                "SELECT * FROM sessions WHERE id = ? AND expires_at > ?",
+                (session_id, now()),
+            )
+            user = None
+            if active_session:
+                user = row(
+                    connection,
+                    """SELECT * FROM users WHERE id = ? AND is_active = 1
+                    AND COALESCE(status, 'active') = 'active'""",
+                    (active_session["user_id"],),
+                )
+                connection.execute(
+                    "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+                    (now(), session_id),
+                )
+            connection.commit()
+            return user, active_session
+        finally:
+            connection.close()
+
+
+def local_account_exists() -> bool:
+    with request_performance_stage("other_db_ms"):
+        connection = connect()
+        try:
+            return (
+                connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL AND is_active = 1"
+                ).fetchone()[0]
+                > 0
+            )
+        finally:
+            connection.close()
+
+
 @app.middleware("http")
 async def bind_local_account(request: Request, call_next: Any) -> Response:
-    request.state.request_id = request.headers.get("x-request-id") or identifier("request")
+    request.state.request_id = (
+        getattr(request.state, "request_id", None)
+        or request.headers.get("x-request-id")
+        or identifier("request")
+    )
     if request.method in UNSAFE_METHODS and re.fullmatch(
         r"/api/admin/(?:sources|materials|references|translations)/[^/]+/(?:approve|publish|unpublish)",
         request.url.path,
@@ -2150,29 +2464,16 @@ async def bind_local_account(request: Request, call_next: Any) -> Response:
     user: dict[str, Any] | None = None
     active_session: dict[str, Any] | None = None
     if SETTINGS.auth_mode == "supabase":
-        identity = authenticate_cloud_bearer(request.headers.get("authorization", ""))
-        if identity:
-            connection = connect()
-            try:
-                user = resolve_cloud_user(connection, identity)
-            finally:
-                connection.close()
+        user = await asyncio.to_thread(
+            resolve_cloud_request_user,
+            request.headers.get("authorization", ""),
+        )
     else:
         session_id = request.cookies.get(SESSION_COOKIE)
     if SETTINGS.auth_mode != "supabase" and session_id:
-        connection = connect()
-        connection.execute("DELETE FROM sessions WHERE expires_at <= ?", (now(),))
-        active_session = row(connection, "SELECT * FROM sessions WHERE id = ? AND expires_at > ?", (session_id, now()))
-        if active_session:
-            user = row(
-                connection,
-                """SELECT * FROM users WHERE id = ? AND is_active = 1
-                AND COALESCE(status, 'active') = 'active'""",
-                (active_session["user_id"],),
-            )
-            connection.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now(), session_id))
-        connection.commit()
-        connection.close()
+        user, active_session = await asyncio.to_thread(
+            resolve_local_request_user, session_id
+        )
     request.state.user = user
     request.state.session = active_session
     if not user:
@@ -2188,9 +2489,9 @@ async def bind_local_account(request: Request, call_next: Any) -> Response:
                 return await call_next(request)
             finally:
                 CURRENT_OWNER_ID.reset(token)
-        connection = connect()
-        account_exists = SETTINGS.auth_mode == "supabase" or connection.execute("SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL AND is_active = 1").fetchone()[0] > 0
-        connection.close()
+        account_exists = SETTINGS.auth_mode == "supabase" or await asyncio.to_thread(
+            local_account_exists
+        )
         if account_exists and request.url.path.startswith("/api/"):
             if request.url.path.startswith("/api/v1/"):
                 return JSONResponse(
@@ -2230,6 +2531,39 @@ async def bind_local_account(request: Request, call_next: Any) -> Response:
         return await call_next(request)
     finally:
         CURRENT_OWNER_ID.reset(token)
+
+
+@app.middleware("http")
+async def measure_web_request(request: Request, call_next: Any) -> Response:
+    request_id = request.headers.get("x-request-id") or identifier("request")
+    request.state.request_id = request_id
+    performance = {
+        "request_id": request_id,
+        "method": request.method,
+        "path": request.url.path,
+        "sql_query_count": 0,
+        "external_http_request_count": 0,
+    }
+    token = CURRENT_REQUEST_PERFORMANCE.set(performance)
+    started_at = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        finished_at = time.perf_counter()
+        payload_ready_at = performance.get("payload_ready_at")
+        if isinstance(payload_ready_at, float):
+            record_request_timing(
+                "serialization_ms", (finished_at - payload_ready_at) * 1000
+            )
+        log_web_request_performance(
+            performance,
+            status_code=status_code,
+            total_ms=(finished_at - started_at) * 1000,
+        )
+        CURRENT_REQUEST_PERFORMANCE.reset(token)
 
 
 @app.get("/api/auth/status")
@@ -2482,13 +2816,23 @@ def retry_my_processing_task(task_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/v1/me")
-def get_my_profile() -> dict[str, Any]:
-    connection = connect()
-    user = current_user(connection)
-    connection.close()
+def get_my_profile(request: Request) -> dict[str, Any]:
+    # The authentication middleware has already read and checked this user in
+    # the same request.  Reusing it avoids a second connection and identical
+    # SELECT without extending authentication state across requests.
+    user = getattr(request.state, "user", None)
+    if user is None:
+        with request_performance_stage("profile_query_ms"):
+            connection = connect()
+            try:
+                user = current_user(connection)
+            finally:
+                connection.close()
     if not user:
         raise HTTPException(status_code=404, detail="未找到当前账号")
-    return public_user(user)
+    result = public_user(user)
+    mark_response_payload_ready()
+    return result
 
 
 @app.patch("/api/v1/me")
@@ -2684,9 +3028,12 @@ def current_user(connection: sqlite3.Connection) -> dict[str, Any] | None:
 
 
 def require_permission(permission: str) -> dict[str, Any]:
-    connection = connect()
-    user = current_user(connection)
-    connection.close()
+    with request_performance_stage("admin_or_permission_ms"):
+        connection = connect()
+        try:
+            user = current_user(connection)
+        finally:
+            connection.close()
     if not user or not user.get("is_active") or user.get("status") != "active":
         raise HTTPException(status_code=403, detail="账号当前不可用")
     if not has_permission(user["role"], permission):
@@ -2822,6 +3169,226 @@ def material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -
     return material
 
 
+def bootstrap_material_payloads(
+    connection: sqlite3.Connection, material_rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Build bootstrap's full material shape with fixed-size preloads.
+
+    Detail endpoints continue to use ``material_payload``.  This helper is
+    deliberately scoped to the all-material bootstrap list, where invoking
+    that detail helper once per item caused N+1 query growth.
+    """
+
+    if not material_rows:
+        return []
+    materials = [dict(item) for item in material_rows]
+    material_ids = [str(item["id"]) for item in materials]
+    revision_ids = [
+        str(item["current_revision_id"])
+        for item in materials
+        if item.get("current_revision_id")
+    ]
+    source_ids = [str(item["source_id"]) for item in materials if item.get("source_id")]
+
+    def placeholders(values: list[str]) -> str:
+        return ", ".join("?" for _ in values)
+
+    revisions_by_id = {
+        str(item["id"]): item
+        for item in rows(
+            connection,
+            f"SELECT * FROM material_revisions WHERE id IN ({placeholders(revision_ids)})",
+            tuple(revision_ids),
+        )
+    } if revision_ids else {}
+    source_names = {
+        str(item["id"]): item["name"]
+        for item in rows(
+            connection,
+            f"SELECT id, name FROM sources WHERE id IN ({placeholders(source_ids)})",
+            tuple(source_ids),
+        )
+    } if source_ids else {}
+
+    segment_rows = rows(
+        connection,
+        f"""SELECT id, revision_id, sort_order, text, unit FROM segments
+        WHERE revision_id IN ({placeholders(revision_ids)})
+        ORDER BY revision_id, sort_order""",
+        tuple(revision_ids),
+    ) if revision_ids else []
+    segments_by_revision: dict[str, list[dict[str, Any]]] = {}
+    for segment in segment_rows:
+        revision_id = str(segment["revision_id"])
+        segments_by_revision.setdefault(revision_id, []).append(
+            {
+                "id": segment["id"],
+                "sort_order": segment["sort_order"],
+                "text": segment["text"],
+                "unit": segment["unit"],
+            }
+        )
+
+    material_by_id = {str(item["id"]): item for item in materials}
+    references_by_material: dict[str, list[dict[str, Any]]] = {
+        material_id: [] for material_id in material_ids
+    }
+    current_owner_id = str(CURRENT_OWNER_ID.get())
+    all_references = rows(
+        connection,
+        f"""SELECT * FROM reference_translations
+        WHERE material_id IN ({placeholders(material_ids)}) AND archived = 0
+        ORDER BY created_at""",
+        tuple(material_ids),
+    )
+    for reference in all_references:
+        material = material_by_id[str(reference["material_id"])]
+        is_owner = (
+            material.get("owner_id") == current_owner_id
+            and not bool(material.get("is_public_snapshot"))
+        )
+        current_revision_id = material.get("current_revision_id")
+        if is_owner:
+            include = reference.get("revision_id") in {current_revision_id, None}
+        else:
+            include = (
+                reference.get("revision_id") == current_revision_id
+                and reference.get("verification_status") == "verified"
+                and reference.get("visibility") == "public"
+                and reference.get("status") == "published"
+            )
+        if include:
+            references_by_material[str(reference["material_id"])].append(reference)
+
+    reference_ids = [
+        str(reference["id"])
+        for references in references_by_material.values()
+        for reference in references
+    ]
+    reference_revisions = rows(
+        connection,
+        f"""SELECT * FROM reference_translation_revisions
+        WHERE reference_id IN ({placeholders(reference_ids)})
+        ORDER BY reference_id, version DESC""",
+        tuple(reference_ids),
+    ) if reference_ids else []
+    reference_revisions_by_id = {
+        str(item["id"]): item for item in reference_revisions
+    }
+    latest_reference_revision: dict[str, dict[str, Any]] = {}
+    reference_version_counts: dict[str, int] = {reference_id: 0 for reference_id in reference_ids}
+    for revision in reference_revisions:
+        reference_id = str(revision["reference_id"])
+        latest_reference_revision.setdefault(reference_id, revision)
+        reference_version_counts[reference_id] += 1
+
+    def payload_reference(reference: dict[str, Any]) -> dict[str, Any]:
+        result = dict(reference)
+        current = reference_revisions_by_id.get(
+            str(result.get("current_reference_revision_id") or "")
+        ) or latest_reference_revision.get(str(result["id"]))
+        if current:
+            result["text"] = current["text"]
+            result["version"] = current["version"]
+            segments = json.loads(current.get("segments_json") or "[]")
+            if not segments:
+                source_segments = segments_by_revision.get(
+                    str(result.get("revision_id") or ""), []
+                )
+                translated = split_into_segments(current["text"], "paragraph")
+                aligned = len(source_segments) == len(translated)
+                segments = [
+                    {
+                        "sort_order": index + 1,
+                        "source_segment_id": source_segments[index]["id"] if aligned else None,
+                        "text": paragraph,
+                        "alignment_status": "aligned" if aligned else "unmatched",
+                    }
+                    for index, paragraph in enumerate(translated)
+                ]
+            result["segments"] = segments
+        else:
+            result["version"] = 1
+            source_segments = segments_by_revision.get(
+                str(result.get("revision_id") or ""), []
+            )
+            translated = split_into_segments(str(result.get("text") or ""), "paragraph")
+            aligned = len(source_segments) == len(translated)
+            result["segments"] = [
+                {
+                    "sort_order": index + 1,
+                    "source_segment_id": source_segments[index]["id"] if aligned else None,
+                    "text": paragraph,
+                    "alignment_status": "aligned" if aligned else "unmatched",
+                }
+                for index, paragraph in enumerate(translated)
+            ]
+        result["version_count"] = reference_version_counts[str(result["id"])]
+        return result
+
+    ai_references_by_material: dict[str, list[dict[str, Any]]] = {
+        material_id: [] for material_id in material_ids
+    }
+    ai_rows = rows(
+        connection,
+        f"""SELECT reference_generation_results.*, reference_generation_runs.input_mode,
+               reference_generation_runs.material_id AS _material_id
+        FROM reference_generation_results
+        JOIN reference_generation_runs ON reference_generation_runs.id = reference_generation_results.run_id
+        WHERE reference_generation_runs.material_id IN ({placeholders(material_ids)})
+          AND reference_generation_runs.owner_id = ?
+          AND reference_generation_results.status = 'completed'
+        ORDER BY reference_generation_results.created_at DESC""",
+        (*material_ids, OWNER_ID),
+    )
+    for item in ai_rows:
+        material_id = str(item.pop("_material_id", "") or "")
+        if material_id in ai_references_by_material:
+            ai_references_by_material[material_id].append(item)
+
+    draft_rows = rows(
+        connection,
+        f"""SELECT id, material_id, status, extraction_mode, quality_score, note, created_at
+        FROM extraction_drafts
+        WHERE material_id IN ({placeholders(material_ids)})
+          AND applied_revision_id IS NULL
+        ORDER BY material_id, created_at DESC""",
+        tuple(material_ids),
+    )
+    latest_drafts: dict[str, dict[str, Any]] = {}
+    for draft in draft_rows:
+        latest_drafts.setdefault(str(draft["material_id"]), draft)
+
+    payloads: list[dict[str, Any]] = []
+    for material in materials:
+        material_id = str(material["id"])
+        revision_id = str(material.get("current_revision_id") or "")
+        revision = revisions_by_id.get(revision_id)
+        is_public_snapshot = bool(material.get("is_public_snapshot"))
+        is_owner = (
+            material.get("owner_id") == current_owner_id and not is_public_snapshot
+        )
+        references = [
+            payload_reference(reference)
+            for reference in references_by_material[material_id]
+        ]
+        material["current_text"] = (revision or {}).get("text") or ""
+        material["revision"] = revision
+        material["references"] = references
+        material["is_public_snapshot"] = is_public_snapshot
+        material["is_owner"] = is_owner
+        material["can_edit"] = is_owner
+        material["ai_references"] = ai_references_by_material[material_id]
+        material["source_name"] = source_names.get(str(material.get("source_id") or ""))
+        material["segments"] = segments_by_revision.get(revision_id, [])
+        material["segment_count"] = len(material["segments"])
+        material["reference_count"] = len(references)
+        material["detail_loaded"] = True
+        material["pending_extraction"] = latest_drafts.get(material_id)
+        payloads.append(material)
+    return payloads
+
+
 def material_summary_payload(
     connection: sqlite3.Connection, material: dict[str, Any]
 ) -> dict[str, Any]:
@@ -2901,6 +3468,135 @@ def material_summary_payload(
     }
 
 
+def material_summary_payloads(
+    connection: sqlite3.Connection, material_rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Build material-library cards without per-card database reads."""
+
+    if not material_rows:
+        return []
+    materials = [dict(item) for item in material_rows]
+    material_ids = [str(item["id"]) for item in materials]
+    revision_ids = [
+        str(item["current_revision_id"])
+        for item in materials
+        if item.get("current_revision_id")
+    ]
+    source_ids = [str(item["source_id"]) for item in materials if item.get("source_id")]
+
+    def placeholders(values: list[str]) -> str:
+        return ", ".join("?" for _ in values)
+
+    revisions_by_id = {
+        str(item["id"]): item
+        for item in rows(
+            connection,
+            f"""SELECT id, version, created_at, substr(text, 1, 280) AS preview
+            FROM material_revisions WHERE id IN ({placeholders(revision_ids)})""",
+            tuple(revision_ids),
+        )
+    } if revision_ids else {}
+    source_names = {
+        str(item["id"]): item["name"]
+        for item in rows(
+            connection,
+            f"SELECT id, name FROM sources WHERE id IN ({placeholders(source_ids)})",
+            tuple(source_ids),
+        )
+    } if source_ids else {}
+    segment_counts = {
+        str(item["revision_id"]): int(item["count"])
+        for item in rows(
+            connection,
+            f"""SELECT revision_id, COUNT(*) AS count FROM segments
+            WHERE revision_id IN ({placeholders(revision_ids)}) GROUP BY revision_id""",
+            tuple(revision_ids),
+        )
+    } if revision_ids else {}
+    reference_rows = rows(
+        connection,
+        f"""SELECT material_id, revision_id, verification_status, visibility, status
+        FROM reference_translations
+        WHERE material_id IN ({placeholders(material_ids)}) AND archived = 0""",
+        tuple(material_ids),
+    )
+    references_by_material: dict[str, list[dict[str, Any]]] = {
+        material_id: [] for material_id in material_ids
+    }
+    for reference in reference_rows:
+        references_by_material[str(reference["material_id"])].append(reference)
+    draft_rows = rows(
+        connection,
+        f"""SELECT id, material_id, status, extraction_mode, quality_score, note, created_at
+        FROM extraction_drafts
+        WHERE material_id IN ({placeholders(material_ids)})
+          AND applied_revision_id IS NULL
+        ORDER BY material_id, created_at DESC""",
+        tuple(material_ids),
+    )
+    latest_drafts: dict[str, dict[str, Any]] = {}
+    for draft in draft_rows:
+        latest_drafts.setdefault(str(draft["material_id"]), draft)
+
+    current_owner_id = str(CURRENT_OWNER_ID.get())
+    summaries: list[dict[str, Any]] = []
+    for material in materials:
+        material_id = str(material["id"])
+        revision_id = str(material.get("current_revision_id") or "")
+        is_owner = (
+            material.get("owner_id") == current_owner_id
+            and not bool(material.get("is_public_snapshot"))
+        )
+        if is_owner:
+            reference_count = sum(
+                item.get("revision_id") in {material.get("current_revision_id"), None}
+                for item in references_by_material[material_id]
+            )
+        else:
+            reference_count = sum(
+                item.get("revision_id") == material.get("current_revision_id")
+                and item.get("verification_status") == "verified"
+                and item.get("visibility") == "public"
+                and item.get("status") == "published"
+                for item in references_by_material[material_id]
+            )
+        revision = revisions_by_id.get(revision_id)
+        summaries.append(
+            {
+                "id": material["id"],
+                "source_id": material.get("source_id"),
+                "title": material["title"],
+                "topic": material.get("topic") or "",
+                "difficulty": material.get("difficulty") or "",
+                "catti_type": material.get("catti_type") or "",
+                "language_pair": material.get("language_pair") or "ja-zh",
+                "visibility": material.get("visibility") or "private",
+                "status": material.get("status") or "draft",
+                "source_url": material.get("source_url"),
+                "source_name": source_names.get(str(material.get("source_id") or "")),
+                "current_text": (revision or {}).get("preview") or "",
+                "current_revision_id": material.get("current_revision_id"),
+                "revision": (
+                    {
+                        "version": revision["version"],
+                        "created_at": revision["created_at"],
+                    }
+                    if revision
+                    else None
+                ),
+                "references": [],
+                "segments": [],
+                "segment_count": segment_counts.get(revision_id, 0),
+                "reference_count": reference_count,
+                "pending_extraction": latest_drafts.get(material_id),
+                "is_owner": is_owner,
+                "can_edit": is_owner,
+                "detail_loaded": False,
+            }
+        )
+    return summaries
+
+
 def workspace_owner_payload(connection: sqlite3.Connection) -> dict[str, Any]:
     return current_user(connection) or {
         "id": CURRENT_OWNER_ID.get(),
@@ -2910,17 +3606,17 @@ def workspace_owner_payload(connection: sqlite3.Connection) -> dict[str, Any]:
 
 
 def workspace_material_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    return [
-        material_summary_payload(connection, item)
-        for item in rows(
+    return material_summary_payloads(
+        connection,
+        rows(
             connection,
             """SELECT * FROM materials
             WHERE status != 'archived'
               AND (owner_id = ? OR (visibility = 'public' AND status = 'published'))
             ORDER BY CASE WHEN owner_id = ? THEN 0 ELSE 1 END, updated_at DESC""",
             (OWNER_ID, OWNER_ID),
-        )
-    ]
+        ),
+    )
 
 
 def workspace_providers(connection: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -2987,82 +3683,84 @@ def workspace(section: str = "home") -> dict[str, Any]:
     """Load only the data required by the active workspace surface."""
     if section not in {"home", "library", "translations", "review", "terms", "settings", "admin"}:
         raise HTTPException(status_code=422, detail="未知的工作区数据范围")
-    connection = connect()
-    try:
-        owner = workspace_owner_payload(connection)
-        payload: dict[str, Any] = {"owner": owner}
-        if section in {"home", "library"}:
-            payload["materials"] = workspace_material_summaries(connection)
-        if section in {"library", "settings"}:
-            payload["sources"] = rows(
-                connection,
-                """SELECT * FROM sources
-                WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC""",
-                (OWNER_ID,),
-            )
-        if section in {"home", "settings"}:
-            payload["providers"] = workspace_providers(connection)
-        if section == "translations":
-            payload["translations"] = [
-                translation_payload(connection, item)
-                for item in rows(
+    with request_performance_stage("query_ms"):
+        connection = connect()
+        try:
+            owner = workspace_owner_payload(connection)
+            payload: dict[str, Any] = {"owner": owner}
+            if section in {"home", "library"}:
+                payload["materials"] = workspace_material_summaries(connection)
+            if section in {"library", "settings"}:
+                payload["sources"] = rows(
                     connection,
-                    """SELECT * FROM translation_records
-                    WHERE owner_id = ? AND archived = 0
-                    ORDER BY updated_at DESC, created_at DESC""",
+                    """SELECT * FROM sources
+                    WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC""",
                     (OWNER_ID,),
                 )
-            ]
-        if section == "home":
-            payload["reviewItems"] = workspace_reviews(connection, include_events=False)
-        if section == "review":
-            payload["reviewItems"] = workspace_reviews(connection, include_events=True)
-            payload["terms"] = [
-                term_payload(item)
-                for item in rows(
+            if section in {"home", "settings"}:
+                payload["providers"] = workspace_providers(connection)
+            if section == "translations":
+                payload["translations"] = translation_payloads(
                     connection,
-                    """SELECT * FROM terms
-                    WHERE owner_id = ? AND archived = 0
-                    ORDER BY updated_at DESC, created_at DESC""",
+                    rows(
+                        connection,
+                        """SELECT * FROM translation_records
+                        WHERE owner_id = ? AND archived = 0
+                        ORDER BY updated_at DESC, created_at DESC""",
+                        (OWNER_ID,),
+                    ),
+                )
+            if section == "home":
+                payload["reviewItems"] = workspace_reviews(connection, include_events=False)
+            if section == "review":
+                payload["reviewItems"] = workspace_reviews(connection, include_events=True)
+                payload["terms"] = [
+                    term_payload(item)
+                    for item in rows(
+                        connection,
+                        """SELECT * FROM terms
+                        WHERE owner_id = ? AND archived = 0
+                        ORDER BY updated_at DESC, created_at DESC""",
+                        (OWNER_ID,),
+                    )
+                ]
+            if section in {"terms", "settings"}:
+                payload["terms"] = [
+                    term_payload(item)
+                    for item in rows(
+                        connection,
+                        """SELECT * FROM terms
+                        WHERE owner_id = ? AND archived = 0
+                        ORDER BY updated_at DESC, created_at DESC""",
+                        (OWNER_ID,),
+                    )
+                ]
+            if section in {"settings", "admin"}:
+                payload["prompts"] = workspace_prompts(connection, owner)
+            if section == "settings":
+                subscriptions = rows(
+                    connection,
+                    "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC",
                     (OWNER_ID,),
                 )
-            ]
-        if section in {"terms", "settings"}:
-            payload["terms"] = [
-                term_payload(item)
-                for item in rows(
+                for subscription in subscriptions:
+                    subscription["pending_count"] = connection.execute(
+                        """SELECT COUNT(*) FROM subscription_items
+                        WHERE subscription_id = ? AND status = 'pending_review'""",
+                        (subscription["id"],),
+                    ).fetchone()[0]
+                payload["subscriptions"] = subscriptions
+                payload["subscriptionItems"] = rows(
                     connection,
-                    """SELECT * FROM terms
-                    WHERE owner_id = ? AND archived = 0
-                    ORDER BY updated_at DESC, created_at DESC""",
+                    """SELECT * FROM subscription_items
+                    WHERE owner_id = ? AND status = 'pending_review'
+                    ORDER BY created_at DESC LIMIT 30""",
                     (OWNER_ID,),
                 )
-            ]
-        if section in {"settings", "admin"}:
-            payload["prompts"] = workspace_prompts(connection, owner)
-        if section == "settings":
-            subscriptions = rows(
-                connection,
-                "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC",
-                (OWNER_ID,),
-            )
-            for subscription in subscriptions:
-                subscription["pending_count"] = connection.execute(
-                    """SELECT COUNT(*) FROM subscription_items
-                    WHERE subscription_id = ? AND status = 'pending_review'""",
-                    (subscription["id"],),
-                ).fetchone()[0]
-            payload["subscriptions"] = subscriptions
-            payload["subscriptionItems"] = rows(
-                connection,
-                """SELECT * FROM subscription_items
-                WHERE owner_id = ? AND status = 'pending_review'
-                ORDER BY created_at DESC LIMIT 30""",
-                (OWNER_ID,),
-            )
-        return payload
-    finally:
-        connection.close()
+        finally:
+            connection.close()
+    mark_response_payload_ready()
+    return payload
 
 
 def recovered_translation_source_snapshot(
@@ -3164,6 +3862,98 @@ def translation_payload(connection: sqlite3.Connection, translation: dict[str, A
     return translation
 
 
+def translation_payloads(
+    connection: sqlite3.Connection, translation_rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Build list payloads with batched material/revision lookups.
+
+    Legacy rows that need durable snapshot recovery retain the existing
+    per-record recovery function.  Current writes already carry snapshots and
+    use the fixed-query preload path.
+    """
+
+    if not translation_rows:
+        return []
+    translations = [dict(item) for item in translation_rows]
+    translation_ids = [str(item["id"]) for item in translations]
+    material_ids = [
+        str(item["material_id"]) for item in translations if item.get("material_id")
+    ]
+
+    def placeholders(values: list[str]) -> str:
+        return ", ".join("?" for _ in values)
+
+    materials_by_id = {
+        str(item["id"]): item
+        for item in rows(
+            connection,
+            f"SELECT id, title, current_revision_id FROM materials WHERE id IN ({placeholders(material_ids)})",
+            tuple(material_ids),
+        )
+    } if material_ids else {}
+    revisions = rows(
+        connection,
+        f"""SELECT * FROM translation_revisions
+        WHERE translation_id IN ({placeholders(translation_ids)})
+        ORDER BY translation_id, version DESC""",
+        tuple(translation_ids),
+    )
+    revisions_by_id = {str(item["id"]): item for item in revisions}
+    latest_revisions: dict[str, dict[str, Any]] = {}
+    version_counts: dict[str, int] = {translation_id: 0 for translation_id in translation_ids}
+    for revision in revisions:
+        translation_id = str(revision["translation_id"])
+        latest_revisions.setdefault(translation_id, revision)
+        version_counts[translation_id] += 1
+
+    current_owner_id = str(CURRENT_OWNER_ID.get())
+    payloads: list[dict[str, Any]] = []
+    for translation in translations:
+        translation_id = str(translation["id"])
+        material = materials_by_id.get(str(translation.get("material_id") or ""))
+        source_snapshot = str(translation.get("source_snapshot") or "").strip() or None
+        source_title_snapshot = (
+            str(translation.get("source_title_snapshot") or "").strip() or None
+        )
+        if not source_snapshot or not source_title_snapshot:
+            recovered_source, recovered_title, _ = recovered_translation_source_snapshot(
+                connection, translation
+            )
+            source_snapshot = source_snapshot or recovered_source
+            source_title_snapshot = source_title_snapshot or recovered_title
+        translation["source_snapshot"] = source_snapshot
+        translation["source_title_snapshot"] = source_title_snapshot
+        translation["material_title"] = (
+            (material or {}).get("title") or source_title_snapshot
+        )
+        translation["source_available"] = bool(source_snapshot)
+        current = revisions_by_id.get(
+            str(translation.get("current_translation_revision_id") or "")
+        ) or latest_revisions.get(translation_id)
+        if current:
+            translation["text"] = current["text"]
+            translation["answer_mode"] = (
+                current.get("answer_mode")
+                or translation.get("answer_mode")
+                or "full"
+            )
+            translation["segment_translations_json"] = (
+                current.get("segment_translations_json") or "[]"
+            )
+            translation["attempt_id"] = current.get("attempt_id") or translation.get(
+                "attempt_id"
+            )
+            translation["translation_revision"] = current
+        translation["version_count"] = version_counts[translation_id]
+        is_public_snapshot = bool(translation.get("is_public_snapshot"))
+        translation["is_owner"] = (
+            translation.get("owner_id") == current_owner_id and not is_public_snapshot
+        )
+        translation["can_edit"] = translation["is_owner"]
+        payloads.append(translation)
+    return payloads
+
+
 def create_translation_revision(connection: sqlite3.Connection, translation_id: str, owner_id: str, payload: TranslationInput) -> str:
     latest = row(connection, "SELECT MAX(version) AS version FROM translation_revisions WHERE translation_id = ?", (translation_id,))
     revision_id = identifier("translation_revision")
@@ -3210,77 +4000,374 @@ def replace_segments(connection: sqlite3.Connection, material_id: str, revision_
 
 
 def normalised_block(text: str) -> str:
-    return re.sub(r"\s+|\d+", "", text).lower()
+    """Return a stable comparison key without deleting ordinary numbers.
+
+    This is intentionally conservative.  Removing every digit made a long
+    body block such as ``2024 ... 2025 ...`` look like a repeated header.
+    Page-number normalisation is handled separately by ``_edge_signature``
+    and only for explicit page-number-shaped strings.
+    """
+
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text)).strip().casefold()
+
+
+class PDFPageLimitExceeded(ValueError):
+    def __init__(self, page_count: int, maximum: int) -> None:
+        self.page_count = page_count
+        self.maximum = maximum
+        super().__init__(
+            f"PDF 共 {page_count} 页，超过当前上限 {maximum} 页。请拆分 PDF 后再导入。"
+        )
+
+
+def ensure_pdf_page_limit(page_count: int) -> None:
+    if page_count > SETTINGS.pdf_max_pages:
+        raise PDFPageLimitExceeded(page_count, SETTINGS.pdf_max_pages)
+
+
+def pdf_page_count(pdf_path: Path) -> int:
+    document = fitz.open(pdf_path)
+    try:
+        page_count = document.page_count
+    finally:
+        document.close()
+    ensure_pdf_page_limit(page_count)
+    return page_count
+
+
+class ClassifiedBlocks(list[dict[str, Any]]):
+    """List-compatible result carrying the internal page analysis metadata."""
+
+    def __init__(self, blocks: list[dict[str, Any]], analysis: dict[str, Any]) -> None:
+        super().__init__(blocks)
+        self.analysis = analysis
+
+
+def _compact_text(text: str) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text)).strip()
+
+
+def _nonspace_chars(text: str) -> int:
+    return sum(1 for char in text if not char.isspace())
+
+
+def _native_signal_chars(text: str) -> int:
+    """Count printable extracted glyphs, including CJK fallback glyphs.
+
+    PyMuPDF can return a printable placeholder glyph for an embedded font that
+    has no usable Unicode map.  It is still evidence that a native text layer
+    exists, so it must not be discarded by the OCR decision solely because it
+    is not ``isalnum()``.  Hard replacement/control characters are excluded.
+    """
+
+    return sum(
+        1
+        for char in text
+        if not char.isspace()
+        and char != "\ufffd"
+        and not unicodedata.category(char).startswith("C")
+        and char.isprintable()
+    )
+
+
+def _edge_kind(block: dict[str, Any]) -> str | None:
+    height = float(block.get("page_height") or 0)
+    if not height:
+        return None
+    if float(block.get("y0") or 0) <= height * 0.16:
+        return "header"
+    if float(block.get("y1") or 0) >= height * 0.84:
+        return "footer"
+    return None
+
+
+def _edge_signature(block: dict[str, Any]) -> tuple[str, str] | None:
+    """Return a conservative repeated-edge key, or ``None`` for body text."""
+
+    edge = _edge_kind(block)
+    text = _compact_text(str(block.get("text") or ""))
+    if edge is None or not text:
+        return None
+    lines = [line.strip() for line in str(block.get("text") or "").splitlines() if line.strip()]
+    # A long/multi-line block at the top is much more likely to be body text
+    # than a page chrome element.  This guard is what protects the B0 fixture.
+    if len(text) > 160 or len(lines) > 3:
+        return None
+    signature = text.casefold()
+    # Only normalise explicit page-number forms.  Ordinary numbers in a short
+    # body block remain part of the key and therefore do not imply repetition.
+    signature = re.sub(
+        r"\bpage\s+\d{1,5}\s*(?:of|/)\s*\d{1,5}\b",
+        "page #",
+        signature,
+        flags=re.IGNORECASE,
+    )
+    signature = re.sub(r"第\s*\d{1,5}\s*页(?:\s*(?:/|of)\s*\d{1,5})?", "第 # 页", signature)
+    if re.fullmatch(r"[\d\s/\-]+", signature):
+        signature = "#"
+    if _nonspace_chars(signature) < 3:
+        return None
+    return edge, signature
+
+
+def _page_quality(page_number: int, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    native_chars = sum(_nonspace_chars(str(block.get("text") or "")) for block in blocks)
+    signal_chars = sum(_native_signal_chars(str(block.get("text") or "")) for block in blocks)
+    body_chars = sum(
+        _nonspace_chars(str(block.get("text") or ""))
+        for block in blocks
+        if block.get("included") and block.get("role") in {"body", "title"}
+    )
+    replacement_chars = sum(
+        sum(
+            1
+            for char in str(block.get("text") or "")
+            if not char.isspace()
+            and (char == "\ufffd" or unicodedata.category(char).startswith("C"))
+        )
+        for block in blocks
+    )
+    signal_ratio = round(signal_chars / native_chars, 4) if native_chars else 0.0
+    body_ratio = round(body_chars / native_chars, 4) if native_chars else 0.0
+    replacement_ratio = round(replacement_chars / native_chars, 4) if native_chars else 0.0
+    quality = round(min(1.0, signal_ratio, body_ratio), 2) if native_chars else 0.0
+    reasons: list[str] = []
+    if not native_chars:
+        reasons.append("no_native_text")
+    if not body_chars:
+        reasons.append("no_included_body")
+    if native_chars and signal_ratio < 0.35:
+        reasons.append("low_native_signal")
+    if native_chars and replacement_ratio > 0.20:
+        reasons.append("abnormal_control_or_replacement_chars")
+    if native_chars and body_ratio < 0.35:
+        reasons.append("low_included_body_ratio")
+    candidate = (
+        not native_chars
+        or not body_chars
+        or signal_ratio < 0.35
+        or replacement_ratio > 0.20
+        or body_ratio < 0.35
+    )
+    return {
+        "page_number": page_number,
+        "native_chars": native_chars,
+        "useful_chars": signal_chars,
+        "body_chars": body_chars,
+        "replacement_chars": replacement_chars,
+        "useful_ratio": signal_ratio,
+        "body_ratio": body_ratio,
+        "replacement_ratio": replacement_ratio,
+        "quality_score": quality,
+        "ocr_candidate": candidate,
+        "candidate_reasons": reasons,
+    }
+
+
+def _merge_native_blocks(
+    page_blocks: dict[int, list[dict[str, Any]]],
+    *,
+    blocked_pages: set[int] | frozenset[int] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Merge visual native blocks only after page quality was calculated.
+
+    Cross-page merging is disabled across OCR candidate pages so a native
+    paragraph from page N cannot hide a missing page N+1 from the replacement
+    step.  The existing same-page and punctuation-aware continuation behaviour
+    remains otherwise intact.
+    """
+
+    ordered = [
+        block
+        for page_number in sorted(page_blocks)
+        for block in sorted(
+            page_blocks[page_number], key=lambda item: (item.get("y0") or 0, item.get("x0") or 0)
+        )
+    ]
+    merged: list[dict[str, Any]] = []
+    current_body: dict[str, Any] | None = None
+    for block in ordered:
+        page_number = int(block["page_number"])
+        is_body = block.get("included") and block.get("role") == "body"
+        if not is_body:
+            merged.append(block)
+            if current_body and page_number == int(current_body.get("page_number") or 0):
+                current_body = None
+            continue
+        starts_paragraph = float(block.get("x0") or 0) >= 98
+        previous_page = int(current_body["page_number"]) if current_body else None
+        previous_y = float(current_body.get("y1") or 0) if current_body else 0.0
+        same_page = current_body is not None and page_number == previous_page
+        close_to_previous = same_page and float(block.get("y0") or 0) - previous_y < 38
+        cross_page_continuation = (
+            current_body is not None
+            and page_number == previous_page + 1
+            and previous_page not in blocked_pages
+            and page_number not in blocked_pages
+            and not re.search(r"[。！？!?\.]$", str(current_body.get("text") or ""))
+        )
+        if current_body and (cross_page_continuation or (close_to_previous and not starts_paragraph)):
+            current_body["text"] += block["text"]
+            current_body["x1"] = max(float(current_body.get("x1") or 0), float(block.get("x1") or 0))
+            current_body["y1"] = block.get("y1")
+            current_body["_page_numbers"] = sorted(
+                set(current_body.get("_page_numbers") or []) | {page_number}
+            )
+            continue
+        current_body = block
+        block.setdefault("_page_numbers", [page_number])
+        merged.append(block)
+    return merged
+
+
+def classify_pdf_pages(pdf_path: Path) -> dict[str, Any]:
+    """Classify native PDF text page-by-page before any cross-page merge."""
+
+    document = fitz.open(pdf_path)
+    try:
+        ensure_pdf_page_limit(document.page_count)
+        page_blocks: dict[int, list[dict[str, Any]]] = {
+            page_number: [] for page_number in range(1, document.page_count + 1)
+        }
+        for page_number, page in enumerate(document, 1):
+            page_height = float(page.rect.height)
+            for block_index, block in enumerate(page.get_text("blocks")):
+                x0, y0, x1, y1, block_text, *_ = block
+                text = re.sub(r"[ \t]+\n", "\n", str(block_text)).strip()
+                if not text:
+                    continue
+                page_blocks[page_number].append(
+                    {
+                        "page_number": page_number,
+                        "sort_order": block_index,
+                        "x0": x0,
+                        "y0": y0,
+                        "x1": x1,
+                        "y1": y1,
+                        "page_height": page_height,
+                        "text": text,
+                        "role": "body",
+                        "included": True,
+                        "confidence": 0.85,
+                        "_page_numbers": [page_number],
+                    }
+                )
+
+        edge_occurrences: dict[tuple[str, str], set[int]] = {}
+        for page_number, blocks in page_blocks.items():
+            for block in blocks:
+                key = _edge_signature(block)
+                if key:
+                    edge_occurrences.setdefault(key, set()).add(page_number)
+        stable_edges = {key for key, pages in edge_occurrences.items() if len(pages) >= 2}
+
+        unwanted_markers = (
+            "官方微博",
+            "如需获取点评",
+            "提交译文",
+            "全文字数",
+            "本文选自",
+            "本文作者",
+            "本文标题",
+            "作业原文",
+            "瑞译学苑",
+        )
+        metadata_prefixes = (
+            "字数",
+            "作者",
+            "来源",
+            "出处",
+            "原文标题",
+            "日文标题",
+            "中文标题",
+        )
+        for page_number, blocks in page_blocks.items():
+            for block in blocks:
+                text = str(block["text"])
+                label_text = unicodedata.normalize("NFKC", text)
+                compact = _compact_text(label_text)
+                edge = _edge_kind(block)
+                short_edge = _edge_signature(block) is not None
+                short_block = len(compact) <= 160 and len(
+                    [line for line in text.splitlines() if line.strip()]
+                ) <= 3
+                stable_edge = _edge_signature(block) in stable_edges if short_edge else False
+                if edge == "footer" and re.fullmatch(r"[\d\s/\-]+", compact):
+                    block.update(role="footer", included=False, confidence=0.99)
+                elif (
+                    (short_edge or page_number == 1)
+                    and any(compact.startswith(prefix) for prefix in metadata_prefixes)
+                ):
+                    cleaned = re.split(r"[:：]", label_text, maxsplit=1)[-1].strip()
+                    is_title = "标题" in label_text
+                    block.update(
+                        text=cleaned or label_text,
+                        role="title" if is_title else "metadata",
+                        included=is_title,
+                        confidence=0.97,
+                    )
+                elif (
+                    short_edge
+                    and edge == "header"
+                    and (
+                        "Vol." in label_text
+                        or "本文" in label_text
+                        or "作业原文" in label_text
+                        or re.search(r"[（(]作业原文[）)]", label_text)
+                    )
+                ):
+                    block.update(role="metadata", included=False, confidence=0.94)
+                elif (
+                    short_block
+                    and (
+                        edge is not None
+                        or (page_number == 1 and float(block.get("y0") or 0) < 255)
+                    )
+                    and any(marker in label_text for marker in unwanted_markers)
+                ):
+                    block.update(role="metadata", included=False, confidence=0.94)
+                elif stable_edge:
+                    block.update(
+                        role="header" if edge == "header" else "footer",
+                        included=False,
+                        confidence=0.92,
+                    )
+
+        page_metrics = [
+            _page_quality(page_number, page_blocks[page_number])
+            for page_number in sorted(page_blocks)
+        ]
+        candidate_pages = {
+            int(metric["page_number"])
+            for metric in page_metrics
+            if metric["ocr_candidate"]
+        }
+        weighted_quality_total = 0.0
+        weighted_quality_chars = 0
+        for metric in page_metrics:
+            weight = max(1, int(metric["native_chars"]))
+            weighted_quality_total += float(metric["quality_score"]) * weight
+            weighted_quality_chars += weight
+        quality = round(weighted_quality_total / weighted_quality_chars, 2) if weighted_quality_chars else 0.0
+        blocks = _merge_native_blocks(page_blocks, blocked_pages=candidate_pages)
+        return {
+            "blocks": blocks,
+            "page_blocks": page_blocks,
+            "page_metrics": page_metrics,
+            "ocr_candidate_pages": sorted(candidate_pages),
+            "quality": quality,
+            "mode": "native_layout",
+        }
+    finally:
+        document.close()
 
 
 def classify_blocks(pdf_path: Path) -> tuple[list[dict[str, Any]], float, str]:
-    document = fitz.open(pdf_path)
-    raw_candidates: list[dict[str, Any]] = []
-    for page_index, page in enumerate(document, 1):
-        page_height = float(page.rect.height)
-        for block_index, block in enumerate(page.get_text("blocks")):
-            x0, y0, x1, y1, block_text, *_ = block
-            text = re.sub(r"[ \t]+\n", "\n", block_text).strip()
-            if not text:
-                continue
-            raw_candidates.append({"page_number": page_index, "sort_order": block_index, "x0": x0, "y0": y0, "x1": x1, "y1": y1, "page_height": page_height, "text": text, "role": "body", "included": True, "confidence": 0.85})
-    # Many exercise PDFs store every visual line as a separate PDF block. Join
-    # indented first-lines with their continuations into true translation paragraphs.
-    candidates: list[dict[str, Any]] = []
-    current_body: dict[str, Any] | None = None
-    for block in sorted(raw_candidates, key=lambda item: (item["page_number"], item["y0"], item["x0"])):
-        # The first page often contains an exercise cover block above the text,
-        # while a continuation on page two may legitimately start near the top.
-        header_area = (block["page_number"] == 1 and block["y0"] < 255) or (block["page_number"] > 1 and block["y0"] < 60) or block["y1"] > block["page_height"] * 0.94
-        if header_area:
-            candidates.append(block)
-            continue
-        starts_paragraph = block["x0"] >= 98
-        previous_page = current_body["page_number"] if current_body else None
-        previous_y = current_body["y1"] if current_body else 0
-        close_to_previous = current_body is not None and block["page_number"] == previous_page and block["y0"] - previous_y < 38
-        cross_page_continuation = current_body is not None and block["page_number"] == previous_page + 1 and not re.search(r"[。！？!?]$", current_body["text"])
-        if current_body and (cross_page_continuation or (close_to_previous and not starts_paragraph)):
-            current_body["text"] += block["text"]
-            current_body["x1"] = max(current_body["x1"], block["x1"])
-            current_body["y1"] = block["y1"]
-            continue
-        current_body = block
-        candidates.append(current_body)
-    occurrences: dict[str, int] = {}
-    for block in candidates:
-        key = normalised_block(block["text"])
-        if key:
-            occurrences[key] = occurrences.get(key, 0) + 1
-    unwanted_markers = ("官方微博", "如需获取点评", "提交译文", "全文字数", "本文选自", "本文作者", "本文标题", "作业原文", "瑞译学苑")
-    metadata_prefixes = ("字数", "作者", "来源", "出处", "原文标题", "日文标题", "中文标题")
-    for block in candidates:
-        text = block["text"]
-        label_text = unicodedata.normalize("NFKC", text)
-        is_edge = block["y0"] < block["page_height"] * 0.14 or block["y1"] > block["page_height"] * 0.88
-        repeated = occurrences.get(normalised_block(text), 0) >= 2
-        if re.fullmatch(r"[\d\s]+", label_text):
-            block.update(role="footer", included=False, confidence=0.99)
-        elif any(label_text.strip().startswith(prefix) for prefix in metadata_prefixes):
-            cleaned = re.split(r"[:：]", label_text, maxsplit=1)[-1].strip()
-            is_title = "标题" in label_text
-            block.update(
-                text=cleaned or label_text,
-                role="title" if is_title else "metadata",
-                included=is_title,
-                confidence=0.97,
-            )
-        elif block["y0"] < 255 and ("Vol." in label_text or "本文" in label_text or "作业原文" in label_text or re.search(r"[（(]作业原文[）)]", label_text)):
-            block.update(role="metadata", included=False, confidence=0.94)
-        elif any(marker in label_text for marker in unwanted_markers):
-            block.update(role="metadata", included=False, confidence=0.94)
-        elif repeated and is_edge:
-            block.update(role="header" if block["y0"] < block["page_height"] / 2 else "footer", included=False, confidence=0.92)
-    body_chars = sum(len(item["text"]) for item in candidates if item["included"] and item["role"] in {"body", "title"})
-    useful = sum(sum(char.isalnum() or "\u3040" <= char <= "\u30ff" or "\u3400" <= char <= "\u9fff" for char in item["text"]) for item in candidates)
-    total = sum(len(item["text"]) for item in candidates) or 1
-    quality = round(min(1, (useful / total) * min(1, body_chars / 400)), 2)
-    return candidates, quality, "native_layout"
+    """Backward-compatible tuple wrapper around the page-level classifier."""
+
+    analysis = classify_pdf_pages(pdf_path)
+    blocks = ClassifiedBlocks(analysis["blocks"], analysis)
+    return blocks, float(analysis["quality"]), str(analysis["mode"])
 
 
 MAX_IMPORT_BYTES = 20 * 1024 * 1024
@@ -3288,7 +4375,11 @@ DNS_RESOLUTION_TIMEOUT_SECONDS = 5.0
 IMPORT_SUFFIXES = {".txt", ".md", ".markdown", ".docx", ".pdf"}
 
 
-def extract_document(filename: str, content: bytes) -> tuple[str, str]:
+def extract_document(
+    filename: str,
+    content: bytes,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[str, str]:
     suffix = Path(filename).suffix.lower()
     if suffix not in IMPORT_SUFFIXES:
         raise HTTPException(status_code=415, detail="仅支持 TXT、Markdown、DOCX 和文本型 PDF")
@@ -3307,7 +4398,13 @@ def extract_document(filename: str, content: bytes) -> tuple[str, str]:
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted:
             raise HTTPException(status_code=422, detail="加密 PDF 暂不能导入")
+        page_count = len(reader.pages)
+        if metadata is not None:
+            metadata["pdf_pages"] = page_count
+        ensure_pdf_page_limit(page_count)
         return "\n\n".join((page.extract_text() or "").strip() for page in reader.pages).strip(), "file_pdf"
+    except PDFPageLimitExceeded as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except HTTPException:
         raise
     except Exception as error:
@@ -4124,11 +5221,16 @@ def persist_material(
     original_bytes: bytes | None = None,
     mime_type: str | None = None,
     asset_kind: str = "upload",
+    performance: dict[str, Any] | None = None,
+    material_status: str = "draft",
 ) -> dict[str, Any]:
+    if material_status not in {"draft", "processing", "failed"}:
+        raise ValueError("Unsupported material status")
     material_id = identifier("material")
     revision_id = identifier("revision")
     created = now()
     connection = connect()
+    database_started_at = time.perf_counter()
     try:
         connection.execute(
             """INSERT INTO materials
@@ -4136,7 +5238,7 @@ def persist_material(
              language_pair, visibility, status, source_url, content_hash,
              current_revision_id, created_at, updated_at, is_public_snapshot,
              public_content_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'private', 'draft', ?, ?, ?, ?, ?, 0, NULL)""",
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'private', ?, ?, ?, ?, ?, ?, 0, NULL)""",
             (
                 material_id,
                 OWNER_ID,
@@ -4146,6 +5248,7 @@ def persist_material(
                 payload.difficulty,
                 payload.catti_type,
                 payload.language_pair,
+                material_status,
                 payload.source_url or None,
                 hashlib.sha256(payload.text.encode()).hexdigest(),
                 revision_id,
@@ -4161,9 +5264,12 @@ def persist_material(
         if original_name and original_bytes is not None:
             asset_id = identifier("asset")
             safe_name = Path(original_name).name or "material"
+            storage_started_at = time.perf_counter()
             stored_path, storage_key = store_material_asset(
                 material_id, asset_id, safe_name, original_bytes, mime_type
             )
+            if performance is not None:
+                performance["storage_ms"] = pdf_elapsed_ms(storage_started_at)
             connection.execute(
                 """INSERT INTO material_assets
                 (id, material_id, owner_id, kind, original_name, stored_path,
@@ -4188,6 +5294,15 @@ def persist_material(
                 (reference_revision_id, reference_id, OWNER_ID, payload.reference_text, json.dumps(align_reference_segments(connection, revision_id, payload.reference_text), ensure_ascii=False), created),
             )
         connection.commit()
+        if performance is not None:
+            performance["database_write_ms"] = round(
+                max(
+                    0.0,
+                    pdf_elapsed_ms(database_started_at)
+                    - float(performance.get("storage_ms") or 0.0),
+                ),
+                2,
+            )
         return material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material_id,)) or {})
     except Exception:
         connection.rollback()
@@ -4196,57 +5311,85 @@ def persist_material(
         connection.close()
 
 
+def mark_material_processing_failed(
+    material_id: str,
+    owner_id: str,
+) -> None:
+    """Mark an OCR-pending material failed without changing the schema."""
+
+    connection = connect()
+    try:
+        connection.execute(
+            """UPDATE materials SET status = 'failed', updated_at = ?
+            WHERE id = ? AND owner_id = ? AND status = 'processing'""",
+            (now(), material_id, owner_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
 @app.get("/api/bootstrap")
 def bootstrap() -> dict[str, Any]:
     connection = connect()
-    owner = current_user(connection)
-    materials = [material_payload(connection, item) for item in rows(connection, """
-        SELECT * FROM materials
-        WHERE status NOT IN ('archived', 'deleted')
-          AND ((owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0)
-               OR (COALESCE(is_public_snapshot, 0) = 1
-                   AND visibility = 'public' AND status = 'published'))
-        ORDER BY CASE WHEN owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0 THEN 0 ELSE 1 END,
-                 updated_at DESC
-    """, (OWNER_ID, OWNER_ID))]
-    source_rows = rows(connection, "SELECT * FROM sources WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC", (OWNER_ID,))
-    providers = rows(connection, "SELECT id, owner_id, label, provider_type, model, base_url, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, connection_status, last_test_at, last_error FROM provider_profiles WHERE owner_id = ? AND is_demo = 0 ORDER BY created_at", (OWNER_ID,))
-    terms = [term_payload(item) for item in rows(connection, "SELECT * FROM terms WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
-    translations = [translation_payload(connection, item) for item in rows(connection, """
-        SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0
-          AND COALESCE(is_public_snapshot, 0) = 0
-        ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,))]
-    reviews = rows(connection, "SELECT * FROM review_items WHERE owner_id = ? AND merged_into IS NULL AND archived = 0 ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'learning' THEN 1 WHEN 'mastered' THEN 2 ELSE 3 END, next_review_at", (OWNER_ID,))
-    for review in reviews:
-        review["events"] = rows(connection, "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC", (review["id"],))
-    if owner and owner.get("role") in {"admin", "owner"}:
-        prompts = rows(connection, """
-            SELECT id, owner_id, name, version, body, is_system, purpose, parent_id, is_default,
-                   created_at, updated_at, scope, language_pair, status, supersedes_id
-            FROM prompt_templates WHERE scope = 'official' OR owner_id = ?
-            ORDER BY purpose, language_pair, scope DESC, status DESC, created_at DESC
-        """, (OWNER_ID,))
-    else:
-        prompts = rows(connection, """
-            SELECT id, owner_id, name, version, body, is_system, purpose, parent_id, is_default,
-                   created_at, updated_at, scope, language_pair, status, supersedes_id
-            FROM prompt_templates
-            WHERE (scope = 'official' AND status = 'current') OR (scope = 'custom' AND owner_id = ?)
-            ORDER BY purpose, language_pair, scope DESC, created_at DESC
-        """, (OWNER_ID,))
-    subscriptions = rows(connection, "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC", (OWNER_ID,))
-    for subscription in subscriptions:
-        subscription["pending_count"] = connection.execute("SELECT COUNT(*) FROM subscription_items WHERE subscription_id = ? AND status = 'pending_review'", (subscription["id"],)).fetchone()[0]
-    subscription_items = rows(connection, "SELECT * FROM subscription_items WHERE owner_id = ? AND status = 'pending_review' ORDER BY created_at DESC LIMIT 30", (OWNER_ID,))
-    recent_runs = rows(connection, """
-        SELECT evaluation_runs.* FROM evaluation_runs
-        JOIN attempts ON attempts.id = evaluation_runs.attempt_id
-        WHERE attempts.owner_id = ? ORDER BY evaluation_runs.created_at DESC LIMIT 8
-    """, (OWNER_ID,))
-    for run in recent_runs:
-        run["results"] = rows(connection, "SELECT * FROM model_results WHERE evaluation_run_id = ?", (run["id"],))
-    connection.close()
-    return {"owner": owner or {"id": CURRENT_OWNER_ID.get(), "display_name": "本地用户", "role": "learner"}, "materials": materials, "sources": source_rows, "providers": providers, "terms": terms, "translations": translations, "reviewItems": reviews, "prompts": prompts, "subscriptions": subscriptions, "subscriptionItems": subscription_items, "recentRuns": recent_runs}
+    try:
+        with request_performance_stage("user_lookup_ms"):
+            owner = current_user(connection)
+        with request_performance_stage("materials_ms"):
+            materials = bootstrap_material_payloads(connection, rows(connection, """
+                SELECT * FROM materials
+                WHERE status NOT IN ('archived', 'deleted')
+                  AND ((owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0)
+                       OR (COALESCE(is_public_snapshot, 0) = 1
+                           AND visibility = 'public' AND status = 'published'))
+                ORDER BY CASE WHEN owner_id = ? AND COALESCE(is_public_snapshot, 0) = 0 THEN 0 ELSE 1 END,
+                         updated_at DESC
+            """, (OWNER_ID, OWNER_ID)))
+        with request_performance_stage("other_db_ms"):
+            source_rows = rows(connection, "SELECT * FROM sources WHERE owner_id = ? AND status != 'archived' ORDER BY created_at DESC", (OWNER_ID,))
+            providers = rows(connection, "SELECT id, owner_id, label, provider_type, model, base_url, key_present, is_demo, enabled, timeout_seconds, thinking_mode, reasoning_effort, api_style, created_at, connection_status, last_test_at, last_error FROM provider_profiles WHERE owner_id = ? AND is_demo = 0 ORDER BY created_at", (OWNER_ID,))
+            terms = [term_payload(item) for item in rows(connection, "SELECT * FROM terms WHERE owner_id = ? AND archived = 0 ORDER BY updated_at DESC, created_at DESC", (OWNER_ID,))]
+        with request_performance_stage("translations_ms"):
+            translations = translation_payloads(connection, rows(connection, """
+                SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0
+                  AND COALESCE(is_public_snapshot, 0) = 0
+                ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,)))
+        with request_performance_stage("reviews_query_ms"):
+            reviews = rows(connection, "SELECT * FROM review_items WHERE owner_id = ? AND merged_into IS NULL AND archived = 0 ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'learning' THEN 1 WHEN 'mastered' THEN 2 ELSE 3 END, next_review_at", (OWNER_ID,))
+            for review in reviews:
+                review["events"] = rows(connection, "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC", (review["id"],))
+        with request_performance_stage("settings_ms"):
+            if owner and owner.get("role") in {"admin", "owner"}:
+                prompts = rows(connection, """
+                    SELECT id, owner_id, name, version, body, is_system, purpose, parent_id, is_default,
+                           created_at, updated_at, scope, language_pair, status, supersedes_id
+                    FROM prompt_templates WHERE scope = 'official' OR owner_id = ?
+                    ORDER BY purpose, language_pair, scope DESC, status DESC, created_at DESC
+                """, (OWNER_ID,))
+            else:
+                prompts = rows(connection, """
+                    SELECT id, owner_id, name, version, body, is_system, purpose, parent_id, is_default,
+                           created_at, updated_at, scope, language_pair, status, supersedes_id
+                    FROM prompt_templates
+                    WHERE (scope = 'official' AND status = 'current') OR (scope = 'custom' AND owner_id = ?)
+                    ORDER BY purpose, language_pair, scope DESC, created_at DESC
+                """, (OWNER_ID,))
+            subscriptions = rows(connection, "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC", (OWNER_ID,))
+            for subscription in subscriptions:
+                subscription["pending_count"] = connection.execute("SELECT COUNT(*) FROM subscription_items WHERE subscription_id = ? AND status = 'pending_review'", (subscription["id"],)).fetchone()[0]
+            subscription_items = rows(connection, "SELECT * FROM subscription_items WHERE owner_id = ? AND status = 'pending_review' ORDER BY created_at DESC LIMIT 30", (OWNER_ID,))
+            recent_runs = rows(connection, """
+                SELECT evaluation_runs.* FROM evaluation_runs
+                JOIN attempts ON attempts.id = evaluation_runs.attempt_id
+                WHERE attempts.owner_id = ? ORDER BY evaluation_runs.created_at DESC LIMIT 8
+            """, (OWNER_ID,))
+            for run in recent_runs:
+                run["results"] = rows(connection, "SELECT * FROM model_results WHERE evaluation_run_id = ?", (run["id"],))
+    finally:
+        connection.close()
+    payload = {"owner": owner or {"id": CURRENT_OWNER_ID.get(), "display_name": "本地用户", "role": "learner"}, "materials": materials, "sources": source_rows, "providers": providers, "terms": terms, "translations": translations, "reviewItems": reviews, "prompts": prompts, "subscriptions": subscriptions, "subscriptionItems": subscription_items, "recentRuns": recent_runs}
+    mark_response_payload_ready()
+    return payload
 
 
 def public_material_payload(connection: sqlite3.Connection, material: dict[str, Any]) -> dict[str, Any]:
@@ -4422,49 +5565,129 @@ def get_public_translation(translation_id: str) -> dict[str, Any]:
     return result
 
 
-def admin_user_metadata(connection: sqlite3.Connection, user: dict[str, Any]) -> dict[str, Any]:
+def admin_user_metadata_counts(
+    connection: sqlite3.Connection, user_ids: list[str]
+) -> dict[str, dict[str, int]]:
+    """Return all admin list counters with fixed query count, not 5 per user."""
+
+    counts = {
+        user_id: {
+            "private_material_count": 0,
+            "submission_count": 0,
+            "published_content_count": 0,
+            "translation_count": 0,
+            "evaluation_count": 0,
+        }
+        for user_id in user_ids
+    }
+    if not user_ids:
+        return counts
+    placeholders = ", ".join("?" for _ in user_ids)
+    aggregates = (
+        (
+            "private_material_count",
+            f"""SELECT owner_id, COUNT(*) AS count FROM materials
+            WHERE owner_id IN ({placeholders}) AND visibility = 'private'
+              AND status != 'archived' GROUP BY owner_id""",
+        ),
+        (
+            "submission_count",
+            f"SELECT owner_id, COUNT(*) AS count FROM submissions WHERE owner_id IN ({placeholders}) GROUP BY owner_id",
+        ),
+        (
+            "published_content_count",
+            f"""SELECT owner_id, COUNT(*) AS count FROM materials
+            WHERE owner_id IN ({placeholders}) AND visibility = 'public'
+              AND status = 'published' GROUP BY owner_id""",
+        ),
+        (
+            "translation_count",
+            f"""SELECT owner_id, COUNT(*) AS count FROM translation_records
+            WHERE owner_id IN ({placeholders}) AND archived = 0 GROUP BY owner_id""",
+        ),
+        (
+            "evaluation_count",
+            f"SELECT owner_id, COUNT(*) AS count FROM attempts WHERE owner_id IN ({placeholders}) GROUP BY owner_id",
+        ),
+    )
+    for field, query in aggregates:
+        for item in rows(connection, query, tuple(user_ids)):
+            counts[str(item["owner_id"])][field] = int(item["count"])
+    return counts
+
+
+def admin_user_metadata(
+    connection: sqlite3.Connection,
+    user: dict[str, Any],
+    counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    if counts is None:
+        counts = {
+            "private_material_count": connection.execute(
+                "SELECT COUNT(*) FROM materials WHERE owner_id = ? AND visibility = 'private' AND status != 'archived'",
+                (user["id"],),
+            ).fetchone()[0],
+            "submission_count": connection.execute(
+                "SELECT COUNT(*) FROM submissions WHERE owner_id = ?",
+                (user["id"],),
+            ).fetchone()[0],
+            "published_content_count": connection.execute(
+                "SELECT COUNT(*) FROM materials WHERE owner_id = ? AND visibility = 'public' AND status = 'published'",
+                (user["id"],),
+            ).fetchone()[0],
+            "translation_count": connection.execute(
+                "SELECT COUNT(*) FROM translation_records WHERE owner_id = ? AND archived = 0",
+                (user["id"],),
+            ).fetchone()[0],
+            "evaluation_count": connection.execute(
+                "SELECT COUNT(*) FROM attempts WHERE owner_id = ?",
+                (user["id"],),
+            ).fetchone()[0],
+        }
     return {
         **public_user(user),
         "updated_at": user.get("updated_at"),
-        "private_material_count": connection.execute(
-            "SELECT COUNT(*) FROM materials WHERE owner_id = ? AND visibility = 'private' AND status != 'archived'",
-            (user["id"],),
-        ).fetchone()[0],
-        "submission_count": connection.execute(
-            "SELECT COUNT(*) FROM submissions WHERE owner_id = ?",
-            (user["id"],),
-        ).fetchone()[0],
-        "published_content_count": connection.execute(
-            "SELECT COUNT(*) FROM materials WHERE owner_id = ? AND visibility = 'public' AND status = 'published'",
-            (user["id"],),
-        ).fetchone()[0],
-        "translation_count": connection.execute(
-            "SELECT COUNT(*) FROM translation_records WHERE owner_id = ? AND archived = 0",
-            (user["id"],),
-        ).fetchone()[0],
-        "evaluation_count": connection.execute(
-            "SELECT COUNT(*) FROM attempts WHERE owner_id = ?",
-            (user["id"],),
-        ).fetchone()[0],
+        "private_material_count": int(counts["private_material_count"]),
+        "submission_count": int(counts["submission_count"]),
+        "published_content_count": int(counts["published_content_count"]),
+        "translation_count": int(counts["translation_count"]),
+        "evaluation_count": int(counts["evaluation_count"]),
     }
 
 
 @app.get("/api/v1/admin/users")
 def list_admin_users(query: str = "", role: str = "", status: str = "") -> dict[str, Any]:
     require_permission("users.read_metadata")
-    connection = connect()
-    users = rows(connection, "SELECT * FROM users ORDER BY created_at DESC")
-    normalized = query.strip().lower()
-    filtered = [
-        user
-        for user in users
-        if (not normalized or normalized in str(user.get("email") or "").lower() or normalized in str(user.get("username") or "").lower() or normalized in str(user.get("display_name") or "").lower())
-        and (not role or user.get("role") == role)
-        and (not status or user.get("status") == status)
-    ]
-    result = [admin_user_metadata(connection, user) for user in filtered]
-    connection.close()
-    return {"items": result, "total": len(result)}
+    with request_performance_stage("users_query_ms"):
+        connection = connect()
+        try:
+            users = rows(connection, """
+                SELECT id, display_name, role, created_at, email, is_active,
+                       username, avatar_key, status, email_verified,
+                       last_login_at, updated_at
+                FROM users ORDER BY created_at DESC""")
+            normalized = query.strip().lower()
+            filtered = [
+                user
+                for user in users
+                if (not normalized or normalized in str(user.get("email") or "").lower() or normalized in str(user.get("username") or "").lower() or normalized in str(user.get("display_name") or "").lower())
+                and (not role or user.get("role") == role)
+                and (not status or user.get("status") == status)
+            ]
+            counts_by_user = admin_user_metadata_counts(
+                connection, [str(user["id"]) for user in filtered]
+            )
+            result = [
+                admin_user_metadata(
+                    connection, user, counts_by_user[str(user["id"])]
+                )
+                for user in filtered
+            ]
+        finally:
+            connection.close()
+    payload = {"items": result, "total": len(result)}
+    mark_response_payload_ready()
+    return payload
 
 
 @app.get("/api/v1/admin/users/{user_id}")
@@ -5657,15 +6880,20 @@ def decide_submission(submission_id: str, payload: SubmissionDecisionInput, requ
 @app.get("/api/v1/admin/dashboard")
 def admin_dashboard() -> dict[str, Any]:
     require_permission("users.read_metadata")
-    connection = connect()
-    users = {item["role"]: item["count"] for item in rows(connection, "SELECT role, COUNT(*) AS count FROM users GROUP BY role")}
-    submissions = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM submissions GROUP BY status")}
-    jobs = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM processing_tasks GROUP BY status")}
-    public_content = connection.execute(
-        "SELECT COUNT(*) FROM public_content_records WHERE status = 'published'"
-    ).fetchone()[0]
-    connection.close()
-    return {"users": users, "submissions": submissions, "jobs": jobs, "public_content": public_content}
+    with request_performance_stage("stats_query_ms"):
+        connection = connect()
+        try:
+            users = {item["role"]: item["count"] for item in rows(connection, "SELECT role, COUNT(*) AS count FROM users GROUP BY role")}
+            submissions = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM submissions GROUP BY status")}
+            jobs = {item["status"]: item["count"] for item in rows(connection, "SELECT status, COUNT(*) AS count FROM processing_tasks GROUP BY status")}
+            public_content = connection.execute(
+                "SELECT COUNT(*) FROM public_content_records WHERE status = 'published'"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+    payload = {"users": users, "submissions": submissions, "jobs": jobs, "public_content": public_content}
+    mark_response_payload_ready()
+    return payload
 
 
 def admin_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
@@ -6306,12 +7534,16 @@ def validate_translation_links(connection: sqlite3.Connection, payload: Translat
 
 @app.get("/api/translations")
 def list_translations() -> list[dict[str, Any]]:
-    connection = connect()
-    result = [translation_payload(connection, item) for item in rows(connection, """
-        SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0
-          AND COALESCE(is_public_snapshot, 0) = 0
-        ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,))]
-    connection.close()
+    with request_performance_stage("query_ms"):
+        connection = connect()
+        try:
+            result = translation_payloads(connection, rows(connection, """
+                SELECT * FROM translation_records WHERE owner_id = ? AND archived = 0
+                  AND COALESCE(is_public_snapshot, 0) = 0
+                ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,)))
+        finally:
+            connection.close()
+    mark_response_payload_ready()
     return result
 
 
@@ -6544,6 +7776,7 @@ def create_confirmed_text_import(payload: TextImportConfirmInput) -> dict[str, A
 
 @app.post("/api/materials/upload")
 async def upload_material(
+    request: Request,
     file: UploadFile = File(...),
     title: str = Form(...),
     topic: str = Form("未分类"),
@@ -6555,38 +7788,143 @@ async def upload_material(
     catti_type: str = Form("日译中"),
 ) -> dict[str, Any]:
     filename = file.filename or "material.txt"
-    content = await file.read(MAX_IMPORT_BYTES + 1)
-    if len(content) > MAX_IMPORT_BYTES:
-        raise HTTPException(status_code=413, detail="单个文件不能超过 20 MB")
-    text, extraction_method = extract_document(filename, content)
-    if not text:
-        raise HTTPException(status_code=422, detail="没有从文件中提取到可用文本；扫描型 PDF 请等待 OCR 功能")
-    payload = MaterialInput(
-        title=title,
-        text=text,
-        source_id=source_id or None,
-        source_url=source_url or None,
-        topic=topic,
-        language_pair=language_pair,
-        catti_type=catti_type,
-        reference_text=reference_text or None,
-        reference_label=reference_label,
-    )
-    material = persist_material(payload, extraction_method, filename, content, file.content_type, "uploaded_file")
-    if Path(filename).suffix.lower() == ".pdf":
-        # Keep the extracted text as the initial reversible import, but prepare
-        # a coordinate-based candidate draft immediately for the calibration UI.
-        try:
-            reprocess_material(material["id"])
-            connection = connect()
-            material = material_payload(connection, row(connection, "SELECT * FROM materials WHERE id = ?", (material["id"],)) or {})
-            connection.close()
-        except HTTPException:
-            # A broken/scanned PDF may still be edited manually; OCR failure is
-            # returned to the current import flow rather than creating a hidden
-            # task-center entry or blocking the initial upload.
-            pass
-    return material
+    is_pdf = Path(filename).suffix.lower() == ".pdf"
+    request_id = getattr(request.state, "request_id", None)
+    performance = new_pdf_performance(request_id) if is_pdf else None
+    pipeline_started_at = time.perf_counter()
+    try:
+        upload_started_at = time.perf_counter()
+        content = await file.read(MAX_IMPORT_BYTES + 1)
+        if performance is not None:
+            performance["upload_read_ms"] = pdf_elapsed_ms(upload_started_at)
+            performance["file_size"] = len(content)
+        if len(content) > MAX_IMPORT_BYTES:
+            raise HTTPException(status_code=413, detail="单个文件不能超过 20 MB")
+
+        extraction_metadata: dict[str, Any] = {}
+        text_started_at = time.perf_counter()
+        text, extraction_method = extract_document(
+            filename,
+            content,
+            extraction_metadata if is_pdf else None,
+        )
+        if performance is not None:
+            performance["text_extract_ms"] = pdf_elapsed_ms(text_started_at)
+            performance["pdf_pages"] = extraction_metadata.get("pdf_pages")
+        pending_scan_pdf = is_pdf and not text
+        if not text and not is_pdf:
+            raise HTTPException(status_code=422, detail="没有从文件中提取到可用文本")
+        if pending_scan_pdf:
+            # Keep MaterialInput's public min_length validation unchanged.  A
+            # legal scan-only PDF needs one internal empty revision so its
+            # original asset can enter the existing PDF task queue; it is never
+            # treated as a successful extracted material.
+            payload = MaterialInput.model_construct(
+                title=title,
+                text="",
+                source_id=source_id or None,
+                source_url=source_url or None,
+                topic=topic,
+                difficulty="二级",
+                catti_type=catti_type,
+                language_pair=language_pair,
+                reference_text=reference_text or None,
+                reference_label=reference_label,
+                reference_source_url=source_url if reference_text else None,
+            )
+        else:
+            payload = MaterialInput(
+                title=title,
+                text=text,
+                source_id=source_id or None,
+                source_url=source_url or None,
+                topic=topic,
+                language_pair=language_pair,
+                catti_type=catti_type,
+                reference_text=reference_text or None,
+                reference_label=reference_label,
+                reference_source_url=source_url if reference_text else None,
+            )
+        material = persist_material(
+            payload,
+            extraction_method,
+            filename,
+            content,
+            file.content_type,
+            "uploaded_file",
+            performance=performance,
+            material_status="processing" if pending_scan_pdf else "draft",
+        )
+        if is_pdf and performance is not None:
+            # The upload path uses the existing durable queue whenever the
+            # deployment has a worker/embedded worker.  Local inline mode keeps
+            # the old response shape but runs the synchronous compatibility
+            # path in a worker thread, never on the event loop.
+            try:
+                if uses_background_task_queue():
+                    queue_result = await asyncio.to_thread(
+                        _enqueue_pdf_reprocess,
+                        material["id"],
+                        performance=performance,
+                    )
+                    performance["total_ms"] = pdf_total_ms(performance, pipeline_started_at)
+                    log_pdf_performance(
+                        performance,
+                        event="upload_queued",
+                        queued=bool(queue_result.get("queued")),
+                    )
+                else:
+                    performance_token = CURRENT_PDF_PERFORMANCE.set(performance)
+                    try:
+                        await asyncio.to_thread(reprocess_material, material["id"])
+                    finally:
+                        CURRENT_PDF_PERFORMANCE.reset(performance_token)
+                    connection = connect()
+                    try:
+                        material = material_payload(
+                            connection,
+                            row(
+                                connection,
+                                "SELECT * FROM materials WHERE id = ?",
+                                (material["id"],),
+                            )
+                            or {},
+                        )
+                    finally:
+                        connection.close()
+            except HTTPException as error:
+                performance["total_ms"] = pdf_total_ms(performance, pipeline_started_at)
+                log_pdf_performance(
+                    performance,
+                    event="upload_reprocess_error",
+                    error_type=type(error).__name__,
+                    queued=False,
+                )
+                if pending_scan_pdf:
+                    mark_material_processing_failed(
+                        material["id"],
+                        str(CURRENT_OWNER_ID.get() or ""),
+                    )
+                    raise
+                # A failed reprocess of a native-text PDF does not discard the
+                # initial reversible material import; the user can still edit
+                # it manually.
+        return material
+    except Exception as error:
+        if performance is not None:
+            performance["total_ms"] = pdf_total_ms(performance, pipeline_started_at)
+            log_pdf_performance(
+                performance,
+                event="upload_error",
+                error_type=type(error).__name__,
+                queued=False,
+            )
+        if is_pdf and "pending_scan_pdf" in locals() and pending_scan_pdf and "material" in locals():
+            mark_material_processing_failed(
+                material["id"],
+                str(CURRENT_OWNER_ID.get() or ""),
+            )
+        raise
 
 
 def remote_request_headers(url: str) -> dict[str, str]:
@@ -6814,37 +8152,173 @@ async def import_url(payload: UrlImportInput) -> dict[str, Any]:
     )
 
 
-def run_local_ocr(pdf_path: Path) -> tuple[list[dict[str, Any]], str]:
-    """Fallback for scanned/low-quality PDFs. Models download once on first use."""
+def run_local_ocr(
+    pdf_path: Path,
+    performance: dict[str, Any] | None = None,
+    candidate_pages: list[int] | set[int] | tuple[int, ...] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """OCR selected PDF pages with process-local lazy engine reuse.
+
+    ``candidate_pages=None`` retains the historical direct-call behaviour and
+    means all pages.  Production reprocessing always passes the page-level
+    candidates calculated by ``classify_pdf_pages``.
+    """
+
+    metrics = performance if performance is not None else {}
+    metrics.setdefault("ocr_init_ms", 0.0)
+    metrics.setdefault("ocr_inference_ms", 0.0)
+    metrics.setdefault("ocr_candidate_pages", 0)
+    metrics.setdefault("ocr_attempted_pages", 0)
+    metrics.setdefault("ocr_success_pages", 0)
+    metrics.setdefault("ocr_nonempty_pages", 0)
+    metrics.setdefault("ocr_failed_pages", 0)
+    metrics.setdefault("ocr_pages", 0)
+    failed_page_numbers: list[int] = []
+    success_page_numbers: list[int] = []
+    nonempty_page_numbers: list[int] = []
+    metrics["_ocr_failed_page_numbers"] = failed_page_numbers
+    metrics["_ocr_success_page_numbers"] = success_page_numbers
+    metrics["_ocr_nonempty_page_numbers"] = nonempty_page_numbers
+
+    try:
+        page_count = pdf_page_count(pdf_path)
+        target_pages = (
+            list(range(1, page_count + 1))
+            if candidate_pages is None
+            else sorted({int(page) for page in candidate_pages if 1 <= int(page) <= page_count})
+        )
+        metrics["ocr_candidate_pages"] = len(target_pages)
+        if not target_pages:
+            metrics["ocr_used"] = False
+            return [], "paddleocr_not_needed"
+    except Exception as error:
+        metrics["ocr_used"] = True
+        metrics["ocr_failed_pages"] = len(failed_page_numbers)
+        return [], f"OCR 不可用：{str(error)[:300]}"
+
+    inference_started_at = time.perf_counter()
     try:
         import numpy as np
         from paddleocr import PaddleOCR
 
-        engine = PaddleOCR(lang="japan")
-        document = fitz.open(pdf_path)
-        blocks: list[dict[str, Any]] = []
-        for page_number, page in enumerate(document, 1):
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-            image = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width, pixmap.n)
-            output = list(engine.predict(image))
-            for result in output:
-                payload = result.json if hasattr(result, "json") else result
-                if callable(payload):
-                    payload = payload()
-                if isinstance(payload, str):
-                    payload = json.loads(payload)
-                for index, text in enumerate(payload.get("rec_texts", []) if isinstance(payload, dict) else []):
-                    if str(text).strip():
-                        blocks.append({"page_number": page_number, "sort_order": index, "x0": None, "y0": None, "x1": None, "y1": None, "page_height": 1, "text": str(text).strip(), "role": "body", "included": True, "confidence": 0.7})
+        global OCR_ENGINE
+        init_started_at = time.perf_counter()
+        with OCR_ENGINE_INIT_LOCK:
+            if OCR_ENGINE is None:
+                try:
+                    try:
+                        # Paddle 3.3.x CPU + oneDNN can fail in the PIR runtime
+                        # while converting model attributes.  Disabling only
+                        # oneDNN is the smallest safe workaround; the model,
+                        # language and output format remain unchanged.
+                        OCR_ENGINE = PaddleOCR(lang="japan", enable_mkldnn=False)
+                    except TypeError as error:
+                        # Keep compatibility with older test doubles/versions
+                        # that predate this constructor option.  Do not hide a
+                        # different constructor error.
+                        if "enable_mkldnn" not in str(error):
+                            raise
+                        OCR_ENGINE = PaddleOCR(lang="japan")
+                finally:
+                    metrics["ocr_init_ms"] = pdf_elapsed_ms(init_started_at)
+            engine = OCR_ENGINE
+
+        with OCR_INFERENCE_LOCK:
+            document = fitz.open(pdf_path)
+            try:
+                blocks: list[dict[str, Any]] = []
+                for page_number in target_pages:
+                    metrics["ocr_attempted_pages"] = int(metrics.get("ocr_attempted_pages") or 0) + 1
+                    try:
+                        page = document[page_number - 1]
+                        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                        image = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+                            pixmap.height, pixmap.width, pixmap.n
+                        )
+                        output = list(engine.predict(image))
+                        page_blocks: list[dict[str, Any]] = []
+                        for result in output:
+                            payload = result.json if hasattr(result, "json") else result
+                            if callable(payload):
+                                payload = payload()
+                            if isinstance(payload, str):
+                                payload = json.loads(payload)
+                            if (
+                                isinstance(payload, dict)
+                                and isinstance(payload.get("res"), dict)
+                            ):
+                                # PaddleOCR 3.x wraps the page result under
+                                # ``res``; older releases returned the fields
+                                # at the top level.  Support both shapes.
+                                payload = payload["res"]
+                            for index, text in enumerate(
+                                payload.get("rec_texts", [])
+                                if isinstance(payload, dict)
+                                else []
+                            ):
+                                cleaned = str(text).strip()
+                                if cleaned:
+                                    page_blocks.append(
+                                        {
+                                            "page_number": page_number,
+                                            "sort_order": index,
+                                            "x0": None,
+                                            "y0": None,
+                                            "x1": None,
+                                            "y1": None,
+                                            "page_height": 1,
+                                            "text": cleaned,
+                                            "role": "body",
+                                            "included": True,
+                                            "confidence": 0.7,
+                                            "_page_numbers": [page_number],
+                                        }
+                                    )
+                        success_page_numbers.append(page_number)
+                        metrics["ocr_success_pages"] = int(metrics.get("ocr_success_pages") or 0) + 1
+                        if page_blocks:
+                            nonempty_page_numbers.append(page_number)
+                            metrics["ocr_nonempty_pages"] = int(metrics.get("ocr_nonempty_pages") or 0) + 1
+                            blocks.extend(page_blocks)
+                    except Exception:
+                        failed_page_numbers.append(page_number)
+                        metrics["ocr_failed_pages"] = int(metrics.get("ocr_failed_pages") or 0) + 1
+            finally:
+                document.close()
+        metrics["ocr_pages"] = int(metrics.get("ocr_attempted_pages") or 0)
+        metrics["ocr_inference_ms"] = pdf_elapsed_ms(inference_started_at)
+        metrics["ocr_used"] = True
         if not blocks:
             raise ValueError("OCR 未返回文本")
         return blocks, "paddleocr"
     except Exception as error:
+        if metrics.get("ocr_inference_ms") == 0.0:
+            metrics["ocr_inference_ms"] = pdf_elapsed_ms(inference_started_at)
+        if not success_page_numbers and not failed_page_numbers:
+            # Engine initialisation or an import failure means no page reached
+            # ``predict``.  Report every candidate as failed for user-facing
+            # task status while keeping attempted_pages semantically precise.
+            failed_page_numbers.extend(target_pages)
+            metrics["ocr_failed_pages"] = len(failed_page_numbers)
+        metrics["ocr_pages"] = int(metrics.get("ocr_attempted_pages") or 0)
+        metrics["ocr_used"] = True
         return [], f"OCR 不可用：{str(error)[:300]}"
 
 
 def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
     """Create a reviewable extraction draft from a frozen material asset."""
+    performance = payload.get("performance") or CURRENT_PDF_PERFORMANCE.get()
+    if not isinstance(performance, dict):
+        performance = new_pdf_performance(
+            str(payload.get("request_id") or CURRENT_PROCESSING_TASK_ID.get() or "unknown"),
+            int(payload.get("file_size") or 0),
+        )
+    performance.setdefault(
+        "request_id",
+        str(payload.get("request_id") or CURRENT_PROCESSING_TASK_ID.get() or "unknown"),
+    )
+    performance.setdefault("file_size", int(payload.get("file_size") or 0))
+    processing_started_at = time.perf_counter()
     material_id = str(payload.get("material_id") or "")
     asset_id = str(payload.get("asset_id") or "")
     owner_id = str(payload.get("owner_id") or CURRENT_OWNER_ID.get() or "")
@@ -6866,6 +8340,15 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
     if Path(asset.get("original_name") or asset["stored_path"]).suffix.lower() != ".pdf":
         connection.close()
         raise ValueError("当前仅支持对已上传的 PDF 重新进行版面识别")
+    initial_revision = row(
+        connection,
+        "SELECT text FROM material_revisions WHERE id = ? AND material_id = ?",
+        (material.get("current_revision_id"), material_id),
+    )
+    pending_scan_material = (
+        material.get("status") in {"processing", "failed"}
+        and not str((initial_revision or {}).get("text") or "").strip()
+    )
     try:
         existing_draft = row(
             connection,
@@ -6876,7 +8359,7 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
             (material_id, asset_id, owner_id),
         )
         if existing_draft:
-            return {
+            result = {
                 "draft": existing_draft,
                 "blocks": rows(
                     connection,
@@ -6886,20 +8369,159 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
                 "reused": True,
             }
+            performance["total_ms"] = pdf_total_ms(performance, processing_started_at)
+            log_pdf_performance(performance, event="reprocess_reused", queued=False)
+            return result
         draft_id = processing_identifier("draft")
         assert_processing_lease()
+        new_revision_id: str | None = None
         with material_asset_local_path(asset) as asset_path:
+            if not performance.get("pdf_pages") and asset_path.exists():
+                performance["pdf_pages"] = pdf_page_count(asset_path)
+            if not performance.get("file_size") and asset_path.exists():
+                performance["file_size"] = asset_path.stat().st_size
+            layout_started_at = time.perf_counter()
             blocks, quality, mode = classify_blocks(asset_path)
+            performance["layout_analysis_ms"] = pdf_elapsed_ms(layout_started_at)
+            analysis = getattr(blocks, "analysis", {})
+            candidate_pages = sorted(
+                {
+                    int(page)
+                    for page in analysis.get("ocr_candidate_pages", [])
+                    if int(page) > 0
+                }
+            )
+            performance["ocr_candidate_pages"] = len(candidate_pages)
+            performance["ocr_used"] = bool(candidate_pages)
+            performance.setdefault("ocr_attempted_pages", 0)
+            performance.setdefault("ocr_success_pages", 0)
+            performance.setdefault("ocr_nonempty_pages", 0)
+            performance.setdefault("ocr_failed_pages", 0)
+            performance["ocr_pages"] = 0
             note = "已按 PDF 坐标识别正文、标题和候选页眉页脚；请在校准台确认后保存为新版本。"
-            if quality < 0.55:
-                ocr_blocks, ocr_mode = run_local_ocr(asset_path)
-                if ocr_blocks:
-                    blocks, mode, quality = ocr_blocks, ocr_mode, 0.62
-                    note = "原生文本质量不足，已使用本地 OCR；请逐段核对后保存。"
-                else:
-                    note = f"原生文本质量偏低；{ocr_mode}。仍可在校准台手动修正。"
+
+            if candidate_pages:
+                ocr_blocks, ocr_mode = run_local_ocr(
+                    asset_path,
+                    performance,
+                    candidate_pages=candidate_pages,
+                )
+                nonempty_pages = {
+                    int(page)
+                    for page in performance.get("_ocr_nonempty_page_numbers", [])
+                }
+                candidate_set = set(candidate_pages)
+                page_blocks = analysis.get("page_blocks", {})
+                native_body_pages = {
+                    int(page_number)
+                    for page_number, page_items in page_blocks.items()
+                    if any(
+                        item.get("included")
+                        and item.get("role") in {"body", "title"}
+                        and str(item.get("text") or "").strip()
+                        for item in page_items
+                    )
+                }
+                missing_pages = sorted(
+                    candidate_set - nonempty_pages - native_body_pages
+                )
+                if missing_pages:
+                    raise ValueError(
+                        "PDF OCR 未能为候选页面生成可用正文，失败页数："
+                        f"{len(missing_pages)}"
+                    )
+
+                # Candidate pages are replaced only when OCR produced text.
+                # If OCR failed on a page that already had some native body
+                # text, retain that native page rather than creating a hole.
+                native_blocks = []
+                for block in blocks:
+                    page_numbers = {
+                        int(page)
+                        for page in block.get("_page_numbers", [block.get("page_number")])
+                        if page is not None
+                    }
+                    block_pages = page_numbers or {int(block["page_number"])}
+                    if block_pages & candidate_set:
+                        if block_pages & (candidate_set - nonempty_pages):
+                            native_blocks.append(block)
+                        continue
+                    native_blocks.append(block)
+                blocks = sorted(
+                    native_blocks + ocr_blocks,
+                    key=lambda item: (
+                        int(item.get("page_number") or 0),
+                        float(item.get("y0") or 0),
+                        float(item.get("x0") or 0),
+                        int(item.get("sort_order") or 0),
+                    ),
+                )
+                mode = "paddleocr" if not native_blocks else "native_layout+paddleocr"
+                quality = round(max(float(quality), 0.62), 2)
+                note = (
+                    f"已对 {len(candidate_pages)} 个质量不足的页面使用本地 OCR；"
+                    "请逐段核对后保存为新版本。"
+                )
+
+            included_text = "\n\n".join(
+                str(block.get("text") or "").strip()
+                for block in blocks
+                if block.get("included") and block.get("role") in {"title", "body"}
+                and str(block.get("text") or "").strip()
+            )
+            if not included_text:
+                raise ValueError("PDF 未得到任何可用正文；OCR 失败或文档没有可读取文本")
+
+            current_revision = row(
+                connection,
+                "SELECT * FROM material_revisions WHERE id = ? AND material_id = ?",
+                (material.get("current_revision_id"), material_id),
+            )
+            pending_scan_material = pending_scan_material and not str(
+                (current_revision or {}).get("text") or ""
+            ).strip()
         assert_processing_lease()
+        database_started_at = time.perf_counter()
         begin_fenced_business_write(connection)
+        if pending_scan_material:
+            version_row = row(
+                connection,
+                "SELECT MAX(version) AS version FROM material_revisions WHERE material_id = ?",
+                (material_id,),
+            )
+            new_revision_id = identifier("revision")
+            next_version = int((version_row or {}).get("version") or 0) + 1
+            connection.execute(
+                """INSERT INTO material_revisions
+                (id, material_id, version, text, extraction_method, reason, created_at)
+                VALUES (?, ?, ?, ?, 'pdf_ocr', ?, ?)""",
+                (
+                    new_revision_id,
+                    material_id,
+                    next_version,
+                    included_text,
+                    "合法扫描 PDF 经 OCR 导入",
+                    now(),
+                ),
+            )
+            connection.execute(
+                """UPDATE materials SET current_revision_id = ?, content_hash = ?,
+                status = 'draft', updated_at = ? WHERE id = ? AND owner_id = ?""",
+                (
+                    new_revision_id,
+                    hashlib.sha256(included_text.encode()).hexdigest(),
+                    now(),
+                    material_id,
+                    owner_id,
+                ),
+            )
+            replace_segments(
+                connection,
+                material_id,
+                new_revision_id,
+                owner_id,
+                included_text,
+            )
         connection.execute(
             "INSERT INTO extraction_drafts VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, NULL)",
             (draft_id, material_id, asset_id, owner_id, mode, quality, note, now()),
@@ -6924,7 +8546,12 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
             )
         connection.commit()
-        return {
+        performance["database_write_ms"] = round(
+            float(performance.get("database_write_ms") or 0.0)
+            + pdf_elapsed_ms(database_started_at),
+            2,
+        )
+        result = {
             "draft": row(connection, "SELECT * FROM extraction_drafts WHERE id = ?", (draft_id,)),
             "blocks": rows(
                 connection,
@@ -6933,8 +8560,24 @@ def process_pdf_reprocess(payload: dict[str, Any]) -> dict[str, Any]:
             ),
             "reused": False,
         }
-    except Exception:
+        performance["total_ms"] = pdf_total_ms(performance, processing_started_at)
+        log_pdf_performance(
+            performance,
+            event="reprocess_complete",
+            queued=CURRENT_PROCESSING_TASK_ID.get() is not None,
+        )
+        return result
+    except Exception as error:
         connection.rollback()
+        if pending_scan_material and not isinstance(error, ProcessingLeaseLost):
+            mark_material_processing_failed(material_id, owner_id, str(error))
+        performance["total_ms"] = pdf_total_ms(performance, processing_started_at)
+        log_pdf_performance(
+            performance,
+            event="reprocess_error",
+            error_type=type(error).__name__,
+            queued=CURRENT_PROCESSING_TASK_ID.get() is not None,
+        )
         raise
     finally:
         connection.close()
@@ -6990,8 +8633,11 @@ def reprocess_material(
     return {"queued": False, "mode": "interactive", **response}
 
 
-@app.post("/api/materials/{material_id}/reprocess/queue")
-def enqueue_pdf_reprocess(material_id: str) -> dict[str, Any]:
+def _enqueue_pdf_reprocess(
+    material_id: str,
+    *,
+    performance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     connection = connect()
     material = row(connection, "SELECT * FROM materials WHERE id = ? AND owner_id = ?", (material_id, OWNER_ID))
     asset = row(connection, "SELECT * FROM material_assets WHERE material_id = ? AND kind = 'uploaded_file' ORDER BY created_at DESC LIMIT 1", (material_id,))
@@ -7005,6 +8651,8 @@ def enqueue_pdf_reprocess(material_id: str) -> dict[str, Any]:
     task_id = identifier("task")
     created = now()
     task_payload = {"material_id": material_id, "asset_id": asset["id"], "owner_id": owner_id}
+    if performance is not None:
+        task_payload["performance"] = performance
     connection.execute(
         """INSERT INTO processing_tasks
         (id, owner_id, kind, status, payload_json, result_json, error,
@@ -7053,6 +8701,11 @@ def enqueue_pdf_reprocess(material_id: str) -> dict[str, Any]:
     finally:
         if connection is not None:
             connection.close()
+
+
+@app.post("/api/materials/{material_id}/reprocess/queue")
+def enqueue_pdf_reprocess(material_id: str) -> dict[str, Any]:
+    return _enqueue_pdf_reprocess(material_id)
 
 
 @app.get("/api/materials/{material_id}/extraction-drafts/{draft_id}")

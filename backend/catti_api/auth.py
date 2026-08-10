@@ -1,10 +1,36 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
+from time import perf_counter
 from typing import Any, Callable
 
 import httpx
 import jwt
 from jwt import PyJWKClient
+
+
+AuthTimingObserver = Callable[[str, float], None]
+ExternalRequestObserver = Callable[[str], None]
+_JWKS_REQUEST_OBSERVER: ContextVar[ExternalRequestObserver | None] = ContextVar(
+    "jwks_request_observer", default=None
+)
+
+
+class _ObservedPyJWKClient(PyJWKClient):
+    """Report real JWKS cache misses without binding telemetry to a provider."""
+
+    def fetch_data(self) -> Any:
+        observer = _JWKS_REQUEST_OBSERVER.get()
+        if observer is not None:
+            observer("supabase_jwks")
+        return super().fetch_data()
+
+
+def _record_timing(
+    observer: AuthTimingObserver | None, name: str, started_at: float
+) -> None:
+    if observer is not None:
+        observer(name, round((perf_counter() - started_at) * 1000, 3))
 
 
 def _email_is_confirmed(claims: dict[str, Any]) -> bool:
@@ -41,13 +67,24 @@ class SupabaseJWTAuthProvider:
         self.supabase_anon_key = supabase_anon_key
         self.key_resolver = key_resolver
         self.user_info_resolver = user_info_resolver
-        self.jwks_client = PyJWKClient(f"{self.issuer}/.well-known/jwks.json")
+        self.jwks_client = _ObservedPyJWKClient(
+            f"{self.issuer}/.well-known/jwks.json"
+        )
 
-    def current_user(self, token: str) -> dict[str, Any] | None:
+    def current_user(
+        self,
+        token: str,
+        *,
+        timing_observer: AuthTimingObserver | None = None,
+        external_request_observer: ExternalRequestObserver | None = None,
+    ) -> dict[str, Any] | None:
         if self.user_info_resolver:
             return self.user_info_resolver(token)
         if not self.supabase_anon_key:
             return None
+        if external_request_observer is not None:
+            external_request_observer("supabase_user")
+        started_at = perf_counter()
         try:
             response = httpx.get(
                 f"{self.issuer}/user",
@@ -61,18 +98,35 @@ class SupabaseJWTAuthProvider:
             payload = response.json()
         except (httpx.HTTPError, ValueError):
             return None
+        finally:
+            _record_timing(timing_observer, "supabase_user_ms", started_at)
         return payload if isinstance(payload, dict) else None
 
-    def authenticate(self, credential: str) -> dict[str, Any] | None:
+    def authenticate(
+        self,
+        credential: str,
+        *,
+        timing_observer: AuthTimingObserver | None = None,
+        external_request_observer: ExternalRequestObserver | None = None,
+    ) -> dict[str, Any] | None:
         token = credential.removeprefix("Bearer ").strip()
         if not token:
             return None
+        observer_token = _JWKS_REQUEST_OBSERVER.set(external_request_observer)
+        jwks_started_at = perf_counter()
         try:
             key = (
                 self.key_resolver(token)
                 if self.key_resolver
                 else self.jwks_client.get_signing_key_from_jwt(token).key
             )
+        except jwt.PyJWTError:
+            return None
+        finally:
+            _record_timing(timing_observer, "jwks_ms", jwks_started_at)
+            _JWKS_REQUEST_OBSERVER.reset(observer_token)
+        verify_started_at = perf_counter()
+        try:
             claims = jwt.decode(
                 token,
                 key,
@@ -83,10 +137,16 @@ class SupabaseJWTAuthProvider:
             )
         except jwt.PyJWTError:
             return None
+        finally:
+            _record_timing(timing_observer, "jwt_verify_ms", verify_started_at)
         email = claims.get("email")
         email_verified = _email_is_confirmed(claims)
         if not email_verified:
-            current_user = self.current_user(token)
+            current_user = self.current_user(
+                token,
+                timing_observer=timing_observer,
+                external_request_observer=external_request_observer,
+            )
             if current_user and str(current_user.get("id") or "") == claims["sub"]:
                 email_verified = _email_is_confirmed(current_user)
                 if isinstance(current_user.get("email"), str):

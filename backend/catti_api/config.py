@@ -4,6 +4,14 @@ from dataclasses import dataclass
 import os
 
 
+def positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)).strip())
+    except (TypeError, ValueError):
+        value = default
+    return max(1, value)
+
+
 @dataclass(frozen=True)
 class Settings:
     auth_mode: str
@@ -18,6 +26,7 @@ class Settings:
     cookie_secure: bool
     allowed_origins: tuple[str, ...]
     secret_master_key: str | None
+    pdf_max_pages: int = 100
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -42,6 +51,7 @@ class Settings:
                 item.strip() for item in origins.split(",") if item.strip()
             ),
             secret_master_key=os.getenv("CATTI_SECRET_MASTER_KEY") or None,
+            pdf_max_pages=positive_int_env("PDF_MAX_PAGES", 100),
         )
 
 
