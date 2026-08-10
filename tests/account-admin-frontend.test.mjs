@@ -357,17 +357,43 @@ test("submission review expands only the returned frozen snapshot", async () => 
 });
 
 test("eligible accounts can track and withdraw their own submissions", async () => {
-  const accountAdmin = await readFile(
-    new URL("../app/account-admin.tsx", import.meta.url),
-    "utf8",
-  );
+  const [accountAdmin, css] = await Promise.all([
+    readFile(new URL("../app/account-admin.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
 
   assert.match(accountAdmin, /canSubmitPublicContent\(user\.role\)/);
-  assert.match(accountAdmin, /request<\{ items: MySubmission\[\] \}>\("\/api\/v1\/submissions\/mine"\)/);
+  assert.match(accountAdmin, /const SUBMISSIONS_PER_PAGE = 8/);
+  assert.match(
+    accountAdmin,
+    /\/api\/v1\/submissions\/mine\?page=\$\{submissionPage\}&page_size=\$\{SUBMISSIONS_PER_PAGE\}/,
+  );
+  assert.match(accountAdmin, /total_pages/);
+  assert.match(accountAdmin, /account-submission-pagination/);
   assert.match(accountAdmin, /`\/api\/v1\/submissions\/\$\{submission\.id\}\/withdraw`/);
   assert.match(accountAdmin, /<ReasonDialog/);
   assert.match(accountAdmin, /投稿进度/);
   assert.match(accountAdmin, /item\.status === "pending"/);
+  assert.match(css, /\.account-submission-pagination\s*\{/);
+});
+
+test("avatar selection crops and compresses common-size images before upload", async () => {
+  const [accountAdmin, css] = await Promise.all([
+    readFile(new URL("../app/account-admin.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(accountAdmin, /const AVATAR_MAX_SOURCE_BYTES = 10 \* 1024 \* 1024/);
+  assert.match(accountAdmin, /const AVATAR_TARGET_UPLOAD_BYTES = 850 \* 1024/);
+  assert.match(accountAdmin, /function AvatarCropDialog/);
+  assert.match(accountAdmin, /createCroppedAvatarFile/);
+  assert.match(accountAdmin, /canvas\.toBlob/);
+  assert.match(accountAdmin, /"image\/webp"/);
+  assert.match(accountAdmin, /裁切并确认头像/);
+  assert.match(accountAdmin, /重新选择照片/);
+  assert.match(accountAdmin, /onConfirm=\{uploadAvatar\}/);
+  assert.match(css, /\.avatar-crop-dialog\s*\{/);
+  assert.match(css, /\.avatar-crop-preview\s*\{/);
 });
 
 test("owned resource surfaces submit the three public content types through the confirmation composer", async () => {

@@ -626,6 +626,30 @@ def test_contributor_can_list_and_withdraw_own_pending_submission(tmp_path, monk
     )
 
 
+def test_my_submissions_are_paginated_for_account_progress(tmp_path, monkeypatch):
+    app_module = configure_app(tmp_path, monkeypatch)
+    owner, _ = register(app_module, "owner@example.test", "Owner")
+    refresh_csrf(owner)
+    submitted_ids = []
+    for index in range(5):
+        material = create_material(owner, f"分页投稿 {index}")
+        submitted = owner.post(
+            "/api/v1/submissions",
+            json={"resource_type": "material", "resource_id": material["id"]},
+        )
+        assert submitted.status_code == 200, submitted.text
+        submitted_ids.append(submitted.json()["id"])
+
+    page_two = owner.get("/api/v1/submissions/mine?page=2&page_size=2")
+    assert page_two.status_code == 200, page_two.text
+    payload = page_two.json()
+    assert payload["total"] == 5
+    assert payload["page"] == 2
+    assert payload["page_size"] == 2
+    assert payload["total_pages"] == 3
+    assert [item["id"] for item in payload["items"]] == list(reversed(submitted_ids))[2:4]
+
+
 def test_admin_can_retry_failed_task_and_dashboard_counts_it(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     owner, _ = register(app_module, "owner@example.test", "Owner")
@@ -1133,6 +1157,25 @@ def test_avatar_storage_closes_when_upload_raises(tmp_path, monkeypatch):
             files={"file": ("avatar.png", b"not-a-real-image", "image/png")},
         )
     assert storage.closed is True
+
+
+def test_avatar_upload_uses_a_normal_ten_megabyte_limit(tmp_path, monkeypatch):
+    app_module = configure_app(tmp_path, monkeypatch)
+    owner, _ = register(app_module, "owner@example.test", "Owner")
+    assert app_module.AVATAR_MAX_UPLOAD_BYTES == 10 * 1024 * 1024
+    monkeypatch.setattr(app_module, "AVATAR_MAX_UPLOAD_BYTES", 32)
+
+    accepted = owner.post(
+        "/api/v1/me/avatar",
+        files={"file": ("avatar.webp", b"x" * 32, "image/webp")},
+    )
+    assert accepted.status_code == 200, accepted.text
+    rejected = owner.post(
+        "/api/v1/me/avatar",
+        files={"file": ("avatar.webp", b"x" * 33, "image/webp")},
+    )
+    assert rejected.status_code == 422
+    assert "10 MB" in rejected.json()["error"]["message"]
 
 
 def test_local_runtime_enforces_case_insensitive_unique_email(tmp_path, monkeypatch):

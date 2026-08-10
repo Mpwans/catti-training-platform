@@ -152,6 +152,7 @@ PASSWORDS = PasswordHasher()
 KEYRING_SERVICE = "CATTI-JA-ZH-Study"
 RATE_LIMITER = InMemoryRateLimiter()
 LOGGER = logging.getLogger(__name__)
+AVATAR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 def now() -> str:
@@ -2529,8 +2530,8 @@ async def upload_my_avatar(request: Request, file: UploadFile = File(...)) -> di
     if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
         raise HTTPException(status_code=422, detail="头像仅支持 PNG、JPEG 或 WebP")
     content = await file.read()
-    if not content or len(content) > 2 * 1024 * 1024:
-        raise HTTPException(status_code=422, detail="头像文件必须小于 2 MB")
+    if not content or len(content) > AVATAR_MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=422, detail="头像文件不得超过 10 MB")
     extension = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[file.content_type]
     key = f"avatars/{str(CURRENT_OWNER_ID.get() or '')}-{hashlib.sha256(content).hexdigest()[:16]}{extension}"
     with managed_storage_provider() as storage:
@@ -5499,23 +5500,40 @@ def create_submission(payload: SubmissionInput, request: Request) -> dict[str, A
 
 
 @app.get("/api/v1/submissions/mine")
-def list_my_submissions(status: str = "") -> dict[str, Any]:
+def list_my_submissions(
+    status: str = "", page: int = 1, page_size: int = 8
+) -> dict[str, Any]:
     require_permission("submissions.create")
+    page = max(1, page)
+    page_size = min(50, max(1, page_size))
     connection = connect()
+    where = """owner_id = ?
+        AND resource_type IN ('material', 'translation', 'reference')"""
+    parameters: list[Any] = [OWNER_ID]
+    if status:
+        where += " AND status = ?"
+        parameters.append(status)
+    total_row = row(
+        connection,
+        f"SELECT COUNT(*) AS total FROM submissions WHERE {where}",
+        tuple(parameters),
+    ) or {"total": 0}
+    total = int(total_row.get("total") or 0)
+    offset = (page - 1) * page_size
     items = rows(
         connection,
-        """SELECT * FROM submissions WHERE owner_id = ?
-        AND resource_type IN ('material', 'translation', 'reference')
-        ORDER BY created_at DESC""",
-        (OWNER_ID,),
+        f"""SELECT * FROM submissions WHERE {where}
+        ORDER BY created_at DESC LIMIT ? OFFSET ?""",
+        (*parameters, page_size, offset),
     )
     connection.close()
-    result = [
-        submission_payload(item)
-        for item in items
-        if not status or item["status"] == status
-    ]
-    return {"items": result, "total": len(result)}
+    return {
+        "items": [submission_payload(item) for item in items],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    }
 
 
 @app.post("/api/v1/submissions/{submission_id}/withdraw")

@@ -2,6 +2,7 @@
 
 import {
   FormEvent,
+  PointerEvent as ReactPointerEvent,
   ReactNode,
   useEffect,
   useMemo,
@@ -216,6 +217,14 @@ type MySubmission = {
   updated_at?: string | null;
 };
 
+type MySubmissionsPage = {
+  items: MySubmission[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+};
+
 const MY_SUBMISSION_RESOURCE_LABELS: Record<MySubmission["resource_type"], string> = {
   material: "材料",
   translation: "译文",
@@ -230,12 +239,287 @@ const MY_SUBMISSION_STATUS_LABELS: Record<MySubmission["status"], string> = {
   withdrawn: "已撤回",
 };
 
+const AVATAR_MAX_SOURCE_BYTES = 10 * 1024 * 1024;
+const AVATAR_TARGET_UPLOAD_BYTES = 850 * 1024;
+const AVATAR_CROP_VIEW_SIZE = 240;
+const AVATAR_OUTPUT_SIZE = 512;
+const SUBMISSIONS_PER_PAGE = 8;
+
+type AvatarCropDraft = {
+  image: HTMLImageElement;
+  objectUrl: string;
+  width: number;
+  height: number;
+  name: string;
+  size: number;
+};
+
+type AvatarCropPosition = {
+  x: number;
+  y: number;
+};
+
+function clampAvatarCropPosition(
+  position: AvatarCropPosition,
+  draft: AvatarCropDraft,
+  zoom: number,
+): AvatarCropPosition {
+  const baseScale = AVATAR_CROP_VIEW_SIZE / Math.min(draft.width, draft.height);
+  const scale = baseScale * zoom;
+  const maxX = Math.max(0, (draft.width * scale - AVATAR_CROP_VIEW_SIZE) / 2);
+  const maxY = Math.max(0, (draft.height * scale - AVATAR_CROP_VIEW_SIZE) / 2);
+  return {
+    x: Math.max(-maxX, Math.min(maxX, position.x)),
+    y: Math.max(-maxY, Math.min(maxY, position.y)),
+  };
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("头像图片处理失败，请换一张图片后重试。"));
+      },
+      "image/webp",
+      quality,
+    );
+  });
+}
+
+async function createCroppedAvatarFile(
+  draft: AvatarCropDraft,
+  zoom: number,
+  position: AvatarCropPosition,
+): Promise<File> {
+  const baseScale = AVATAR_CROP_VIEW_SIZE / Math.min(draft.width, draft.height);
+  const scale = baseScale * zoom;
+  const sourceSize = AVATAR_CROP_VIEW_SIZE / scale;
+  const sourceX = draft.width / 2 - sourceSize / 2 - position.x / scale;
+  const sourceY = draft.height / 2 - sourceSize / 2 - position.y / scale;
+  const options = [
+    { size: AVATAR_OUTPUT_SIZE, quality: 0.9 },
+    { size: AVATAR_OUTPUT_SIZE, quality: 0.8 },
+    { size: 420, quality: 0.82 },
+    { size: 360, quality: 0.82 },
+  ];
+
+  let finalBlob: Blob | null = null;
+  for (const option of options) {
+    const canvas = document.createElement("canvas");
+    canvas.width = option.size;
+    canvas.height = option.size;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("浏览器无法处理头像图片，请换一张图片后重试。");
+    context.drawImage(
+      draft.image,
+      sourceX,
+      sourceY,
+      sourceSize,
+      sourceSize,
+      0,
+      0,
+      option.size,
+      option.size,
+    );
+    const blob = await canvasToBlob(canvas, option.quality);
+    finalBlob = blob;
+    if (blob.size <= AVATAR_TARGET_UPLOAD_BYTES) break;
+  }
+
+  if (!finalBlob) throw new Error("头像图片处理失败，请换一张图片后重试。");
+  const mediaType = finalBlob.type === "image/png" ? "image/png" : "image/webp";
+  const extension = mediaType === "image/png" ? ".png" : ".webp";
+  return new File([finalBlob], `avatar-${Date.now()}${extension}`, {
+    type: mediaType,
+  });
+}
+
+function avatarFileSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function timestamp(value?: string | null) {
   if (!value) return "暂无记录";
   return new Intl.DateTimeFormat("zh-CN", {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(new Date(value));
+}
+
+type AvatarCropDialogProps = {
+  draft: AvatarCropDraft;
+  busy: boolean;
+  onClose: () => void;
+  onReselect: () => void;
+  onConfirm: (file: File) => Promise<boolean>;
+};
+
+function AvatarCropDialog({
+  draft,
+  busy,
+  onClose,
+  onReselect,
+  onConfirm,
+}: AvatarCropDialogProps) {
+  const [zoom, setZoom] = useState(1);
+  const [position, setPosition] = useState<AvatarCropPosition>({ x: 0, y: 0 });
+  const [processing, setProcessing] = useState(false);
+  const [cropError, setCropError] = useState("");
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    position: AvatarCropPosition;
+  } | null>(null);
+  const baseScale = AVATAR_CROP_VIEW_SIZE / Math.min(draft.width, draft.height);
+  const imageScale = baseScale * zoom;
+  const disabled = busy || processing;
+
+  const updateZoom = (value: number) => {
+    const nextZoom = Math.max(1, Math.min(4, value));
+    setZoom(nextZoom);
+    setPosition((current) => clampAvatarCropPosition(current, draft, nextZoom));
+  };
+
+  const beginDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      position,
+    };
+  };
+
+  const moveDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    setPosition(
+      clampAvatarCropPosition(
+        {
+          x: drag.position.x + event.clientX - drag.startX,
+          y: drag.position.y + event.clientY - drag.startY,
+        },
+        draft,
+        zoom,
+      ),
+    );
+  };
+
+  const finishDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const confirmCrop = async () => {
+    setProcessing(true);
+    setCropError("");
+    try {
+      const file = await createCroppedAvatarFile(draft, zoom, position);
+      const uploaded = await onConfirm(file);
+      if (uploaded) onClose();
+    } catch (reason) {
+      setCropError(reason instanceof Error ? reason.message : "头像处理失败，请换一张图片后重试。");
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  return (
+    <div className="avatar-crop-backdrop" role="presentation">
+      <section
+        className="avatar-crop-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="avatar-crop-title"
+      >
+        <header>
+          <div>
+            <p className="eyebrow">头像设置</p>
+            <h3 id="avatar-crop-title">裁切并确认头像</h3>
+          </div>
+          <button
+            type="button"
+            className="icon-close"
+            aria-label="关闭头像裁切"
+            disabled={disabled}
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+        <div className="avatar-crop-content">
+          <div
+            className="avatar-crop-preview"
+            aria-label="头像裁切预览，可拖动图片调整位置"
+            onPointerDown={beginDrag}
+            onPointerMove={moveDrag}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+          >
+            {/* The local object URL is deliberately shown raw so canvas can crop it before upload. */}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={draft.objectUrl}
+              alt="待裁切的头像"
+              draggable={false}
+              style={{
+                width: `${draft.width * imageScale}px`,
+                height: `${draft.height * imageScale}px`,
+                transform: `translate(-50%, -50%) translate(${position.x}px, ${position.y}px)`,
+              }}
+            />
+            <span className="avatar-crop-frame" aria-hidden="true" />
+          </div>
+          <div className="avatar-crop-controls">
+            <p>
+              <b>{draft.name}</b>
+              <span>
+                原图 {avatarFileSize(draft.size)}
+                ，上传前会裁切为方形并自动压缩。
+              </span>
+            </p>
+            <label>
+              缩放
+              <input
+                type="range"
+                min="1"
+                max="4"
+                step="0.01"
+                value={zoom}
+                disabled={disabled}
+                onChange={(event) => updateZoom(Number(event.target.value))}
+              />
+              <small>{Math.round(zoom * 100)}%</small>
+            </label>
+            <p className="account-guidance">
+              可直接拖动照片来调整位置。为了上传更稳定，最终头像会压缩到约 850 KB 以内；原图可选择至 10 MB。
+            </p>
+            {cropError && <p className="auth-error" role="alert">{cropError}</p>}
+          </div>
+        </div>
+        <footer>
+          <button type="button" className="secondary-button" disabled={disabled} onClick={onReselect}>
+            重新选择照片
+          </button>
+          <span />
+          <button type="button" className="text-button" disabled={disabled} onClick={onClose}>
+            取消
+          </button>
+          <button type="button" className="primary-button" disabled={disabled} onClick={() => void confirmCrop()}>
+            {processing ? "正在处理…" : "确认并上传"}
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
 }
 
 export function AccountCenter({
@@ -261,8 +545,14 @@ export function AccountCenter({
   const [newPassword, setNewPassword] = useState("");
   const [newEmail, setNewEmail] = useState(user?.email ?? "");
   const [submissions, setSubmissions] = useState<MySubmission[]>([]);
+  const [submissionPage, setSubmissionPage] = useState(1);
+  const [submissionTotal, setSubmissionTotal] = useState(0);
+  const [submissionTotalPages, setSubmissionTotalPages] = useState(1);
+  const [submissionsLoading, setSubmissionsLoading] = useState(true);
   const [submissionReasonAction, setSubmissionReasonAction] =
     useState<ReasonAction | null>(null);
+  const [avatarCropDraft, setAvatarCropDraft] = useState<AvatarCropDraft | null>(null);
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open || !user) return;
@@ -284,25 +574,58 @@ export function AccountCenter({
     };
   }, [open, user]);
 
+  useEffect(
+    () => () => {
+      if (avatarCropDraft) URL.revokeObjectURL(avatarCropDraft.objectUrl);
+    },
+    [avatarCropDraft],
+  );
+
+  const userId = user?.id ?? "";
+  const canTrackSubmissions = Boolean(user && canSubmitPublicContent(user.role));
+
   useEffect(() => {
-    if (!open || !user || !canSubmitPublicContent(user.role)) {
-      return;
-    }
+    if (!open || !canTrackSubmissions) return;
     let active = true;
-    request<{ items: MySubmission[] }>("/api/v1/submissions/mine")
+    request<MySubmissionsPage>(
+      `/api/v1/submissions/mine?page=${submissionPage}&page_size=${SUBMISSIONS_PER_PAGE}`,
+    )
       .then((result) => {
-        if (active) setSubmissions(result.items ?? []);
+        if (!active) return;
+        const totalPages = Math.max(1, result.total_pages || 1);
+        if (submissionPage > totalPages) {
+          setSubmissionPage(totalPages);
+          return;
+        }
+        setSubmissions(result.items ?? []);
+        setSubmissionTotal(result.total ?? 0);
+        setSubmissionTotalPages(totalPages);
       })
       .catch((reason) => {
         if (active)
           setError(reason instanceof Error ? reason.message : "投稿进度加载失败");
+      })
+      .finally(() => {
+        if (active) setSubmissionsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [open, user]);
+  }, [canTrackSubmissions, open, submissionPage, userId]);
 
   if (!open || !user) return null;
+
+  const closeAccountCenter = () => {
+    setAvatarCropDraft(null);
+    setSubmissionsLoading(true);
+    setSubmissionPage(1);
+    onClose();
+  };
+
+  const changeSubmissionPage = (nextPage: number) => {
+    setSubmissionsLoading(true);
+    setSubmissionPage(Math.max(1, Math.min(submissionTotalPages, nextPage)));
+  };
 
   const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -325,8 +648,42 @@ export function AccountCenter({
     }
   };
 
-  const uploadAvatar = async (file?: File) => {
+  const openAvatarCropper = (file?: File) => {
     if (!file) return;
+    if (!new Set(["image/png", "image/jpeg", "image/webp"]).has(file.type)) {
+      setError("头像仅支持 PNG、JPEG 或 WebP 格式。");
+      return;
+    }
+    if (file.size > AVATAR_MAX_SOURCE_BYTES) {
+      setError("请选择不超过 10 MB 的头像图片。");
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      if (!image.naturalWidth || !image.naturalHeight) {
+        URL.revokeObjectURL(objectUrl);
+        setError("这张图片无法读取，请换一张图片后重试。");
+        return;
+      }
+      setError("");
+      setAvatarCropDraft({
+        image,
+        objectUrl,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+        name: file.name || "未命名头像",
+        size: file.size,
+      });
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      setError("这张图片无法读取，请换一张 PNG、JPEG 或 WebP 图片后重试。");
+    };
+    image.src = objectUrl;
+  };
+
+  const uploadAvatar = async (file: File): Promise<boolean> => {
     const body = new FormData();
     body.set("file", file);
     setBusy(true);
@@ -336,8 +693,10 @@ export function AccountCenter({
       onProfileUpdated({ ...user, avatar_key: `uploaded-${Date.now()}` });
       onAvatarChanged();
       onMessage("头像已更新。");
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "头像上传失败");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -501,7 +860,7 @@ export function AccountCenter({
             <p className="eyebrow">个人账号</p>
             <h2 id="account-center-title">账号设置</h2>
           </div>
-          <button type="button" className="icon-close" aria-label="关闭账号设置" onClick={onClose}>
+          <button type="button" className="icon-close" aria-label="关闭账号设置" onClick={closeAccountCenter}>
             ×
           </button>
         </header>
@@ -514,15 +873,28 @@ export function AccountCenter({
             <span>@{user.username}</span>
             <small>{user.email}</small>
             <i>{ROLE_LABELS[user.role]}</i>
-            <label className="secondary-button account-upload-label">
+            <button
+              type="button"
+              className="secondary-button account-upload-label"
+              disabled={busy}
+              onClick={() => avatarFileInputRef.current?.click()}
+            >
               更换头像
-              <input
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                disabled={busy}
-                onChange={(event) => void uploadAvatar(event.target.files?.[0])}
-              />
-            </label>
+            </button>
+            <input
+              ref={avatarFileInputRef}
+              className="account-avatar-file-input"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              tabIndex={-1}
+              aria-hidden="true"
+              disabled={busy}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                openAvatarCropper(file);
+              }}
+            />
             {user.avatar_key && (
               <button type="button" className="text-button danger-text" disabled={busy} onClick={() => void deleteAvatar()}>
                 删除头像
@@ -558,8 +930,8 @@ export function AccountCenter({
                   <h3>投稿进度</h3>
                   <p>查看本人提交到公共库的审核状态。审核员只能看到提交时生成的冻结快照。</p>
                 </div>
-                <div className="account-submission-list">
-                  {submissions.length ? submissions.map((item) => {
+                <div className="account-submission-list" aria-live="polite">
+                  {submissionsLoading ? <p className="account-guidance">正在加载这一页投稿进度…</p> : submissions.length ? submissions.map((item) => {
                     const title = String(
                       item.snapshot?.title || item.snapshot?.name || "未命名内容",
                     );
@@ -592,6 +964,29 @@ export function AccountCenter({
                     );
                   }) : <p className="account-guidance">目前没有投稿记录。</p>}
                 </div>
+                {submissionTotalPages > 1 && (
+                  <nav className="account-submission-pagination" aria-label="投稿记录分页">
+                    <span>共 {submissionTotal} 条 · 第 {submissionPage} / {submissionTotalPages} 页</span>
+                    <div>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={busy || submissionsLoading || submissionPage <= 1}
+                        onClick={() => changeSubmissionPage(submissionPage - 1)}
+                      >
+                        上一页
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={busy || submissionsLoading || submissionPage >= submissionTotalPages}
+                        onClick={() => changeSubmissionPage(submissionPage + 1)}
+                      >
+                        下一页
+                      </button>
+                    </div>
+                  </nav>
+                )}
               </section>
             )}
             <section className="account-security-section">
@@ -643,6 +1038,16 @@ export function AccountCenter({
           </div>
         </div>
       </section>
+      {avatarCropDraft && (
+        <AvatarCropDialog
+          key={avatarCropDraft.objectUrl}
+          draft={avatarCropDraft}
+          busy={busy}
+          onClose={() => setAvatarCropDraft(null)}
+          onReselect={() => avatarFileInputRef.current?.click()}
+          onConfirm={uploadAvatar}
+        />
+      )}
       {submissionReasonAction && (
         <ReasonDialog
           action={submissionReasonAction}
