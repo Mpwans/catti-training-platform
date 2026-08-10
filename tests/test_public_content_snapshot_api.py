@@ -108,7 +108,9 @@ def test_material_submission_override_is_frozen_and_only_submitted_content_is_in
     assert item["snapshot"]["text"] == "frozen public source"
     assert "Never submitted" not in json.dumps(inventory.json(), ensure_ascii=False)
 
-    publish(owner, content["id"], "materials")
+    published = publish(owner, content["id"], "materials")
+    assert published["id"] == content["id"]
+    assert published["public_resource_id"]
     anonymous = TestClient(app_module.app)
     listing = anonymous.get("/api/v1/public/materials")
     assert listing.status_code == 200

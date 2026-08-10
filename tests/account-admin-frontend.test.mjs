@@ -262,6 +262,25 @@ test("admin operations reconcile locally, and the inventory excludes private wor
   assert.match(accountAdmin, /onStart: \(\) =>/);
 });
 
+test("publishing a public material immediately synchronizes its snapshot card into the library", async () => {
+  const [app, accountAdmin] = await Promise.all([
+    readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/account-admin.tsx", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(accountAdmin, /public_resource_id/);
+  assert.match(accountAdmin, /await afterSuccess\?\.\(result\)/);
+  assert.match(accountAdmin, /result as PublicContentVisibilityChange/);
+  assert.match(app, /const publicResourceId = content\.public_resource_id \|\| content\.id/);
+  assert.match(
+    app,
+    /request<Material>\(\s*`\/api\/materials\/\$\{encodeURIComponent\(publicResourceId\)\}`/,
+  );
+  assert.match(app, /materials: \[\s*\.\.\.current\.materials\.filter\(/);
+  assert.match(app, /publicMaterial,/);
+  assert.match(app, /void refresh\(true\)/);
+});
+
 test("submission inspection presents a frozen original and translation/reference side by side", async () => {
   const [accountAdmin, css] = await Promise.all([
     readFile(new URL("../app/account-admin.tsx", import.meta.url), "utf8"),

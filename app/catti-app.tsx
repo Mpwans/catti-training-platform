@@ -27,6 +27,7 @@ import {
   AccountMenu,
   AdminWorkspace,
   SessionState,
+  type PublicContentVisibilityChange,
 } from "./account-admin";
 import { canOpenAdmin, canSubmitPublicContent } from "./account-access";
 import {
@@ -1815,48 +1816,80 @@ export function CattiApp() {
     }
   }, []);
 
-  const updateContentVisibility = useCallback(
-    (
-      resourceType: PublicContentResourceType,
-      resourceId: string,
-      published: boolean,
-    ) => {
-      const visibility = published ? "public" : "private";
-      const status = published
-        ? "published"
-        : resourceType === "sources"
-          ? "verified"
-          : "draft";
-      const updateItems = <
-        T extends { id: string; visibility?: string; status?: string },
-      >(
-        items: T[],
-      ) =>
-        items.map((item) =>
-          item.id === resourceId ? { ...item, visibility, status } : item,
-        );
+  const updateContentVisibility = async (
+    content: PublicContentVisibilityChange,
+    published: boolean,
+  ) => {
+    const resourceType = content.resource_type as PublicContentResourceType;
+    const publicResourceId = content.public_resource_id || content.id;
+    const visibility = published ? "public" : "private";
+    const status = published
+      ? "published"
+      : resourceType === "sources"
+        ? "verified"
+        : "draft";
+    const updateItems = <
+      T extends { id: string; visibility?: string; status?: string },
+    >(
+      items: T[],
+    ) =>
+      items.map((item) =>
+        item.id === publicResourceId || item.id === content.id
+          ? { ...item, visibility, status }
+          : item,
+      );
 
-      setData((current) => {
-        if (resourceType === "materials")
-          return { ...current, materials: updateItems(current.materials) };
-        if (resourceType === "translations")
-          return {
-            ...current,
-            translations: updateItems(current.translations),
-          };
-        if (resourceType === "sources")
-          return { ...current, sources: updateItems(current.sources) };
+    // A publication creates a separate public snapshot rather than changing
+    // the submitter's private material. Fetch that one new card so the
+    // library updates immediately without reloading the whole workspace.
+    if (resourceType === "materials") {
+      if (!published) {
+        setData((current) => ({
+          ...current,
+          materials: current.materials.filter(
+            (item) => item.id !== publicResourceId,
+          ),
+        }));
+        return;
+      }
+      try {
+        const publicMaterial = await request<Material>(
+          `/api/materials/${encodeURIComponent(publicResourceId)}`,
+        );
+        setData((current) => ({
+          ...current,
+          materials: [
+            ...current.materials.filter(
+              (item) => item.id !== publicMaterial.id,
+            ),
+            publicMaterial,
+          ],
+        }));
+      } catch {
+        // The publication itself has succeeded. Fall back to the existing
+        // quiet reconciliation only if the targeted card fetch is interrupted.
+        void refresh(true);
+      }
+      return;
+    }
+
+    setData((current) => {
+      if (resourceType === "translations")
         return {
           ...current,
-          materials: current.materials.map((material) => ({
-            ...material,
-            references: updateItems(material.references),
-          })),
+          translations: updateItems(current.translations),
         };
-      });
-    },
-    [],
-  );
+      if (resourceType === "sources")
+        return { ...current, sources: updateItems(current.sources) };
+      return {
+        ...current,
+        materials: current.materials.map((material) => ({
+          ...material,
+          references: updateItems(material.references),
+        })),
+      };
+    });
+  };
 
   useEffect(() => {
     if (view !== "translations" || !auth?.authenticated) return;

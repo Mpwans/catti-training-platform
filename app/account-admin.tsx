@@ -672,9 +672,13 @@ type Submission = {
   created_at: string;
 };
 
-type AdminContentItem = {
+export type PublicContentVisibilityChange = {
   id: string;
   resource_type: "materials" | "translations" | "references" | "sources";
+  public_resource_id?: string | null;
+};
+
+type AdminContentItem = PublicContentVisibilityChange & {
   title?: string | null;
   name?: string | null;
   owner_id?: string | null;
@@ -979,10 +983,9 @@ type AdminWorkspaceProps = {
   promptsPanel: ReactNode;
   onMessage: (message: string) => void;
   onContentVisibilityChanged: (
-    resourceType: AdminContentItem["resource_type"],
-    resourceId: string,
+    content: PublicContentVisibilityChange,
     published: boolean,
-  ) => void;
+  ) => void | Promise<void>;
 };
 
 export function AdminWorkspace({
@@ -1283,7 +1286,7 @@ export function AdminWorkspace({
     action: (reason: string) => Promise<unknown>,
     reason: string,
     success: string,
-    afterSuccess?: () => void,
+    afterSuccess?: (result: unknown) => void | Promise<void>,
     options: AdminExecuteOptions = {},
   ) => {
     const mutationSection = options.section || active;
@@ -1294,7 +1297,7 @@ export function AdminWorkspace({
     options.onStart?.();
     try {
       const result = await action(reason);
-      afterSuccess?.();
+      await afterSuccess?.(result);
       options.onSuccess?.(result);
       setReasonAction(null);
       queueSectionSync(mutationSection);
@@ -1436,10 +1439,9 @@ export function AdminWorkspace({
             ),
           reason,
           publishing ? "公共内容已发布。" : "公共内容已下架。",
-          () =>
+          async (result) =>
             onContentVisibilityChanged(
-              item.resource_type,
-              item.id,
+              result as PublicContentVisibilityChange,
               publishing,
             ),
           {
@@ -1516,7 +1518,11 @@ export function AdminWorkspace({
             ),
           reason,
           "公共内容已删除。",
-          () => onContentVisibilityChanged(item.resource_type, item.id, false),
+          async (result) =>
+            onContentVisibilityChanged(
+              result as PublicContentVisibilityChange,
+              false,
+            ),
           {
             section: "content",
             activity: "正在删除公共内容…",
