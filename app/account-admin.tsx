@@ -107,6 +107,18 @@ function invalidateAccountAvatar(userId: string) {
   }
 }
 
+function cacheUploadedAvatar(
+  user: AccountUser,
+  avatarVersion: number,
+  avatar: Blob,
+) {
+  const cacheKey = accountAvatarCacheKey(user, avatarVersion);
+  if (!cacheKey) return;
+  const previous = accountAvatarCache.get(cacheKey);
+  if (previous?.url) URL.revokeObjectURL(previous.url);
+  accountAvatarCache.set(cacheKey, { url: URL.createObjectURL(avatar) });
+}
+
 type AccountMenuProps = {
   session: SessionState;
   avatarVersion: number;
@@ -859,9 +871,17 @@ export function AccountCenter({
     setBusy(true);
     setError("");
     try {
-      await request("/api/v1/me/avatar", { method: "POST", body });
+      const uploaded = await request<{ avatar_key?: string }>("/api/v1/me/avatar", {
+        method: "POST",
+        body,
+      });
+      const updatedUser = {
+        ...user,
+        avatar_key: uploaded.avatar_key || `uploaded-${Date.now()}`,
+      };
       invalidateAccountAvatar(user.id);
-      onProfileUpdated({ ...user, avatar_key: `uploaded-${Date.now()}` });
+      cacheUploadedAvatar(updatedUser, avatarVersion + 1, file);
+      onProfileUpdated(updatedUser);
       onAvatarChanged();
       onMessage("头像已更新。");
       return true;

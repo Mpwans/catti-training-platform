@@ -393,11 +393,13 @@ test("account menu preloads one shared avatar and the first page of submission p
   assert.match(accountAdmin, /const accountAvatarCache = new Map/);
   assert.match(accountAdmin, /function preloadAccountAvatar/);
   assert.match(accountAdmin, /function invalidateAccountAvatar/);
+  assert.match(accountAdmin, /function cacheUploadedAvatar/);
   assert.match(accountAdmin, /function useAccountPrefetch/);
   assert.match(accountAdmin, /preloadAccountAvatar\(cacheKey, avatarVersion\)/);
   assert.match(accountAdmin, /preloadMySubmissionProgress\(userId, 1\)/);
   assert.match(accountAdmin, /cachedAvatarUrl\(cacheKey\)/);
   assert.match(accountAdmin, /invalidateAccountAvatar\(user\.id\)/);
+  assert.match(accountAdmin, /cacheUploadedAvatar\(updatedUser, avatarVersion \+ 1, file\)/);
 });
 
 test("avatar selection crops and compresses common-size images before upload", async () => {
