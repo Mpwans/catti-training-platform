@@ -274,6 +274,15 @@ class PostgresConnection:
             self._connection.close()
             return
         try:
+            # ``psycopg`` starts a transaction for ordinary reads. Closing a
+            # non-pooled connection used to discard that transaction; reset it
+            # before returning a pooled borrower to preserve the same contract.
+            # A broken connection is still handed to the pool, which detects
+            # it and schedules a replacement.
+            try:
+                self._connection.rollback()
+            except Exception:
+                pass
             self._return_connection(self._connection)
         except Exception:
             # Do not leave an unreturnable connection alive if a pool is

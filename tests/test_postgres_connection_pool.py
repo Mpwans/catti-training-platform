@@ -46,7 +46,10 @@ class FakeRawConnection:
         self.in_transaction = False
 
     def rollback(self) -> None:
-        self.rollback_count += 1
+        if self.closed:
+            raise RuntimeError("raw connection is closed")
+        if self.in_transaction:
+            self.rollback_count += 1
         self.in_transaction = False
 
     def close(self) -> None:
@@ -86,10 +89,7 @@ class FakeConnectionPool:
             if connection.closed:
                 self.discarded.append(connection)
                 return
-            # This is the reset guarantee provided by psycopg_pool when a
-            # borrower returns an active transaction.
-            if connection.in_transaction:
-                connection.rollback()
+            assert connection.in_transaction is False
             self._available.append(connection)
 
     def close(self) -> None:
