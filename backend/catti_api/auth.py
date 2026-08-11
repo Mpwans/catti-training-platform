@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextvars import ContextVar
+import hashlib
 from time import perf_counter
+import threading
+import time
 from typing import Any, Callable
 
 import httpx
@@ -14,6 +18,8 @@ ExternalRequestObserver = Callable[[str], None]
 _JWKS_REQUEST_OBSERVER: ContextVar[ExternalRequestObserver | None] = ContextVar(
     "jwks_request_observer", default=None
 )
+USER_INFO_CACHE_TTL_SECONDS = 30
+USER_INFO_CACHE_MAX_ENTRIES = 128
 
 
 class _ObservedPyJWKClient(PyJWKClient):
@@ -70,11 +76,48 @@ class SupabaseJWTAuthProvider:
         self.jwks_client = _ObservedPyJWKClient(
             f"{self.issuer}/.well-known/jwks.json"
         )
+        self._user_info_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = (
+            OrderedDict()
+        )
+        self._user_info_cache_lock = threading.Lock()
+
+    def _cached_user_info(self, cache_key: str) -> dict[str, Any] | None:
+        current_time = time.time()
+        with self._user_info_cache_lock:
+            cached = self._user_info_cache.get(cache_key)
+            if cached is None:
+                return None
+            expires_at, payload = cached
+            if expires_at <= current_time:
+                del self._user_info_cache[cache_key]
+                return None
+            self._user_info_cache.move_to_end(cache_key)
+            return dict(payload)
+
+    def _cache_user_info(
+        self,
+        cache_key: str,
+        payload: dict[str, Any],
+        jwt_expires_at: float,
+    ) -> None:
+        current_time = time.time()
+        expires_at = min(
+            current_time + USER_INFO_CACHE_TTL_SECONDS,
+            jwt_expires_at,
+        )
+        if expires_at <= current_time:
+            return
+        with self._user_info_cache_lock:
+            self._user_info_cache[cache_key] = (expires_at, dict(payload))
+            self._user_info_cache.move_to_end(cache_key)
+            while len(self._user_info_cache) > USER_INFO_CACHE_MAX_ENTRIES:
+                self._user_info_cache.popitem(last=False)
 
     def current_user(
         self,
         token: str,
         *,
+        jwt_expires_at: float | None = None,
         timing_observer: AuthTimingObserver | None = None,
         external_request_observer: ExternalRequestObserver | None = None,
     ) -> dict[str, Any] | None:
@@ -82,6 +125,12 @@ class SupabaseJWTAuthProvider:
             return self.user_info_resolver(token)
         if not self.supabase_anon_key:
             return None
+        cache_key: str | None = None
+        if jwt_expires_at is not None:
+            cache_key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            cached = self._cached_user_info(cache_key)
+            if cached is not None:
+                return cached
         if external_request_observer is not None:
             external_request_observer("supabase_user")
         started_at = perf_counter()
@@ -100,7 +149,11 @@ class SupabaseJWTAuthProvider:
             return None
         finally:
             _record_timing(timing_observer, "supabase_user_ms", started_at)
-        return payload if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return None
+        if cache_key is not None:
+            self._cache_user_info(cache_key, payload, jwt_expires_at)
+        return payload
 
     def authenticate(
         self,
@@ -144,6 +197,7 @@ class SupabaseJWTAuthProvider:
         if not email_verified:
             current_user = self.current_user(
                 token,
+                jwt_expires_at=float(claims["exp"]),
                 timing_observer=timing_observer,
                 external_request_observer=external_request_observer,
             )
