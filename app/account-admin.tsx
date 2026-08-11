@@ -1636,9 +1636,11 @@ export function AdminWorkspace({
   const [loadedSections, setLoadedSections] = useState<Set<AdminSectionId>>(
     () => new Set(),
   );
+  const loadedSectionsRef = useRef<Set<AdminSectionId>>(new Set());
   const lastSubmissionStatusRef = useRef(submissionStatus);
-  const adminPrefetchStartedRef = useRef(false);
-  const adminPrefetchAliveRef = useRef(true);
+  const sectionLoadRequestsRef = useRef(
+    new Map<AdminSectionId, { version: number; promise: Promise<void> }>(),
+  );
   const backgroundSyncTimersRef = useRef<Record<string, number>>({});
   const sectionMutationVersionRef = useRef<Record<string, number>>({});
   const [auditActor, setAuditActor] = useState("");
@@ -1659,10 +1661,8 @@ export function AdminWorkspace({
   );
 
   useEffect(() => {
-    adminPrefetchAliveRef.current = true;
     const syncTimers = backgroundSyncTimersRef.current;
     return () => {
-      adminPrefetchAliveRef.current = false;
       Object.values(syncTimers).forEach((timer) => {
         window.clearTimeout(timer);
       });
@@ -1675,180 +1675,94 @@ export function AdminWorkspace({
     sectionMutationVersionRef.current[section] = sectionMutationVersion(section) + 1;
   };
 
-  const prefetchMostUsedSections = (skipSection?: AdminSectionId) => {
-    if (adminPrefetchStartedRef.current) return;
-
-    const canReviewSubmissions = sections.some(
-      (section) => section.id === "submissions",
-    );
-    const canManageContent = sections.some((section) => section.id === "content");
-    const hasPrefetchableSection = sections.some((section) =>
-      ["submissions", "content", "users", "jobs", "audit", "settings"].includes(
-        section.id,
-      ),
-    );
-    if (!hasPrefetchableSection) return;
-
-    adminPrefetchStartedRef.current = true;
-    const prefetches: Promise<void>[] = [];
-    const prefetch = <Result,>(
-      section: AdminSectionId,
-      task: () => Promise<Result>,
-      apply: (result: Result) => void,
-    ) => {
-      const requestVersion = sectionMutationVersion(section);
-      prefetches.push(
-        task()
-          .then((result) => {
-            if (
-              !adminPrefetchAliveRef.current ||
-              requestVersion !== sectionMutationVersion(section)
-            ) {
-              return;
-            }
-            apply(result);
-            setLoadedSections((current) => {
-              if (current.has(section)) return current;
-              const next = new Set(current);
-              next.add(section);
-              return next;
-            });
-          })
-          .catch(() => {
-            // Prefetching is opportunistic: preserve the visible cache on failure.
-          }),
-      );
-    };
-
-    if (canReviewSubmissions && skipSection !== "submissions") {
-      prefetch(
-        "submissions",
-        () => request<{ items: Submission[] }>("/api/v1/admin/submissions?status=pending"),
-        (result) => setSubmissions(result.items ?? []),
-      );
-    }
-
-    if (canManageContent && skipSection !== "content") {
-      prefetch(
-        "content",
-        () => request<AdminContentResponse>("/api/v1/admin/content"),
-        (result) =>
-          setContent({
-            materials: result.materials ?? [],
-            translations: result.translations ?? [],
-            references: result.references ?? [],
-            sources: result.sources ?? [],
-          }),
-      );
-    }
-
-    if (skipSection !== "users" && sections.some((section) => section.id === "users")) {
-      prefetch(
-        "users",
-        () => request<{ items: AdminUser[] }>("/api/v1/admin/users?"),
-        (result) => setUsers(result.items ?? []),
-      );
-    }
-    if (skipSection !== "jobs" && sections.some((section) => section.id === "jobs")) {
-      prefetch(
-        "jobs",
-        () => request<{ items: AdminJob[] }>("/api/v1/admin/jobs"),
-        (result) => setJobs(result.items ?? []),
-      );
-    }
-    if (skipSection !== "audit" && sections.some((section) => section.id === "audit")) {
-      prefetch(
-        "audit",
-        () => request<{ items: AuditLog[] }>("/api/v1/admin/audit"),
-        (result) => setAudit(result.items ?? []),
-      );
-    }
-    if (skipSection !== "settings" && sections.some((section) => section.id === "settings")) {
-      prefetch(
-        "settings",
-        () => request<PlatformSettings>("/api/v1/admin/settings"),
-        (result) => setSettings(result),
-      );
-    }
-
-    void Promise.all(prefetches);
-  };
-
-  const load = async (
+  const load = (
     section: AdminSectionId = active,
     { force = false, background = false }: { force?: boolean; background?: boolean } = {},
-  ) => {
-    if (!force && loadedSections.has(section)) return;
+  ): Promise<void> => {
+    if (!sections.some((candidate) => candidate.id === section)) {
+      return Promise.resolve();
+    }
+    if (!force && loadedSectionsRef.current.has(section)) return Promise.resolve();
     const requestVersion = sectionMutationVersion(section);
+    const inFlight = sectionLoadRequestsRef.current.get(section);
+    if (inFlight?.version === requestVersion) return inFlight.promise;
     const canApply = () => requestVersion === sectionMutationVersion(section);
     if (!background) {
       setLoadingSection(section);
       setError("");
     }
-    try {
-      if (section === "overview") {
-        const result = await request<Dashboard>("/api/v1/admin/dashboard");
+    const promise = (async () => {
+      try {
+        if (section === "overview") {
+          const result = await request<Dashboard>("/api/v1/admin/dashboard");
+          if (!canApply()) return;
+          setDashboard(result);
+        }
+        if (section === "users") {
+          const query = new URLSearchParams();
+          if (userQuery.trim()) query.set("query", userQuery.trim());
+          if (userRole) query.set("role", userRole);
+          if (userStatus) query.set("status", userStatus);
+          const result = await request<{ items: AdminUser[] }>(`/api/v1/admin/users?${query}`);
+          if (!canApply()) return;
+          setUsers(result.items);
+        }
+        if (section === "submissions") {
+          const result = await request<{ items: Submission[] }>(`/api/v1/admin/submissions?status=${encodeURIComponent(submissionStatus)}`);
+          if (!canApply()) return;
+          setSubmissions(result.items);
+        }
+        if (section === "content") {
+          const result = await request<AdminContentResponse>("/api/v1/admin/content");
+          if (!canApply()) return;
+          setContent({
+            materials: result.materials ?? [],
+            translations: result.translations ?? [],
+            references: result.references ?? [],
+            sources: result.sources ?? [],
+          });
+        }
+        if (section === "jobs") {
+          const result = await request<{ items: AdminJob[] }>("/api/v1/admin/jobs");
+          if (!canApply()) return;
+          setJobs(result.items);
+        }
+        if (section === "audit") {
+          const result = await request<{ items: AuditLog[] }>("/api/v1/admin/audit");
+          if (!canApply()) return;
+          setAudit(result.items);
+        }
+        if (section === "settings") {
+          const result = await request<PlatformSettings>("/api/v1/admin/settings");
+          if (!canApply()) return;
+          setSettings(result);
+        }
         if (!canApply()) return;
-        setDashboard(result);
-        prefetchMostUsedSections();
-      }
-      if (section === "users") {
-        const query = new URLSearchParams();
-        if (userQuery.trim()) query.set("query", userQuery.trim());
-        if (userRole) query.set("role", userRole);
-        if (userStatus) query.set("status", userStatus);
-        const result = await request<{ items: AdminUser[] }>(`/api/v1/admin/users?${query}`);
-        if (!canApply()) return;
-        setUsers(result.items);
-      }
-      if (section === "submissions") {
-        const result = await request<{ items: Submission[] }>(`/api/v1/admin/submissions?status=${encodeURIComponent(submissionStatus)}`);
-        if (!canApply()) return;
-        setSubmissions(result.items);
-      }
-      if (section === "content") {
-        const result = await request<AdminContentResponse>("/api/v1/admin/content");
-        if (!canApply()) return;
-        setContent({
-          materials: result.materials ?? [],
-          translations: result.translations ?? [],
-          references: result.references ?? [],
-          sources: result.sources ?? [],
+        loadedSectionsRef.current.add(section);
+        setLoadedSections((current) => {
+          if (current.has(section)) return current;
+          const next = new Set(current);
+          next.add(section);
+          return next;
         });
+      } catch (reason) {
+        if (!background) {
+          setError(reason instanceof Error ? reason.message : "管理员数据加载失败");
+        }
+      } finally {
+        if (!background) {
+          setLoadingSection((current) =>
+            current === section ? null : current,
+          );
+        }
       }
-      if (section === "jobs") {
-        const result = await request<{ items: AdminJob[] }>("/api/v1/admin/jobs");
-        if (!canApply()) return;
-        setJobs(result.items);
-      }
-      if (section === "audit") {
-        const result = await request<{ items: AuditLog[] }>("/api/v1/admin/audit");
-        if (!canApply()) return;
-        setAudit(result.items);
-      }
-      if (section === "settings") {
-        const result = await request<PlatformSettings>("/api/v1/admin/settings");
-        if (!canApply()) return;
-        setSettings(result);
-      }
-      if (!canApply()) return;
-      setLoadedSections((current) => {
-        if (current.has(section)) return current;
-        const next = new Set(current);
-        next.add(section);
-        return next;
-      });
-    } catch (reason) {
-      if (!background) {
-        setError(reason instanceof Error ? reason.message : "管理员数据加载失败");
-      }
-    } finally {
-      if (!background) {
-        setLoadingSection((current) =>
-          current === section ? null : current,
-        );
-      }
-    }
+    })();
+    sectionLoadRequestsRef.current.set(section, { version: requestVersion, promise });
+    void promise.finally(() => {
+      const current = sectionLoadRequestsRef.current.get(section);
+      if (current?.promise === promise) sectionLoadRequestsRef.current.delete(section);
+    });
+    return promise;
   };
 
   useEffect(() => {
@@ -1858,7 +1772,6 @@ export function AdminWorkspace({
       lastSubmissionStatusRef.current !== submissionStatus;
     lastSubmissionStatusRef.current = submissionStatus;
     const handle = window.setTimeout(() => {
-      prefetchMostUsedSections(active);
       void load(active, { force });
     }, 0);
     return () => window.clearTimeout(handle);
