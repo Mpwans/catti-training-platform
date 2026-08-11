@@ -283,6 +283,69 @@ def test_bootstrap_batches_full_material_payloads(tmp_path, monkeypatch):
     assert metric["sql_query_count"] <= 24
 
 
+def test_bootstrap_batches_review_events_without_mixing_groups(tmp_path, monkeypatch):
+    app_module = configure_app(tmp_path, monkeypatch)
+    client = TestClient(app_module.app)
+    register(client)
+    connection = app_module.connect()
+    try:
+        owner_id = app_module.row(
+            connection,
+            "SELECT id FROM users WHERE email = ?",
+            ("phase3@example.test",),
+        )["id"]
+        next_review_at = "2026-08-12T00:00:00+00:00"
+        created_at = "2026-08-11T00:00:00+00:00"
+        for review_id, title in (
+            ("phase5-review-a", "A"),
+            ("phase5-review-b", "B"),
+            ("phase5-review-c", "C"),
+        ):
+            connection.execute(
+                """INSERT INTO review_items
+                (id, owner_id, title, body, severity, category, status,
+                 next_review_at, created_at)
+                VALUES (?, ?, ?, 'detail', 'major', 'accuracy', 'new', ?, ?)""",
+                (review_id, owner_id, title, next_review_at, created_at),
+            )
+        for event_id, review_id, event_at in (
+            ("phase5-event-a-old", "phase5-review-a", "2026-08-11T01:00:00+00:00"),
+            ("phase5-event-a-new", "phase5-review-a", "2026-08-11T02:00:00+00:00"),
+            ("phase5-event-c", "phase5-review-c", "2026-08-11T03:00:00+00:00"),
+        ):
+            connection.execute(
+                """INSERT INTO review_events
+                (id, review_item_id, owner_id, action, previous_status,
+                 next_review_at, note, created_at)
+                VALUES (?, ?, ?, 'learning', 'new', ?, 'test', ?)""",
+                (event_id, review_id, owner_id, next_review_at, event_at),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with capture_web_performance_logs(app_module) as records:
+        response = client.get("/api/bootstrap")
+    assert response.status_code == 200
+    reviews = {item["id"]: item for item in response.json()["reviewItems"]}
+
+    assert [event["id"] for event in reviews["phase5-review-a"]["events"]] == [
+        "phase5-event-a-new",
+        "phase5-event-a-old",
+    ]
+    assert reviews["phase5-review-b"]["events"] == []
+    assert [event["id"] for event in reviews["phase5-review-c"]["events"]] == [
+        "phase5-event-c",
+    ]
+    for review_id, review in reviews.items():
+        assert all(event["review_item_id"] == review_id for event in review["events"])
+
+    metric = web_performance_record(records, "/api/bootstrap")
+    # Four local-session statements plus twelve bootstrap statements: review
+    # events use one grouped query instead of one query for each of three cards.
+    assert metric["sql_query_count"] == 16
+
+
 def test_translation_list_batches_current_snapshot_payloads(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     client = TestClient(app_module.app)

@@ -5356,8 +5356,20 @@ def bootstrap() -> dict[str, Any]:
                 ORDER BY updated_at DESC, created_at DESC""", (OWNER_ID,)))
         with request_performance_stage("reviews_query_ms"):
             reviews = rows(connection, "SELECT * FROM review_items WHERE owner_id = ? AND merged_into IS NULL AND archived = 0 ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'learning' THEN 1 WHEN 'mastered' THEN 2 ELSE 3 END, next_review_at", (OWNER_ID,))
+            events_by_review = {str(review["id"]): [] for review in reviews}
+            if reviews:
+                review_ids = [str(review["id"]) for review in reviews]
+                placeholders = ", ".join("?" for _ in review_ids)
+                for event in rows(
+                    connection,
+                    f"""SELECT * FROM review_events
+                    WHERE review_item_id IN ({placeholders})
+                    ORDER BY review_item_id, created_at DESC""",
+                    tuple(review_ids),
+                ):
+                    events_by_review[str(event["review_item_id"])].append(event)
             for review in reviews:
-                review["events"] = rows(connection, "SELECT * FROM review_events WHERE review_item_id = ? ORDER BY created_at DESC", (review["id"],))
+                review["events"] = events_by_review[str(review["id"])]
         with request_performance_stage("settings_ms"):
             if owner and owner.get("role") in {"admin", "owner"}:
                 prompts = rows(connection, """
