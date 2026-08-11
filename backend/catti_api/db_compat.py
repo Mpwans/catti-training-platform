@@ -4,6 +4,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from typing import Any, Callable
 
 
@@ -12,6 +13,16 @@ _PRAGMA_TABLE_INFO = re.compile(
     r'^\s*PRAGMA\s+table_info\s*\(\s*[\"\']?([A-Za-z_][A-Za-z0-9_]*)[\"\']?\s*\)\s*;?\s*$',
     re.IGNORECASE,
 )
+
+# The cloud service is deliberately small: one Python process reuses at most
+# two PostgreSQL sessions. SQLite never enters this path.
+POSTGRES_POOL_MIN_SIZE = 1
+POSTGRES_POOL_MAX_SIZE = 2
+POSTGRES_POOL_TIMEOUT_SECONDS = 10.0
+
+_POSTGRES_POOL_LOCK = threading.Lock()
+_POSTGRES_POOL: Any | None = None
+_POSTGRES_POOL_DATABASE_URL: str | None = None
 
 
 class CompatRow(Mapping[str, Any]):
@@ -197,50 +208,132 @@ class PostgresConnection:
 
     def __init__(
         self,
-        database_url: str,
+        database_url: str | None = None,
         value_adapter: Callable[[Any], Any] | None = None,
+        *,
+        connection: Any | None = None,
+        return_connection: Callable[[Any], None] | None = None,
     ):
-        import psycopg
+        if connection is None:
+            if not database_url:
+                raise ValueError("PostgreSQL database URL is required")
+            import psycopg
 
-        self._connection = psycopg.connect(database_url)
+            connection = psycopg.connect(database_url)
+        self._connection = connection
+        self._return_connection = return_connection
+        self._closed = False
         self._value_adapter = value_adapter or (lambda value: value)
 
+    def _require_open(self) -> Any:
+        if self._closed:
+            raise RuntimeError("Database connection is closed")
+        return self._connection
+
     def execute(self, query: str, values: Sequence[Any] = ()) -> PostgresCursor:
+        connection = self._require_open()
         pragma = _PRAGMA_TABLE_INFO.fullmatch(query)
         if pragma:
             query, values = postgres_table_info_query(pragma.group(1))
         elif query.strip().upper() == "PRAGMA FOREIGN_KEYS = ON":
-            cursor = self._connection.cursor()
+            cursor = connection.cursor()
             cursor.execute("SELECT 1 WHERE FALSE")
             return PostgresCursor(cursor)
         else:
             query = translate_postgres_sql(query)
         adapted = tuple(self._value_adapter(value) for value in values)
-        cursor = self._connection.cursor()
+        cursor = connection.cursor()
         cursor.execute(query, adapted)
         return PostgresCursor(cursor)
 
     def executescript(self, script: str) -> None:
+        connection = self._require_open()
         for statement in prepare_postgres_script(script):
-            cursor = self._connection.cursor()
+            cursor = connection.cursor()
             cursor.execute(statement)
 
     def acquire_session_advisory_lock(self, lock_id: int) -> None:
-        cursor = self._connection.cursor()
+        cursor = self._require_open().cursor()
         cursor.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
 
     def release_session_advisory_lock(self, lock_id: int) -> None:
-        cursor = self._connection.cursor()
+        cursor = self._require_open().cursor()
         cursor.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
 
     def commit(self) -> None:
-        self._connection.commit()
+        self._require_open().commit()
 
     def rollback(self) -> None:
-        self._connection.rollback()
+        self._require_open().rollback()
 
     def close(self) -> None:
-        self._connection.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._return_connection is None:
+            self._connection.close()
+            return
+        try:
+            self._return_connection(self._connection)
+        except Exception:
+            # Do not leave an unreturnable connection alive if a pool is
+            # shutting down or rejects it for any reason.
+            try:
+                self._connection.close()
+            except Exception:
+                pass
+            raise
+
+
+def _new_postgres_pool(database_url: str) -> Any:
+    try:
+        from psycopg_pool import ConnectionPool
+    except ImportError as error:  # pragma: no cover - guarded by requirements
+        raise RuntimeError("psycopg_pool is required for PostgreSQL connections") from error
+
+    pool = ConnectionPool(
+        conninfo=database_url,
+        min_size=POSTGRES_POOL_MIN_SIZE,
+        max_size=POSTGRES_POOL_MAX_SIZE,
+        timeout=POSTGRES_POOL_TIMEOUT_SECONDS,
+        num_workers=1,
+        open=False,
+        name="catti-postgres",
+    )
+    pool.open(wait=False)
+    return pool
+
+
+def postgres_connection_pool(database_url: str) -> Any:
+    """Return the process-local pool for the configured PostgreSQL target."""
+    global _POSTGRES_POOL, _POSTGRES_POOL_DATABASE_URL
+
+    with _POSTGRES_POOL_LOCK:
+        if (
+            _POSTGRES_POOL is not None
+            and _POSTGRES_POOL_DATABASE_URL == database_url
+        ):
+            return _POSTGRES_POOL
+        previous_pool = _POSTGRES_POOL
+        pool = _new_postgres_pool(database_url)
+        _POSTGRES_POOL = pool
+        _POSTGRES_POOL_DATABASE_URL = database_url
+
+    if previous_pool is not None:
+        previous_pool.close()
+    return pool
+
+
+def close_postgres_connection_pool() -> None:
+    """Close the current process-local PostgreSQL pool during API shutdown."""
+    global _POSTGRES_POOL, _POSTGRES_POOL_DATABASE_URL
+
+    with _POSTGRES_POOL_LOCK:
+        pool = _POSTGRES_POOL
+        _POSTGRES_POOL = None
+        _POSTGRES_POOL_DATABASE_URL = None
+    if pool is not None:
+        pool.close()
 
 
 def create_database_connection(
@@ -258,5 +351,10 @@ def create_database_connection(
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
     if database_url.startswith(("postgresql://", "postgres://")):
-        return PostgresConnection(database_url, value_adapter=value_adapter)
+        pool = postgres_connection_pool(database_url)
+        return PostgresConnection(
+            value_adapter=value_adapter,
+            connection=pool.getconn(),
+            return_connection=pool.putconn,
+        )
     raise ValueError("DATABASE_URL must use SQLite or PostgreSQL")

@@ -66,7 +66,10 @@ from backend.catti_api.storage import (
 )
 from backend.catti_api.rate_limit import InMemoryRateLimiter
 from backend.catti_api.secrets import SQLiteEncryptedSecretStore
-from backend.catti_api.db_compat import create_database_connection
+from backend.catti_api.db_compat import (
+    close_postgres_connection_pool,
+    create_database_connection,
+)
 from backend.catti_api.migration import (
     ensure_official_prompt_current_uniqueness,
     ensure_processing_task_idempotency_uniqueness,
@@ -2000,15 +2003,18 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
-        if stop_event is not None:
-            stop_event.set()
-        if worker_task is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(worker_task), timeout=3)
-            except asyncio.TimeoutError:
-                worker_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker_task
+        try:
+            if stop_event is not None:
+                stop_event.set()
+            if worker_task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker_task), timeout=3)
+                except asyncio.TimeoutError:
+                    worker_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker_task
+        finally:
+            close_postgres_connection_pool()
 
 
 async def run_embedded_task_worker(stop_event: asyncio.Event) -> None:
