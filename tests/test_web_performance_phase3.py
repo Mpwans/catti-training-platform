@@ -420,6 +420,86 @@ def test_bootstrap_batches_subscription_pending_counts(tmp_path, monkeypatch):
     assert metric["sql_query_count"] == 16
 
 
+def test_bootstrap_batches_recent_run_results_without_mixing_runs(tmp_path, monkeypatch):
+    app_module = configure_app(tmp_path, monkeypatch)
+    client = TestClient(app_module.app)
+    register(client)
+    connection = app_module.connect()
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        owner_id = app_module.row(
+            connection,
+            "SELECT id FROM users WHERE email = ?",
+            ("phase3@example.test",),
+        )["id"]
+        created_at = "2026-08-11T00:00:00+00:00"
+        for index in range(3):
+            attempt_id = f"phase5-attempt-{index}"
+            run_id = f"phase5-run-{index}"
+            connection.execute(
+                """INSERT INTO attempts
+                (id, material_id, revision_id, owner_id, text, duration_seconds,
+                 created_at, answer_mode, segment_translations_json)
+                VALUES (?, ?, ?, ?, '', 0, ?, 'full', '[]')""",
+                (
+                    attempt_id,
+                    f"phase5-material-{index}",
+                    f"phase5-revision-{index}",
+                    owner_id,
+                    created_at,
+                ),
+            )
+            connection.execute(
+                """INSERT INTO evaluation_runs
+                (id, attempt_id, material_id, revision_id, preset_id,
+                 selected_provider_ids, status, snapshot_json, created_at,
+                 prompt_snapshot)
+                VALUES (?, ?, ?, ?, 'preset', '[]', 'completed', '{}', ?, '')""",
+                (
+                    run_id,
+                    attempt_id,
+                    f"phase5-material-{index}",
+                    f"phase5-revision-{index}",
+                    f"2026-08-11T00:00:0{index}+00:00",
+                ),
+            )
+        for result_id, run_id in (
+            ("phase5-result-0-a", "phase5-run-0"),
+            ("phase5-result-0-b", "phase5-run-0"),
+            ("phase5-result-2-a", "phase5-run-2"),
+        ):
+            connection.execute(
+                """INSERT INTO model_results
+                (id, evaluation_run_id, provider_id, provider_label, model_name,
+                 status, total_score, dimensions_json, issues_json, strengths_json,
+                 summary, created_at)
+                VALUES (?, ?, 'provider', 'provider', 'model', 'completed', 90,
+                        '{}', '[]', '[]', '', ?)""",
+                (result_id, run_id, created_at),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with capture_web_performance_logs(app_module) as records:
+        response = client.get("/api/bootstrap")
+    assert response.status_code == 200
+    runs = {run["id"]: run for run in response.json()["recentRuns"]}
+    assert {run_id: len(run["results"]) for run_id, run in runs.items()} == {
+        "phase5-run-0": 2,
+        "phase5-run-1": 0,
+        "phase5-run-2": 1,
+    }
+    for run_id, run in runs.items():
+        assert all(
+            result["evaluation_run_id"] == run_id for result in run["results"]
+        )
+
+    metric = web_performance_record(records, "/api/bootstrap")
+    # Three runs share one result preload instead of three per-run queries.
+    assert metric["sql_query_count"] == 16
+
+
 def test_translation_list_batches_current_snapshot_payloads(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     client = TestClient(app_module.app)

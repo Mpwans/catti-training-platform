@@ -5417,8 +5417,19 @@ def bootstrap() -> dict[str, Any]:
                 JOIN attempts ON attempts.id = evaluation_runs.attempt_id
                 WHERE attempts.owner_id = ? ORDER BY evaluation_runs.created_at DESC LIMIT 8
             """, (OWNER_ID,))
+            results_by_run = {str(run["id"]): [] for run in recent_runs}
+            if recent_runs:
+                run_ids = [str(run["id"]) for run in recent_runs]
+                run_placeholders = ", ".join("?" for _ in run_ids)
+                for result in rows(
+                    connection,
+                    f"""SELECT * FROM model_results
+                    WHERE evaluation_run_id IN ({run_placeholders})""",
+                    tuple(run_ids),
+                ):
+                    results_by_run[str(result["evaluation_run_id"])].append(result)
             for run in recent_runs:
-                run["results"] = rows(connection, "SELECT * FROM model_results WHERE evaluation_run_id = ?", (run["id"],))
+                run["results"] = results_by_run[str(run["id"])]
     finally:
         connection.close()
     payload = {"owner": owner or {"id": CURRENT_OWNER_ID.get(), "display_name": "本地用户", "role": "learner"}, "materials": materials, "sources": source_rows, "providers": providers, "terms": terms, "translations": translations, "reviewItems": reviews, "prompts": prompts, "subscriptions": subscriptions, "subscriptionItems": subscription_items, "recentRuns": recent_runs}
