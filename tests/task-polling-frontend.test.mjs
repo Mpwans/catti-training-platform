@@ -128,8 +128,25 @@ test("evaluation submission moves queued worker work into the background task ce
   assert.match(app, /pollTaskResult<Evaluation>/);
   assert.match(app, /`\/api\/v1\/tasks\/\$\{taskId\}`/);
   assert.match(app, /评阅任务已转入后台/);
-  assert.match(app, /upsertTaskCenterTask\(queuedTaskCenterItem\(response\.task, "evaluation"\)\)/);
+  assert.match(app, /queuedTaskCenterItem\(response\.task, "evaluation"/);
   assert.match(app, /evaluationTaskControllerRef\.current\?\.abort\(\)/);
+});
+
+test("queued evaluation leaves the task center closed until the user opens it", async () => {
+  const app = await readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8");
+  const queuedBranchStart = app.indexOf('if ("queued" in response && response.queued) {');
+  const queuedBranchEnd = app.indexOf("\n      const evaluation = response;", queuedBranchStart);
+
+  assert.ok(queuedBranchStart >= 0, "expected the queued evaluation branch");
+  assert.ok(queuedBranchEnd > queuedBranchStart, "expected the queued branch boundary");
+  assert.doesNotMatch(
+    app.slice(queuedBranchStart, queuedBranchEnd),
+    /setTaskCenterOpen\(/,
+  );
+  assert.match(
+    app.slice(queuedBranchStart, queuedBranchEnd),
+    /评阅任务已转入后台/,
+  );
 });
 
 test("evaluation background polling is cleaned up when the application unmounts", async () => {
@@ -139,4 +156,15 @@ test("evaluation background polling is cleaned up when the application unmounts"
     app,
     /evaluationTaskControllerRef\.current\?\.abort\(\);\s*taskMonitorControllersRef\.current\.forEach/,
   );
+});
+
+test("active evaluation tasks survive task-center refreshes and resume monitoring", async () => {
+  const app = await readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8");
+
+  assert.match(app, /mergeTaskCenterItems\(current, result\.items \?\? \[\]\)/);
+  assert.match(app, /catti-active-tasks:/);
+  assert.match(app, /const monitorEvaluationTask = useCallback/);
+  assert.match(app, /task\.kind !== "evaluation" \|\| !isActiveBackgroundTask\(task\)/);
+  assert.match(app, /evaluationInProgress/);
+  assert.match(app, /后台评阅未完成：/);
 });

@@ -182,6 +182,20 @@ test("translation and admin views keep useful data visible while they synchroniz
   assert.match(css, /\.admin-refreshing\s*\{/);
 });
 
+test("admin submissions can be explicitly refreshed for the current review status", async () => {
+  const accountAdmin = await readFile(
+    new URL("../app/account-admin.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(
+    accountAdmin,
+    /onClick=\{\(\) => void load\("submissions", \{ force: true \}\)\}/,
+  );
+  assert.match(accountAdmin, /disabled=\{submissionsRefreshing\}/);
+  assert.match(accountAdmin, /submissionsRefreshing \? "刷新中…" : "刷新"/);
+});
+
 test("workspace actions update the visible list before background confirmation", async () => {
   const app = await readFile(
     new URL("../app/catti-app.tsx", import.meta.url),

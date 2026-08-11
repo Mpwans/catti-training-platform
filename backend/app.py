@@ -26,6 +26,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Callable, Literal
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 import aiohttp
@@ -40,7 +41,7 @@ from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 import keyring
 from keyring.errors import KeyringError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from pypdf import PdfReader
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -420,16 +421,20 @@ def resolved_task_mode(
     database_url: str | None,
     enable_embedded_worker: bool,
 ) -> str:
-    """Resolve cloud task execution without requiring a second web service.
+    """Resolve task execution without requiring a second local process.
 
-    A dedicated worker remains the preferred deployment shape.  Render's free
-    web service, however, is often intentionally configured as ``inline``
-    because there is no second process.  In that cloud-only case we promote it
-    to the durable queue plus an in-process worker so long model calls do not
-    remain attached to a Cloudflare request.
+    Local installations need the same durable behavior as the hosted app: a
+    model review must survive navigation and remain visible in the task center.
+    A dedicated worker remains the default for an unconfigured cloud database,
+    while a local SQLite installation starts the embedded worker by default.
+    An explicit ``inline`` setting remains available for compatibility.
     """
 
-    mode = (configured_mode or ("worker" if database_url else "inline")).strip().lower()
+    mode = (configured_mode or "").strip().lower()
+    if not mode:
+        if database_url:
+            return "worker"
+        return "embedded" if enable_embedded_worker else "inline"
     if mode == "inline" and database_url and enable_embedded_worker:
         return "embedded"
     return mode
@@ -462,6 +467,7 @@ def task_center_item(connection: Any, task: dict[str, Any]) -> dict[str, Any]:
     max_attempts = max(1, int(task.get("max_attempts") or 1))
     completed_units = 0
     total_units = 0
+    task_context: dict[str, Any] | None = None
 
     # Evaluation tasks have stable run ids derived from their processing task
     # id, so we can report completed model calls without exposing task payloads.
@@ -473,11 +479,19 @@ def task_center_item(connection: Any, task: dict[str, Any]) -> dict[str, Any]:
         provider_ids = payload.get("provider_ids")
         if isinstance(provider_ids, list):
             total_units = len({str(provider_id) for provider_id in provider_ids if provider_id})
+        material_id = payload.get("material_id")
+        translation_record_id = payload.get("translation_record_id")
+        if isinstance(material_id, str) and material_id:
+            task_context = {"material_id": material_id}
+            if isinstance(translation_record_id, str) and translation_record_id:
+                task_context["translation_record_id"] = translation_record_id
         if total_units:
             run_id = f"run_{hashlib.sha256(str(task.get('id') or '').encode('utf-8')).hexdigest()[:20]}"
             completed_units = int(
                 connection.execute(
-                    "SELECT COUNT(*) FROM model_results WHERE evaluation_run_id = ?",
+                    """SELECT COUNT(*) FROM model_results
+                    WHERE evaluation_run_id = ?
+                      AND status IN ('completed', 'failed')""",
                     (run_id,),
                 ).fetchone()[0]
                 or 0
@@ -513,6 +527,7 @@ def task_center_item(connection: Any, task: dict[str, Any]) -> dict[str, Any]:
         "error": task.get("error"),
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
+        "context": task_context,
     }
 
 
@@ -837,7 +852,9 @@ CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, display_name TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL,
   email TEXT, password_hash TEXT, is_active INTEGER NOT NULL DEFAULT 1,
   username TEXT, avatar_key TEXT, status TEXT NOT NULL DEFAULT 'active',
-  email_verified INTEGER NOT NULL DEFAULT 1, last_login_at TEXT, updated_at TEXT
+  email_verified INTEGER NOT NULL DEFAULT 1, last_login_at TEXT, updated_at TEXT,
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', timer_default_seconds INTEGER NOT NULL DEFAULT 3600,
+  timer_default_initialized_at TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -948,6 +965,20 @@ CREATE TABLE IF NOT EXISTS practice_drafts (
   client_version TEXT, updated_at TEXT NOT NULL, UNIQUE(owner_id, material_id, revision_id, context_key),
   FOREIGN KEY(material_id) REFERENCES materials(id), FOREIGN KEY(revision_id) REFERENCES material_revisions(id)
 );
+CREATE TABLE IF NOT EXISTS training_sessions (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, client_session_id TEXT NOT NULL,
+  status TEXT NOT NULL, timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  duration_ms INTEGER NOT NULL, elapsed_ms INTEGER NOT NULL DEFAULT 0,
+  last_resumed_at TEXT, last_heartbeat_at TEXT, lease_expires_at TEXT,
+  paused_at TEXT, completed_at TEXT, version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, client_session_id), FOREIGN KEY(owner_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS training_daily_summaries (
+  owner_id TEXT NOT NULL, local_date TEXT NOT NULL, elapsed_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL, PRIMARY KEY(owner_id, local_date),
+  FOREIGN KEY(owner_id) REFERENCES users(id)
+);
 CREATE TABLE IF NOT EXISTS translation_revisions (
   id TEXT PRIMARY KEY, translation_id TEXT NOT NULL, owner_id TEXT NOT NULL, version INTEGER NOT NULL,
   text TEXT NOT NULL, answer_mode TEXT NOT NULL DEFAULT 'full', segment_translations_json TEXT NOT NULL DEFAULT '[]',
@@ -1047,6 +1078,9 @@ CREATE INDEX IF NOT EXISTS idx_review_events_item ON review_events(review_item_i
 CREATE INDEX IF NOT EXISTS idx_subscription_items_status ON subscription_items(owner_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user_expiry ON sessions(user_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_practice_drafts_owner_material ON practice_drafts(owner_id, material_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_training_sessions_owner_updated ON training_sessions(owner_id, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_training_sessions_one_open ON training_sessions(owner_id) WHERE status IN ('running', 'paused');
+CREATE INDEX IF NOT EXISTS idx_training_daily_summaries_owner_date ON training_daily_summaries(owner_id, local_date);
 CREATE INDEX IF NOT EXISTS idx_translation_records_owner_updated ON translation_records(owner_id, archived, updated_at);
 CREATE INDEX IF NOT EXISTS idx_translation_revisions_record ON translation_revisions(translation_id, version);
 CREATE INDEX IF NOT EXISTS idx_reference_generation_material ON reference_generation_runs(owner_id, material_id, created_at);
@@ -1083,7 +1117,8 @@ PDF_CLEANUP_PROMPT_V1 = """你是日语训练材料版面清洗助手。区分�
 
 REVIEW_OUTPUT_CONTRACT = """每条 issues 必须严格包含这些字段：
 {"severity":"minor","category":"准确性","source_quote":"原文中的原样连续子串","target_quote":"考生译文中的原样连续子串","reason":"中文原因","suggestion":"中文修改建议","confidence":0.85,"segment_id":null}
-source_quote 和 target_quote 禁止用概括、改写或参考译文代替，必须能在本次原文和考生译文中逐字找到。除确属漏译或增译而不存在对应文本外，两项均不得为空；无法提供可定位证据时不要创建该问题。"""
+source_quote 和 target_quote 禁止用概括、改写或参考译文代替，必须能在本次原文和考生译文中逐字找到。除确属漏译或增译而不存在对应文本外，两项均不得为空；无法提供可定位证据时不要创建该问题。
+strengths 必须是 JSON 字符串数组；即使只有一条优点也必须写成 ["具体优点"]，没有优点时写 []，不得返回单个字符串或对象。"""
 
 
 def table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
@@ -1323,6 +1358,9 @@ def apply_schema_migrations(connection: sqlite3.Connection) -> None:
         ensure_column(connection, "users", "email_verified", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(connection, "users", "last_login_at", "TEXT")
         ensure_column(connection, "users", "updated_at", "TEXT")
+        ensure_column(connection, "users", "timezone", "TEXT NOT NULL DEFAULT 'Asia/Shanghai'")
+        ensure_column(connection, "users", "timer_default_seconds", "INTEGER NOT NULL DEFAULT 3600")
+        ensure_column(connection, "users", "timer_default_initialized_at", "TEXT")
         ensure_column(connection, "sessions", "csrf_token", "TEXT")
         ensure_column(connection, "sessions", "user_agent", "TEXT")
         ensure_column(connection, "sessions", "ip_hash", "TEXT")
@@ -1540,6 +1578,10 @@ def _run_custom_initialization(connection: Any) -> None:
     ensure_column(connection, "users", "email", "TEXT")
     ensure_column(connection, "users", "password_hash", "TEXT")
     ensure_column(connection, "users", "is_active", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "users", "timezone", "TEXT NOT NULL DEFAULT 'Asia/Shanghai'")
+    ensure_column(connection, "users", "timer_default_seconds", "INTEGER NOT NULL DEFAULT 3600")
+    ensure_column(connection, "users", "timer_default_initialized_at", "TEXT")
+    ensure_column(connection, "training_sessions", "timezone", "TEXT NOT NULL DEFAULT 'Asia/Shanghai'")
     ensure_column(connection, "attempts", "answer_mode", "TEXT NOT NULL DEFAULT 'full'")
     ensure_column(connection, "attempts", "segment_translations_json", "TEXT")
     ensure_column(connection, "provider_profiles", "secret_ref", "TEXT")
@@ -1854,8 +1896,57 @@ class LoginInput(BaseModel):
 
 
 class ProfileUpdateInput(BaseModel):
-    username: str = Field(min_length=3, max_length=15, pattern=r"^[a-z][a-z0-9_]{2,14}$")
-    display_name: str = Field(min_length=1, max_length=80)
+    model_config = ConfigDict(extra="forbid")
+
+    username: str | None = Field(default=None, min_length=3, max_length=15, pattern=r"^[a-z][a-z0-9_]{2,14}$")
+    display_name: str | None = Field(default=None, min_length=1, max_length=80)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    timer_default_seconds: int | None = Field(default=None, ge=60, le=14_400)
+    # An old browser may import its local timer preference exactly once.  It
+    # never accepts historical elapsed time, so daily statistics stay server-owned.
+    legacy_timer_default_seconds: int | None = Field(default=None, ge=60, le=14_400)
+
+
+class TrainingSessionStartInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_session_id: str = Field(min_length=1, max_length=180)
+    # The browser may send the currently displayed duration when starting, but
+    # the persisted account preference remains the source of truth.
+    duration_seconds: int | None = Field(
+        default=None,
+        ge=60,
+        le=14_400,
+    )
+    expected_version: int | None = Field(default=None, ge=0)
+
+
+class TrainingExpectedVersionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1)
+
+
+class TrainingStateSyncInput(BaseModel):
+    """A lightweight heartbeat/state refresh with no client timing fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_session_id: str | None = Field(default=None, min_length=1, max_length=180)
+    session_id: str | None = Field(default=None, min_length=1, max_length=100)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class TrainingPreferencesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    timer_default_seconds: int | None = Field(default=None, ge=60, le=14_400)
+    legacy_timer_default_seconds: int | None = Field(
+        default=None,
+        ge=60,
+        le=14_400,
+    )
 
 
 class PasswordUpdateInput(BaseModel):
@@ -2145,6 +2236,9 @@ def public_user(user: dict[str, Any]) -> dict[str, Any]:
         "avatar_key": user.get("avatar_key"),
         "last_login_at": user.get("last_login_at"),
         "created_at": user.get("created_at"),
+        "timezone": str(user.get("timezone") or TRAINING_DEFAULT_TIMEZONE),
+        "timer_default_seconds": training_default_seconds_for_user(user),
+        "timer_default_initialized": bool(user.get("timer_default_initialized_at")),
     }
 
 
@@ -2739,6 +2833,10 @@ def get_my_processing_task(task_id: str) -> dict[str, Any]:
         "SELECT * FROM processing_tasks WHERE id = ? AND owner_id = ?",
         (task_id, OWNER_ID),
     )
+    if task:
+        task_summary = task_center_item(connection, task)
+        task["progress"] = task_summary["progress"]
+        task["context"] = task_summary["context"]
     connection.close()
     if not task:
         raise HTTPException(status_code=404, detail="未找到任务")
@@ -2844,20 +2942,65 @@ def get_my_profile(request: Request) -> dict[str, Any]:
 @app.patch("/api/v1/me")
 def update_my_profile(payload: ProfileUpdateInput, request: Request) -> dict[str, Any]:
     connection = connect()
-    existing = row(connection, "SELECT id FROM users WHERE username = ? AND id != ?", (payload.username, OWNER_ID))
+    before = current_user(connection)
+    if not before:
+        connection.close()
+        raise HTTPException(status_code=404, detail="未找到当前账号")
+    username = payload.username if payload.username is not None else before.get("username")
+    display_name = (
+        payload.display_name.strip()
+        if payload.display_name is not None
+        else str(before.get("display_name") or "")
+    )
+    if not username:
+        username = unique_username(
+            connection,
+            username_candidate(
+                before.get("email"), display_name, str(CURRENT_OWNER_ID.get() or "")
+            ),
+            str(CURRENT_OWNER_ID.get() or ""),
+        )
+    existing = row(
+        connection,
+        "SELECT id FROM users WHERE username = ? AND id != ?",
+        (username, OWNER_ID),
+    )
     if existing:
         connection.close()
         raise HTTPException(
             status_code=409,
             detail={"code": "username_taken", "message": "该用户名已被使用"},
         )
-    before = current_user(connection)
-    if not before:
-        connection.close()
-        raise HTTPException(status_code=404, detail="未找到当前账号")
+    timezone_name = (
+        validate_training_timezone(payload.timezone)
+        if payload.timezone is not None
+        else training_timezone_name(before)
+    )
+    timer_default = training_default_seconds_for_user(before)
+    timer_initialized_at = before.get("timer_default_initialized_at")
+    updated_at = now()
+    if payload.timer_default_seconds is not None:
+        timer_default = payload.timer_default_seconds
+        timer_initialized_at = updated_at
+    elif (
+        payload.legacy_timer_default_seconds is not None
+        and not timer_initialized_at
+    ):
+        timer_default = payload.legacy_timer_default_seconds
+        timer_initialized_at = updated_at
     connection.execute(
-        "UPDATE users SET username = ?, display_name = ?, updated_at = ? WHERE id = ?",
-        (payload.username, payload.display_name.strip(), now(), OWNER_ID),
+        """UPDATE users SET username = ?, display_name = ?, timezone = ?,
+           timer_default_seconds = ?, timer_default_initialized_at = ?,
+           updated_at = ? WHERE id = ?""",
+        (
+            username,
+            display_name,
+            timezone_name,
+            timer_default,
+            timer_initialized_at,
+            updated_at,
+            OWNER_ID,
+        ),
     )
     after = current_user(connection)
     audit_log(
@@ -2866,13 +3009,757 @@ def update_my_profile(payload: ProfileUpdateInput, request: Request) -> dict[str
         "user",
         str(CURRENT_OWNER_ID.get() or ""),
         "用户更新账号资料",
-        before={"username": before.get("username"), "display_name": before.get("display_name")},
-        after={"username": after.get("username"), "display_name": after.get("display_name")} if after else None,
+        before={
+            "username": before.get("username"),
+            "display_name": before.get("display_name"),
+            "timezone": before.get("timezone"),
+            "timer_default_seconds": training_default_seconds_for_user(before),
+        },
+        after={
+            "username": after.get("username"),
+            "display_name": after.get("display_name"),
+            "timezone": after.get("timezone"),
+            "timer_default_seconds": training_default_seconds_for_user(after),
+        } if after else None,
         request_id=request_id_for(request),
     )
     connection.commit()
     connection.close()
     return public_user(after or before)
+
+
+@app.patch("/api/v1/me/training-preferences")
+def update_my_training_preferences(
+    payload: TrainingPreferencesInput, request: Request
+) -> dict[str, Any]:
+    """Persist timer defaults without mutating an active timer session."""
+
+    connection = connect()
+    try:
+        before = current_user(connection)
+        if not before:
+            raise HTTPException(status_code=404, detail="未找到当前账号")
+        timezone_name = (
+            validate_training_timezone(payload.timezone)
+            if payload.timezone is not None
+            else training_timezone_name(before)
+        )
+        timer_default = training_default_seconds_for_user(before)
+        timer_initialized_at = before.get("timer_default_initialized_at")
+        updated_at = now()
+        if payload.timer_default_seconds is not None:
+            timer_default = payload.timer_default_seconds
+            timer_initialized_at = updated_at
+        elif (
+            payload.legacy_timer_default_seconds is not None
+            and not timer_initialized_at
+        ):
+            timer_default = payload.legacy_timer_default_seconds
+            timer_initialized_at = updated_at
+        connection.execute(
+            """UPDATE users SET timezone = ?, timer_default_seconds = ?,
+               timer_default_initialized_at = ?, updated_at = ? WHERE id = ?""",
+            (
+                timezone_name,
+                timer_default,
+                timer_initialized_at,
+                updated_at,
+                OWNER_ID,
+            ),
+        )
+        after = current_user(connection) or before
+        audit_log(
+            connection,
+            "user.training_preferences_updated",
+            "user",
+            str(CURRENT_OWNER_ID.get() or ""),
+            "用户更新训练计时偏好",
+            before={
+                "timezone": before.get("timezone"),
+                "timer_default_seconds": training_default_seconds_for_user(before),
+            },
+            after={
+                "timezone": after.get("timezone"),
+                "timer_default_seconds": training_default_seconds_for_user(after),
+            },
+            request_id=request_id_for(request),
+        )
+        connection.commit()
+        return {
+            "timezone": training_timezone_name(after),
+            "timer_default_seconds": training_default_seconds_for_user(after),
+            "timer_default_initialized": bool(
+                after.get("timer_default_initialized_at")
+            ),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+TRAINING_DEFAULT_TIMEZONE = "Asia/Shanghai"
+TRAINING_DEFAULT_DURATION_SECONDS = 60 * 60
+TRAINING_MIN_DURATION_SECONDS = 60
+TRAINING_MAX_DURATION_SECONDS = 4 * 60 * 60
+TRAINING_HEARTBEAT_SECONDS = 30
+TRAINING_LEASE_SECONDS = 90
+TRAINING_OPEN_STATUSES = ("running", "paused")
+
+
+def training_now() -> datetime:
+    """The only clock used to accrue training time; tests may replace it."""
+
+    return datetime.now(timezone.utc)
+
+
+def training_owner_id() -> str:
+    return str(CURRENT_OWNER_ID.get() or "")
+
+
+def training_utc_text(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def parse_training_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def training_default_seconds_for_user(user: dict[str, Any] | None) -> int:
+    try:
+        value = int((user or {}).get("timer_default_seconds"))
+    except (TypeError, ValueError):
+        value = TRAINING_DEFAULT_DURATION_SECONDS
+    return min(TRAINING_MAX_DURATION_SECONDS, max(TRAINING_MIN_DURATION_SECONDS, value))
+
+
+def validate_training_timezone(value: str) -> str:
+    candidate = str(value or "").strip()
+    if not candidate:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_timezone", "message": "时区必须是有效的 IANA 时区名称"},
+        )
+    try:
+        ZoneInfo(candidate)
+    except ZoneInfoNotFoundError as error:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_timezone", "message": "时区必须是有效的 IANA 时区名称"},
+        ) from error
+    return candidate
+
+
+def training_timezone_name(user: dict[str, Any] | None) -> str:
+    candidate = str((user or {}).get("timezone") or TRAINING_DEFAULT_TIMEZONE).strip()
+    try:
+        ZoneInfo(candidate)
+    except ZoneInfoNotFoundError:
+        return TRAINING_DEFAULT_TIMEZONE
+    return candidate
+
+
+def training_session_timezone_name(
+    session: dict[str, Any], user: dict[str, Any]
+) -> str:
+    candidate = str(session.get("timezone") or training_timezone_name(user)).strip()
+    try:
+        ZoneInfo(candidate)
+    except ZoneInfoNotFoundError:
+        return training_timezone_name(user)
+    return candidate
+
+
+def training_milliseconds_between(start: datetime, end: datetime) -> int:
+    if end <= start:
+        return 0
+    delta = end - start
+    return (
+        delta.days * 86_400_000
+        + delta.seconds * 1_000
+        + delta.microseconds // 1_000
+    )
+
+
+def training_daily_parts(
+    start: datetime, end: datetime, timezone_name: str
+) -> dict[str, int]:
+    """Split a UTC interval into local calendar days using the session snapshot."""
+
+    if end <= start:
+        return {}
+    zone = ZoneInfo(timezone_name)
+    cursor = start
+    parts: dict[str, int] = {}
+    while cursor < end:
+        local_cursor = cursor.astimezone(zone)
+        next_local_date = local_cursor.date() + timedelta(days=1)
+        next_midnight = datetime(
+            next_local_date.year,
+            next_local_date.month,
+            next_local_date.day,
+            tzinfo=zone,
+        ).astimezone(timezone.utc)
+        segment_end = min(end, next_midnight)
+        milliseconds = training_milliseconds_between(cursor, segment_end)
+        if milliseconds:
+            local_date = local_cursor.date().isoformat()
+            parts[local_date] = parts.get(local_date, 0) + milliseconds
+        cursor = segment_end
+    return parts
+
+
+def training_settlement(
+    session: dict[str, Any], until: datetime, user: dict[str, Any]
+) -> dict[str, Any]:
+    """Calculate, without writing, the unpersisted running interval."""
+
+    empty = {
+        "elapsed_ms": 0,
+        "daily_parts": {},
+        "settled_at": until,
+        "should_pause": False,
+    }
+    if session.get("status") != "running":
+        return empty
+    started_at = parse_training_time(session.get("last_resumed_at"))
+    lease_expires_at = parse_training_time(session.get("lease_expires_at"))
+    duration_ms = max(0, int(session.get("duration_ms") or 0))
+    elapsed_ms = max(0, int(session.get("elapsed_ms") or 0))
+    if started_at is None or lease_expires_at is None:
+        return {**empty, "should_pause": True}
+    if elapsed_ms >= duration_ms:
+        return {**empty, "settled_at": started_at, "should_pause": True}
+    if until < started_at:
+        return empty
+    duration_expires_at = started_at + timedelta(
+        milliseconds=duration_ms - elapsed_ms
+    )
+    settled_at = min(until, lease_expires_at, duration_expires_at)
+    interval_ms = training_milliseconds_between(started_at, settled_at)
+    return {
+        "elapsed_ms": interval_ms,
+        "daily_parts": training_daily_parts(
+            started_at,
+            settled_at,
+            training_session_timezone_name(session, user),
+        ),
+        "settled_at": settled_at,
+        "should_pause": until >= min(lease_expires_at, duration_expires_at),
+    }
+
+
+def record_training_daily_parts(
+    connection: Any,
+    owner_id: str,
+    parts: dict[str, int],
+    updated_at: datetime,
+) -> None:
+    timestamp = training_utc_text(updated_at)
+    for local_date, elapsed_ms in parts.items():
+        if elapsed_ms <= 0:
+            continue
+        connection.execute(
+            """INSERT INTO training_daily_summaries
+            (owner_id, local_date, elapsed_ms, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(owner_id, local_date) DO UPDATE SET
+              elapsed_ms = elapsed_ms + excluded.elapsed_ms,
+              updated_at = excluded.updated_at""",
+            (owner_id, local_date, elapsed_ms, timestamp),
+        )
+
+
+def training_open_session(connection: Any) -> dict[str, Any] | None:
+    return row(
+        connection,
+        """SELECT * FROM training_sessions
+        WHERE owner_id = ? AND status IN ('running', 'paused')
+        ORDER BY updated_at DESC, created_at DESC LIMIT 1""",
+        (training_owner_id(),),
+    )
+
+
+def training_session_for_owner(
+    connection: Any, session_id: str
+) -> dict[str, Any] | None:
+    return row(
+        connection,
+        "SELECT * FROM training_sessions WHERE id = ? AND owner_id = ?",
+        (session_id, training_owner_id()),
+    )
+
+
+def lock_training_owner(connection: Any) -> dict[str, Any]:
+    """Serialize a user's timer writes on both SQLite and PostgreSQL."""
+
+    if getattr(connection, "dialect", "sqlite") == "postgresql":
+        user = row(
+            connection,
+            "SELECT * FROM users WHERE id = ? FOR UPDATE",
+            (OWNER_ID,),
+        )
+    else:
+        connection.execute("BEGIN IMMEDIATE")
+        user = current_user(connection)
+    if not user:
+        raise HTTPException(status_code=404, detail="未找到当前账号")
+    return user
+
+
+def raise_training_conflict(message: str = "训练计时状态已变化，请刷新后重试") -> None:
+    raise HTTPException(
+        status_code=409,
+        detail={"code": "training_state_conflict", "message": message},
+    )
+
+
+def require_open_training_session(
+    connection: Any, session_id: str
+) -> dict[str, Any]:
+    session = training_session_for_owner(connection, session_id)
+    if not session or session.get("status") not in TRAINING_OPEN_STATUSES:
+        raise_training_conflict("训练会话已结束或在其他页面发生变化，请刷新后重试")
+    return session
+
+
+def assert_training_version(session: dict[str, Any], expected_version: int) -> None:
+    if int(session.get("version") or 0) != expected_version:
+        raise_training_conflict()
+
+
+def pause_training_at_boundary(
+    connection: Any,
+    user: dict[str, Any],
+    session: dict[str, Any],
+    current: datetime,
+) -> dict[str, Any]:
+    """Persist a lease/duration cutoff exactly once and leave a paused session."""
+
+    settlement = training_settlement(session, current, user)
+    if not settlement["should_pause"]:
+        return session
+    owner_id = training_owner_id()
+    record_training_daily_parts(
+        connection, owner_id, settlement["daily_parts"], current
+    )
+    elapsed_ms = int(session.get("elapsed_ms") or 0) + int(
+        settlement["elapsed_ms"]
+    )
+    cursor = connection.execute(
+        """UPDATE training_sessions
+        SET status = 'paused', elapsed_ms = ?, last_resumed_at = NULL,
+            lease_expires_at = NULL, paused_at = ?, version = ?, updated_at = ?
+        WHERE id = ? AND owner_id = ? AND version = ? AND status = 'running'""",
+        (
+            elapsed_ms,
+            training_utc_text(settlement["settled_at"]),
+            int(session.get("version") or 0) + 1,
+            training_utc_text(current),
+            session["id"],
+            owner_id,
+            session["version"],
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise_training_conflict()
+    return training_session_for_owner(connection, session["id"]) or session
+
+
+def training_state_payload(
+    connection: Any,
+    user: dict[str, Any],
+    session: dict[str, Any] | None,
+    current: datetime,
+) -> dict[str, Any]:
+    user_timezone = training_timezone_name(user)
+    today_date = current.astimezone(ZoneInfo(user_timezone)).date().isoformat()
+    summary = row(
+        connection,
+        """SELECT elapsed_ms FROM training_daily_summaries
+        WHERE owner_id = ? AND local_date = ?""",
+        (training_owner_id(), today_date),
+    )
+    virtual = (
+        training_settlement(session, current, user)
+        if session and session.get("status") == "running"
+        else {"elapsed_ms": 0, "daily_parts": {}, "should_pause": False}
+    )
+    today_elapsed_ms = int((summary or {}).get("elapsed_ms") or 0) + int(
+        virtual["daily_parts"].get(today_date, 0)
+    )
+    if session is None:
+        duration_ms = training_default_seconds_for_user(user) * 1_000
+        timer = {
+            "id": None,
+            "session_id": None,
+            "client_session_id": None,
+            "status": "idle",
+            "version": 0,
+            "timezone": user_timezone,
+            "duration_seconds": duration_ms // 1_000,
+            "elapsed_ms": 0,
+            "elapsed_seconds": 0,
+            "remaining_ms": duration_ms,
+            "remaining_seconds": duration_ms // 1_000,
+            "last_heartbeat_at": None,
+            "lease_expires_at": None,
+            "updated_at": None,
+        }
+    else:
+        duration_ms = max(0, int(session.get("duration_ms") or 0))
+        elapsed_ms = min(
+            duration_ms,
+            max(0, int(session.get("elapsed_ms") or 0))
+            + int(virtual["elapsed_ms"]),
+        )
+        remaining_ms = max(0, duration_ms - elapsed_ms)
+        timer = {
+            "id": session["id"],
+            "session_id": session["id"],
+            "client_session_id": session.get("client_session_id"),
+            "status": "paused" if virtual.get("should_pause") else session["status"],
+            "version": int(session.get("version") or 0),
+            "timezone": training_session_timezone_name(session, user),
+            "duration_seconds": duration_ms // 1_000,
+            "elapsed_ms": elapsed_ms,
+            "elapsed_seconds": elapsed_ms // 1_000,
+            "remaining_ms": remaining_ms,
+            "remaining_seconds": (remaining_ms + 999) // 1_000,
+            "last_heartbeat_at": session.get("last_heartbeat_at"),
+            "lease_expires_at": session.get("lease_expires_at"),
+            "updated_at": session.get("updated_at"),
+        }
+    return {
+        "server_now": training_utc_text(current),
+        "timezone": user_timezone,
+        "default_duration_seconds": training_default_seconds_for_user(user),
+        "heartbeat_interval_seconds": TRAINING_HEARTBEAT_SECONDS,
+        "lease_seconds": TRAINING_LEASE_SECONDS,
+        "timer": timer,
+        # Keep the compact fields at the top level for the global shell.  The
+        # nested object remains useful to callers that need millisecond totals.
+        "local_date": today_date,
+        "today_training_ms": today_elapsed_ms,
+        "today_training_seconds": today_elapsed_ms // 1_000,
+        "today": {
+            "local_date": today_date,
+            "elapsed_ms": today_elapsed_ms,
+            "elapsed_seconds": today_elapsed_ms // 1_000,
+        },
+    }
+
+
+def locked_training_state() -> dict[str, Any]:
+    connection = connect()
+    try:
+        user = lock_training_owner(connection)
+        session = training_open_session(connection)
+        current = training_now()
+        if session and session.get("status") == "running":
+            session = pause_training_at_boundary(connection, user, session, current)
+        state = training_state_payload(connection, user, session, current)
+        connection.commit()
+        return state
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.get("/api/v1/training/state")
+def get_training_state() -> dict[str, Any]:
+    return locked_training_state()
+
+
+@app.post("/api/v1/training/sessions")
+def start_training_session(payload: TrainingSessionStartInput) -> dict[str, Any]:
+    connection = connect()
+    try:
+        user = lock_training_owner(connection)
+        current = training_now()
+        existing = row(
+            connection,
+            """SELECT * FROM training_sessions
+            WHERE owner_id = ? AND client_session_id = ?""",
+            (training_owner_id(), payload.client_session_id),
+        )
+        if existing:
+            open_session = training_open_session(connection)
+            if open_session and open_session.get("status") == "running":
+                open_session = pause_training_at_boundary(
+                    connection, user, open_session, current
+                )
+            state = training_state_payload(connection, user, open_session, current)
+            connection.commit()
+            return {
+                "created": False,
+                "idempotent": True,
+                "idempotent_session_id": existing["id"],
+                **state,
+            }
+        open_session = training_open_session(connection)
+        if open_session and open_session.get("status") == "running":
+            open_session = pause_training_at_boundary(
+                connection, user, open_session, current
+            )
+        if open_session:
+            state = training_state_payload(connection, user, open_session, current)
+            connection.commit()
+            return {
+                "created": False,
+                "idempotent": False,
+                "reused_open_session": True,
+                **state,
+            }
+        session_id = identifier("training")
+        timestamp = training_utc_text(current)
+        session_timezone = training_timezone_name(user)
+        connection.execute(
+            """INSERT INTO training_sessions
+            (id, owner_id, client_session_id, status, timezone, duration_ms,
+             elapsed_ms, last_resumed_at, last_heartbeat_at, lease_expires_at,
+             paused_at, completed_at, version, created_at, updated_at)
+            VALUES (?, ?, ?, 'running', ?, ?, 0, ?, ?, ?, NULL, NULL, 1, ?, ?)""",
+            (
+                session_id,
+                training_owner_id(),
+                payload.client_session_id,
+                session_timezone,
+                training_default_seconds_for_user(user) * 1_000,
+                timestamp,
+                timestamp,
+                training_utc_text(
+                    current + timedelta(seconds=TRAINING_LEASE_SECONDS)
+                ),
+                timestamp,
+                timestamp,
+            ),
+        )
+        session = training_session_for_owner(connection, session_id)
+        state = training_state_payload(connection, user, session, current)
+        connection.commit()
+        return {"created": True, "idempotent": False, **state}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/v1/training/sessions/{session_id}/pause")
+def pause_training_session(
+    session_id: str, payload: TrainingExpectedVersionInput
+) -> dict[str, Any]:
+    connection = connect()
+    try:
+        user = lock_training_owner(connection)
+        session = require_open_training_session(connection, session_id)
+        current = training_now()
+        assert_training_version(session, payload.expected_version)
+        if session and session.get("status") == "running":
+            session = pause_training_at_boundary(connection, user, session, current)
+        if session.get("status") == "running":
+            settlement = training_settlement(session, current, user)
+            record_training_daily_parts(
+                connection, training_owner_id(), settlement["daily_parts"], current
+            )
+            elapsed_ms = int(session.get("elapsed_ms") or 0) + int(
+                settlement["elapsed_ms"]
+            )
+            cursor = connection.execute(
+                """UPDATE training_sessions
+                SET status = 'paused', elapsed_ms = ?, last_resumed_at = NULL,
+                    lease_expires_at = NULL, paused_at = ?, version = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ? AND version = ?""",
+                (
+                    elapsed_ms,
+                    training_utc_text(current),
+                    int(session["version"]) + 1,
+                    training_utc_text(current),
+                    session_id,
+                    training_owner_id(),
+                    session["version"],
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise_training_conflict()
+            session = require_open_training_session(connection, session_id)
+        state = training_state_payload(connection, user, session, current)
+        connection.commit()
+        return {"operation": "paused", **state}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/v1/training/sessions/{session_id}/resume")
+def resume_training_session(
+    session_id: str, payload: TrainingExpectedVersionInput
+) -> dict[str, Any]:
+    connection = connect()
+    try:
+        user = lock_training_owner(connection)
+        session = require_open_training_session(connection, session_id)
+        current = training_now()
+        assert_training_version(session, payload.expected_version)
+        if session.get("status") == "running":
+            session = pause_training_at_boundary(connection, user, session, current)
+        if session.get("status") == "paused":
+            cursor = connection.execute(
+                """UPDATE training_sessions
+                SET status = 'running', last_resumed_at = ?,
+                    last_heartbeat_at = ?, lease_expires_at = ?, paused_at = NULL,
+                    version = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ? AND version = ? AND status = 'paused'""",
+                (
+                    training_utc_text(current),
+                    training_utc_text(current),
+                    training_utc_text(
+                        current + timedelta(seconds=TRAINING_LEASE_SECONDS)
+                    ),
+                    int(session["version"]) + 1,
+                    training_utc_text(current),
+                    session_id,
+                    training_owner_id(),
+                    session["version"],
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise_training_conflict()
+            session = require_open_training_session(connection, session_id)
+        state = training_state_payload(connection, user, session, current)
+        connection.commit()
+        return {"operation": "resumed", **state}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/v1/training/sessions/{session_id}/reset")
+def reset_training_session(
+    session_id: str, payload: TrainingExpectedVersionInput
+) -> dict[str, Any]:
+    """End one timer after accounting time; a later start uses the new default."""
+
+    connection = connect()
+    try:
+        user = lock_training_owner(connection)
+        session = require_open_training_session(connection, session_id)
+        current = training_now()
+        assert_training_version(session, payload.expected_version)
+        if session.get("status") == "running":
+            session = pause_training_at_boundary(connection, user, session, current)
+        elapsed_ms = int(session.get("elapsed_ms") or 0)
+        if session.get("status") == "running":
+            settlement = training_settlement(session, current, user)
+            record_training_daily_parts(
+                connection, training_owner_id(), settlement["daily_parts"], current
+            )
+            elapsed_ms += int(settlement["elapsed_ms"])
+        cursor = connection.execute(
+            """UPDATE training_sessions
+            SET status = 'completed', elapsed_ms = ?, last_resumed_at = NULL,
+                lease_expires_at = NULL, completed_at = ?, version = ?, updated_at = ?
+            WHERE id = ? AND owner_id = ? AND version = ?
+              AND status IN ('running', 'paused')""",
+            (
+                elapsed_ms,
+                training_utc_text(current),
+                int(session["version"]) + 1,
+                training_utc_text(current),
+                session_id,
+                training_owner_id(),
+                session["version"],
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise_training_conflict()
+        state = training_state_payload(connection, user, None, current)
+        connection.commit()
+        return {"operation": "reset", **state}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/v1/training/state/sync")
+def sync_training_state(payload: TrainingStateSyncInput) -> dict[str, Any]:
+    """Return state for idle/paused timers and renew a running timer's lease.
+
+    A heartbeat deliberately needs no elapsed timestamp or optimistic version:
+    it is safe under the per-owner lock and lets a freshly reloaded page adopt
+    the account's one active timer.  Explicit user actions remain versioned.
+    """
+
+    connection = connect()
+    try:
+        user = lock_training_owner(connection)
+        current = training_now()
+        if payload.session_id is not None:
+            session = require_open_training_session(connection, payload.session_id)
+        else:
+            session = training_open_session(connection)
+        if (
+            session is not None
+            and payload.expected_version is not None
+        ):
+            assert_training_version(session, payload.expected_version)
+        if session and session.get("status") == "running":
+            session = pause_training_at_boundary(connection, user, session, current)
+        if session and session.get("status") == "running":
+            settlement = training_settlement(session, current, user)
+            record_training_daily_parts(
+                connection, training_owner_id(), settlement["daily_parts"], current
+            )
+            elapsed_ms = int(session.get("elapsed_ms") or 0) + int(
+                settlement["elapsed_ms"]
+            )
+            cursor = connection.execute(
+                """UPDATE training_sessions
+                SET elapsed_ms = ?, last_resumed_at = ?, last_heartbeat_at = ?,
+                    lease_expires_at = ?, version = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ? AND version = ? AND status = 'running'""",
+                (
+                    elapsed_ms,
+                    training_utc_text(current),
+                    training_utc_text(current),
+                    training_utc_text(
+                        current + timedelta(seconds=TRAINING_LEASE_SECONDS)
+                    ),
+                    int(session["version"]) + 1,
+                    training_utc_text(current),
+                    session["id"],
+                    training_owner_id(),
+                    session["version"],
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise_training_conflict()
+            session = training_session_for_owner(connection, session["id"])
+        state = training_state_payload(connection, user, session, current)
+        connection.commit()
+        return {"operation": "synced", **state}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 @app.post("/api/v1/me/avatar")
@@ -3455,6 +4342,8 @@ def material_summary_payload(
         "source_name": source["name"] if source else None,
         "current_text": (revision or {}).get("preview") or "",
         "current_revision_id": material["current_revision_id"],
+        "created_at": material.get("created_at"),
+        "updated_at": material.get("updated_at"),
         "revision": (
             {
                 "version": revision["version"],
@@ -3582,6 +4471,8 @@ def material_summary_payloads(
                 "source_name": source_names.get(str(material.get("source_id") or "")),
                 "current_text": (revision or {}).get("preview") or "",
                 "current_revision_id": material.get("current_revision_id"),
+                "created_at": material.get("created_at"),
+                "updated_at": material.get("updated_at"),
                 "revision": (
                     {
                         "version": revision["version"],
@@ -9146,6 +10037,90 @@ def enrich_issue_locations(issues: list[dict[str, Any]], source: str, target: st
     return issues
 
 
+REVIEW_STRENGTH_ALIASES = (
+    "strengths",
+    "positives",
+    "positive",
+    "advantages",
+    "highlights",
+    "pros",
+    "优点",
+    "亮点",
+)
+FEEDBACK_TEXT_KEYS = (
+    "items",
+    "text",
+    "content",
+    "description",
+    "detail",
+    "message",
+    "value",
+    "label",
+    "summary",
+)
+FEEDBACK_LIST_PREFIX = re.compile(r"^\s*(?:[-*•●▪◦]|(?:\d+|[一二三四五六七八九十]+)[.、）)])\s*")
+
+
+def normalize_feedback_strings(value: Any) -> list[str]:
+    """Return a stable text-list contract for permissive model JSON outputs."""
+
+    items: list[str] = []
+
+    def collect(candidate: Any) -> None:
+        if isinstance(candidate, BaseModel):
+            candidate = candidate.model_dump()
+        if isinstance(candidate, str):
+            text = candidate.strip()
+            if not text:
+                return
+            # Some compatible relays serialize a JSON array into a string.
+            # Decode only containers so ordinary prose is never reparsed.
+            if text[:1] in "[{":
+                try:
+                    decoded = json.loads(text)
+                except json.JSONDecodeError:
+                    decoded = None
+                if isinstance(decoded, (dict, list)):
+                    collect(decoded)
+                    return
+            lines = [
+                FEEDBACK_LIST_PREFIX.sub("", line).strip()
+                for line in text.splitlines()
+            ]
+            items.extend(line for line in lines if line)
+            return
+        if isinstance(candidate, dict):
+            for key in REVIEW_STRENGTH_ALIASES + FEEDBACK_TEXT_KEYS:
+                if key in candidate:
+                    collect(candidate[key])
+                    return
+            return
+        if isinstance(candidate, (list, tuple, set)):
+            for item in candidate:
+                collect(item)
+
+    collect(value)
+    normalized = list(dict.fromkeys(item for item in items if item))
+    # Earlier normalization treated a scalar string as an iterable and stored
+    # one item per character. Recover that shape too, regardless of provider.
+    if len(normalized) > 1 and all(len(item.strip()) <= 1 for item in normalized):
+        collapsed = "".join(normalized).strip()
+        return [collapsed] if collapsed else []
+    return normalized
+
+
+def evaluation_strengths(data: dict[str, Any]) -> list[str]:
+    """Read the canonical field first, then common third-party aliases."""
+
+    for key in REVIEW_STRENGTH_ALIASES:
+        if key not in data:
+            continue
+        strengths = normalize_feedback_strings(data[key])
+        if strengths:
+            return strengths
+    return []
+
+
 def normalize_result(data: Any) -> dict[str, Any]:
     if isinstance(data, BaseModel):
         data = data.model_dump()
@@ -9182,7 +10157,13 @@ def normalize_result(data: Any) -> dict[str, Any]:
     total = data.get("total_score")
     if not isinstance(total, (int, float)):
         total = scores["accuracy"] * 0.35 + scores["completeness"] * 0.2 + scores["expression"] * 0.25 + scores["style"] * 0.1 + scores["terminology"] * 0.1
-    return {"total_score": max(0, min(100, float(total))), "dimensions": scores, "issues": clean_issues, "strengths": [str(value) for value in data.get("strengths", [])], "summary": str(data.get("summary", ""))}
+    return {
+        "total_score": max(0, min(100, float(total))),
+        "dimensions": scores,
+        "issues": clean_issues,
+        "strengths": evaluation_strengths(data),
+        "summary": str(data.get("summary", "")),
+    }
 
 
 def parse_model_json(content: str) -> dict[str, Any]:
@@ -9204,7 +10185,11 @@ def parse_model_json(content: str) -> dict[str, Any]:
 
 def normalized_provider_base(provider_type: str, configured_base: str | None) -> str:
     defaults = {"openai": "https://api.openai.com/v1", "deepseek": "https://api.deepseek.com"}
-    base_url = (configured_base or defaults.get(provider_type) or "").rstrip("/")
+    base_url = str(configured_base or defaults.get(provider_type) or "").strip().rstrip("/")
+    # Users often paste the endpoint shown in a relay's documentation rather
+    # than its API root. Store the root so request construction never produces
+    # `/chat/completions/chat/completions` or `/responses/responses`.
+    base_url = re.sub(r"/(?:chat/completions|responses)$", "", base_url, flags=re.IGNORECASE)
     if provider_type == "deepseek" and base_url.endswith("/v1"):
         # DeepSeek's native endpoint is /chat/completions under its root base.
         # Accept an old /v1 entry but normalize it to the documented base.
@@ -9218,6 +10203,128 @@ def provider_base_url(provider: dict[str, Any]) -> str:
     return normalized_provider_base(provider.get("provider_type", "openai_compatible"), provider.get("base_url"))
 
 
+def provider_request_base_url(provider: dict[str, Any]) -> str:
+    """Return the API root selected for this one compatibility attempt."""
+
+    override = provider.get("_request_base_url")
+    if override:
+        return normalized_provider_base(
+            provider.get("provider_type", "openai_compatible"),
+            str(override),
+        )
+    return provider_base_url(provider)
+
+
+def versioned_api_root_candidate(provider: dict[str, Any]) -> str | None:
+    """Offer ``/v1`` once for a bare OpenAI-compatible host.
+
+    The configured URL remains the primary request target.  Some relays publish
+    both a dashboard at the bare host and their OpenAI-compatible API under
+    ``/v1``; trying this candidate only after a protocol or endpoint failure
+    lets us recover those configurations without breaking relays whose API
+    intentionally lives at the host root.
+    """
+
+    if provider.get("provider_type") == "deepseek":
+        return None
+    base_url = provider_base_url(provider)
+    parsed = urlparse(base_url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or (parsed.hostname or "").lower() == "api.deepseek.com"
+        or parsed.path.rstrip("/")
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return f"{base_url.rstrip('/')}/v1"
+
+
+def use_versioned_api_root_candidate(provider: dict[str, Any]) -> bool:
+    """Switch an in-flight request to its one safe alternate API root."""
+
+    candidate = versioned_api_root_candidate(provider)
+    if not candidate or provider_request_base_url(provider) == candidate:
+        return False
+    provider["_request_base_url"] = candidate
+    return True
+
+
+class ProviderHTTPError(ValueError):
+    """A stable representation of an upstream OpenAI-shaped HTTP failure."""
+
+    def __init__(
+        self,
+        api_label: str,
+        status_code: int,
+        detail: str,
+        *,
+        content_type: str = "",
+    ) -> None:
+        self.api_label = api_label
+        self.status_code = status_code
+        self.detail = detail
+        self.content_type = content_type
+        super().__init__(f"{api_label} HTTP {status_code}：{detail}")
+
+
+def upstream_content_type(response: Any) -> str:
+    headers = getattr(response, "headers", {}) or {}
+    return str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
+
+
+def upstream_error_detail(response: Any) -> str:
+    """Extract a concise error without leaking a relay's HTML error document."""
+
+    content_type = upstream_content_type(response)
+    text = str(getattr(response, "text", "") or "").strip()
+    looks_like_html = "text/html" in content_type or bool(
+        re.search(r"<(?:!doctype|html|head|body)\b", text, re.IGNORECASE)
+    )
+    if looks_like_html:
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:240] if title_match else ""
+        return f"上游网关返回 HTML 错误页{f'（{title}）' if title else ''}"
+    payload: Any = None
+    try:
+        payload = response.json()
+    except (ValueError, TypeError, AttributeError):
+        pass
+    if isinstance(payload, dict):
+        error_payload = payload.get("error", payload)
+        if isinstance(error_payload, dict):
+            message = error_payload.get("message") or error_payload.get("detail")
+            code = error_payload.get("code") or error_payload.get("type")
+            if message:
+                return f"{message}（{code}）"[:700] if code else str(message)[:700]
+        elif error_payload:
+            return str(error_payload)[:700]
+        for key in ("detail", "message"):
+            if payload.get(key):
+                return str(payload[key])[:700]
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    return cleaned[:700] or str(getattr(response, "reason_phrase", "") or "上游服务请求失败")
+
+
+def upstream_json(response: Any, api_label: str) -> dict[str, Any]:
+    """Decode a successful upstream response and reject proxy pages explicitly."""
+
+    try:
+        payload = response.json()
+    except (ValueError, TypeError, AttributeError) as error:
+        content_type = upstream_content_type(response)
+        detail = upstream_error_detail(response)
+        if "HTML 错误页" in detail:
+            raise ValueError(f"{api_label} 返回了 HTML 页面而不是模型 JSON；{detail}") from error
+        type_label = content_type.split(";", 1)[0] or "未知 Content-Type"
+        raise ValueError(f"{api_label} 返回的响应不是有效 JSON（{type_label}）") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{api_label} 返回的 JSON 顶层不是对象")
+    return payload
+
+
 def readable_model_error(error: Exception, timeout_seconds: int | None = None) -> str:
     """Turn transport/JSON failures into stable learner-facing diagnostics."""
     if isinstance(error, httpx.TimeoutException):
@@ -9225,12 +10332,20 @@ def readable_model_error(error: Exception, timeout_seconds: int | None = None) -
         return f"请求超时（{seconds} 秒）" if seconds else "请求超时"
     if isinstance(error, httpx.ConnectError):
         return "无法连接模型服务，请检查 Base URL、网络或代理设置"
+    if is_provider_transport_disconnect(error):
+        return "中转服务在返回响应前断开连接；系统已尝试兼容请求与标准 API 根路径，请稍后重试"
     if isinstance(error, json.JSONDecodeError):
         return f"模型返回的内容不是有效 JSON（第 {error.lineno} 行第 {error.colno} 列）"
+    if isinstance(error, ProviderHTTPError):
+        if error.status_code in {408, 524}:
+            return f"中转站等待上游模型超时（HTTP {error.status_code}）；已尝试兼容请求，建议稍后重试或调高中转站超时限制"
+        if error.status_code in {502, 503, 504, 520, 521, 522, 523}:
+            return f"中转站上游网关暂时不可用（HTTP {error.status_code}）；已尝试兼容请求，请稍后重试"
+        return str(error)[:700]
     if is_reasoning_exhaustion(error):
         return "模型把输出额度耗尽在推理内容中；已自动关闭推理并增加一次输出额度后仍未生成最终 JSON"
     if is_responses_transport_fallback_error(error):
-        return "中转服务的 Responses API 网关不可用；已自动改用 Chat Completions 兼容接口后仍未成功"
+        return "中转服务的 Responses API 网关不可用；已依次尝试精简请求、标准 API 根路径和 Chat Completions 兼容接口后仍未成功"
     message = str(error).strip()
     normalized = message.lower()
     if "temperature" in normalized and any(
@@ -9440,9 +10555,13 @@ def responses_completion_payload(
     payload: dict[str, Any] = {
         "model": provider["model"],
         "input": input_messages,
-        "max_output_tokens": max_tokens,
-        "store": False,
     }
+    if provider.get("_use_legacy_responses_max_tokens"):
+        payload["max_tokens"] = max_tokens
+    else:
+        payload["max_output_tokens"] = max_tokens
+    if not provider.get("_omit_responses_store"):
+        payload["store"] = False
     if instructions:
         payload["instructions"] = instructions
     if should_send_reasoning_effort(provider):
@@ -9452,6 +10571,23 @@ def responses_completion_payload(
     return payload
 
 
+def model_text_part(value: Any) -> str:
+    """Read the text shapes used by OpenAI and common compatible relays."""
+
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return ""
+    text = value.get("text")
+    if isinstance(text, str):
+        return text
+    if isinstance(text, dict):
+        nested = text.get("value") or text.get("text")
+        return nested if isinstance(nested, str) else ""
+    value_text = value.get("value")
+    return value_text if isinstance(value_text, str) else ""
+
+
 async def raw_chat_completion(
     provider: dict[str, Any],
     api_key: str,
@@ -9459,7 +10595,7 @@ async def raw_chat_completion(
     max_tokens: int = 3000,
     json_mode: bool = False,
 ) -> str:
-    base_url = provider_base_url(provider)
+    base_url = provider_request_base_url(provider)
     if not base_url:
         raise ValueError("该模型未配置 Base URL")
     active_messages = messages_with_json_instruction(messages) if json_mode else messages
@@ -9480,19 +10616,21 @@ async def raw_chat_completion(
                 json=response_payload,
             )
             if response.is_error:
-                detail = response.text[:1200].strip()
-                raise ValueError(
-                    f"Responses API HTTP {response.status_code}：{detail or response.reason_phrase}"
+                raise ProviderHTTPError(
+                    "Responses API",
+                    response.status_code,
+                    upstream_error_detail(response),
+                    content_type=upstream_content_type(response),
                 )
-            result = response.json()
+            result = upstream_json(response, "Responses API")
         content = result.get("output_text")
         if not content:
             content = "".join(
-                str(part.get("text", ""))
+                model_text_part(part)
                 for item in result.get("output", [])
                 if isinstance(item, dict) and item.get("type") == "message"
                 for part in item.get("content", [])
-                if isinstance(part, dict) and part.get("type") == "output_text"
+                if isinstance(part, dict) and part.get("type") in {"output_text", "text"}
             )
         if not isinstance(content, str) or not content.strip():
             raise ValueError(
@@ -9513,17 +10651,30 @@ async def raw_chat_completion(
             json=payload,
         )
         if response.is_error:
-            detail = response.text[:1200].strip()
-            raise ValueError(f"HTTP {response.status_code}：{detail or response.reason_phrase}")
-        response_payload = response.json()
-        choice = (response_payload.get("choices") or [{}])[0]
+            raise ProviderHTTPError(
+                "Chat Completions API",
+                response.status_code,
+                upstream_error_detail(response),
+                content_type=upstream_content_type(response),
+            )
+        response_payload = upstream_json(response, "Chat Completions API")
+        choices = response_payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("Chat Completions API 响应缺少 choices[0]")
+        choice = choices[0]
         message = choice.get("message") or {}
+        if not isinstance(message, dict):
+            message = {}
         content = message.get("content")
         if isinstance(content, list):
             content = "".join(
-                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                model_text_part(part)
                 for part in content
             )
+        if not content:
+            # Older OpenAI-compatible APIs sometimes expose completion text on
+            # the choice itself even when serving the chat endpoint.
+            content = choice.get("text")
     if not isinstance(content, str) or not content.strip():
         finish_reason = choice.get("finish_reason", "unknown")
         raise ValueError(
@@ -9568,6 +10719,55 @@ def is_structured_output_compatibility_error(error: Exception) -> bool:
     )
 
 
+RELAY_GATEWAY_STATUS_CODES = frozenset(
+    {500, 502, 503, 504, 520, 521, 522, 523, 524}
+)
+
+
+def is_provider_transport_disconnect(error: Exception) -> bool:
+    """Detect a relay that closes a request before it can return HTTP JSON."""
+
+    if isinstance(error, (httpx.RemoteProtocolError, httpx.ReadError)):
+        return True
+    message = str(error).lower()
+    return any(
+        marker in message
+        for marker in (
+            "server disconnected without sending a response",
+            "connection reset by peer",
+            "connection was reset",
+            "remote protocol error",
+        )
+    )
+
+
+def is_responses_compact_retry_error(error: Exception) -> bool:
+    """Whether a Responses request should be retried with optional fields removed."""
+
+    if is_provider_transport_disconnect(error):
+        return True
+    if isinstance(error, ProviderHTTPError):
+        return (
+            error.api_label == "Responses API"
+            and error.status_code in RELAY_GATEWAY_STATUS_CODES
+        )
+    message = str(error).lower()
+    return any(f"http {status}" in message for status in RELAY_GATEWAY_STATUS_CODES)
+
+
+def is_api_root_compatibility_error(error: Exception) -> bool:
+    """Whether a bare relay host is worth retrying through its standard ``/v1`` root."""
+
+    if is_provider_transport_disconnect(error):
+        return True
+    if isinstance(error, ProviderHTTPError):
+        return error.status_code in {404, 405, *RELAY_GATEWAY_STATUS_CODES}
+    message = str(error).lower()
+    if any(f"http {status}" in message for status in (404, 405, *RELAY_GATEWAY_STATUS_CODES)):
+        return True
+    return "html" in message or "choices[0]" in message
+
+
 def is_responses_transport_fallback_error(error: Exception) -> bool:
     """Whether an alternate Chat Completions request is worth one retry.
 
@@ -9577,20 +10777,33 @@ def is_responses_transport_fallback_error(error: Exception) -> bool:
     practical compatibility fallback without retrying a completed response.
     """
 
+    if is_provider_transport_disconnect(error):
+        return True
+    if isinstance(error, ProviderHTTPError):
+        return error.api_label == "Responses API" and error.status_code in {
+            404, 405, *RELAY_GATEWAY_STATUS_CODES,
+        }
     message = str(error).lower()
     return any(
         f"responses api http {status}" in message
-        for status in (404, 405, 502, 503, 504)
+        for status in (404, 405, *RELAY_GATEWAY_STATUS_CODES)
     ) or ("/responses" in message and "not found" in message)
 
 
 def is_chat_gateway_timeout(error: Exception) -> bool:
     """Identify an upstream 5xx returned by a Chat Completions relay."""
 
+    if isinstance(error, ProviderHTTPError):
+        return error.api_label == "Chat Completions API" and error.status_code in {
+            *RELAY_GATEWAY_STATUS_CODES,
+        }
     message = str(error).lower()
     if "responses api" in message:
         return False
-    return any(f"http {status}" in message for status in (502, 503, 504))
+    return any(
+        f"http {status}" in message
+        for status in RELAY_GATEWAY_STATUS_CODES
+    )
 
 
 def expanded_reasoning_retry_budget(max_tokens: int) -> int:
@@ -9630,19 +10843,23 @@ async def portable_json_completion(
     active_messages = messages_with_json_instruction(messages)
     use_json_mode = True
     active_max_tokens = relay_structured_output_budget(active_provider, max_tokens)
-    seen_attempts: set[tuple[str, bool, bool, bool, bool, bool, int, bool, bool]] = set()
+    seen_attempts: set[tuple[Any, ...]] = set()
     last_error: Exception | None = None
 
     for _ in range(9):
         signature = (
             resolved_provider_api_style(active_provider),
+            provider_request_base_url(active_provider),
             use_json_mode,
             bool(active_provider.get("_omit_temperature")),
             bool(active_provider.get("_omit_reasoning_effort")),
             bool(active_provider.get("_omit_thinking")),
             bool(active_provider.get("_use_legacy_max_tokens")),
+            bool(active_provider.get("_use_legacy_responses_max_tokens")),
+            bool(active_provider.get("_omit_responses_store")),
             active_max_tokens,
             bool(active_provider.get("_retried_reasoning_exhaustion")),
+            bool(active_provider.get("_retried_responses_compact")),
             bool(active_provider.get("_retried_relay_gateway")),
         )
         if signature in seen_attempts:
@@ -9670,6 +10887,29 @@ async def portable_json_completion(
                 active_provider["_omit_reasoning_effort"] = True
                 continue
             if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_parameter_error(error, "reasoning")
+                and not active_provider.get("_omit_reasoning_effort")
+            ):
+                # Responses sends this as ``reasoning: {effort: ...}``, so a
+                # relay can reject it without ever mentioning reasoning_effort.
+                active_provider["_omit_reasoning_effort"] = True
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_parameter_error(error, "max_output_tokens")
+                and not active_provider.get("_use_legacy_responses_max_tokens")
+            ):
+                active_provider["_use_legacy_responses_max_tokens"] = True
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_parameter_error(error, "store")
+                and not active_provider.get("_omit_responses_store")
+            ):
+                active_provider["_omit_responses_store"] = True
+                continue
+            if (
                 is_deepseek_family(active_provider)
                 and is_parameter_error(error, "thinking")
                 and not active_provider.get("_omit_thinking")
@@ -9692,6 +10932,27 @@ async def portable_json_completion(
                 # matters after the compact gateway retry below, where we try
                 # the older field first to match older OpenAI-compatible APIs.
                 active_provider["_use_legacy_max_tokens"] = False
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_responses_compact_retry_error(error)
+                and not active_provider.get("_retried_responses_compact")
+            ):
+                # A successful short connection probe does not prove that a
+                # relay can forward a long structured Responses request with
+                # reasoning and text.format. Keep the Responses protocol, but
+                # remove those optional fields before considering Chat.
+                active_provider["_retried_responses_compact"] = True
+                active_provider["_omit_reasoning_effort"] = True
+                active_max_tokens = min(
+                    active_max_tokens,
+                    RELAY_GATEWAY_RETRY_MAX_TOKENS,
+                )
+                use_json_mode = False
+                continue
+            if is_api_root_compatibility_error(error) and use_versioned_api_root_candidate(
+                active_provider
+            ):
                 continue
             if (
                 resolved_provider_api_style(active_provider) == "responses"
@@ -9753,15 +11014,18 @@ async def portable_text_completion(
     """Run a lightweight compatibility fallback for connection checks."""
 
     active_provider = dict(provider)
-    seen_attempts: set[tuple[str, bool, bool, bool, bool]] = set()
+    seen_attempts: set[tuple[Any, ...]] = set()
     last_error: Exception | None = None
     for _ in range(6):
         signature = (
             resolved_provider_api_style(active_provider),
+            provider_request_base_url(active_provider),
             bool(active_provider.get("_omit_temperature")),
             bool(active_provider.get("_omit_reasoning_effort")),
             bool(active_provider.get("_omit_thinking")),
             bool(active_provider.get("_use_legacy_max_tokens")),
+            bool(active_provider.get("_use_legacy_responses_max_tokens")),
+            bool(active_provider.get("_omit_responses_store")),
         )
         if signature in seen_attempts:
             break
@@ -9786,6 +11050,27 @@ async def portable_text_completion(
                 active_provider["_omit_reasoning_effort"] = True
                 continue
             if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_parameter_error(error, "reasoning")
+                and not active_provider.get("_omit_reasoning_effort")
+            ):
+                active_provider["_omit_reasoning_effort"] = True
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_parameter_error(error, "max_output_tokens")
+                and not active_provider.get("_use_legacy_responses_max_tokens")
+            ):
+                active_provider["_use_legacy_responses_max_tokens"] = True
+                continue
+            if (
+                resolved_provider_api_style(active_provider) == "responses"
+                and is_parameter_error(error, "store")
+                and not active_provider.get("_omit_responses_store")
+            ):
+                active_provider["_omit_responses_store"] = True
+                continue
+            if (
                 is_deepseek_family(active_provider)
                 and is_parameter_error(error, "thinking")
                 and not active_provider.get("_omit_thinking")
@@ -9798,6 +11083,10 @@ async def portable_text_completion(
                 and not active_provider.get("_use_legacy_max_tokens")
             ):
                 active_provider["_use_legacy_max_tokens"] = True
+                continue
+            if is_api_root_compatibility_error(error) and use_versioned_api_root_candidate(
+                active_provider
+            ):
                 continue
             if (
                 resolved_provider_api_style(active_provider) == "responses"
@@ -10439,6 +11728,81 @@ def save_review_card(connection: sqlite3.Connection, material_id: str, attempt_i
     )
 
 
+def persist_evaluation_provider_result(
+    connection: Any,
+    *,
+    provider: dict[str, Any],
+    output: dict[str, Any],
+    run_id: str,
+    material_id: str,
+    attempt_id: str,
+    source_text: str,
+    target_text: str,
+    segments: list[dict[str, Any]],
+    answers: dict[str, str],
+    processing_task_id: str | None,
+) -> dict[str, Any]:
+    """Store one completed provider call so task progress can advance safely."""
+
+    result_id = processing_identifier("result", provider["id"])
+    if output.get("error"):
+        stored = {
+            "id": result_id,
+            "evaluation_run_id": run_id,
+            "provider_id": provider["id"],
+            "provider_label": provider["label"],
+            "model_name": provider["model"],
+            "status": "failed",
+            "total_score": None,
+            "dimensions_json": "{}",
+            "issues_json": "[]",
+            "strengths_json": "[]",
+            "summary": output["error"],
+            "created_at": now(),
+        }
+    else:
+        issues = enrich_issue_locations(
+            output["issues"], source_text, target_text, segments, answers
+        )
+        stored = {
+            "id": result_id,
+            "evaluation_run_id": run_id,
+            "provider_id": provider["id"],
+            "provider_label": provider["label"],
+            "model_name": provider["model"],
+            "status": "completed",
+            "total_score": output["total_score"],
+            "dimensions_json": json.dumps(output["dimensions"], ensure_ascii=False),
+            "issues_json": json.dumps(issues, ensure_ascii=False),
+            "strengths_json": json.dumps(output["strengths"], ensure_ascii=False),
+            "summary": output["summary"],
+            "created_at": now(),
+        }
+    if processing_task_id is not None:
+        connection.execute(
+            "DELETE FROM model_results WHERE id = ? AND status != 'completed'",
+            (result_id,),
+        )
+    cursor = connection.execute(
+        "INSERT OR IGNORE INTO model_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        tuple(stored.values()),
+    )
+    if cursor.rowcount != 1:
+        return row(connection, "SELECT * FROM model_results WHERE id = ?", (result_id,)) or stored
+    if stored["status"] == "completed":
+        for issue in issues:
+            save_review_card(
+                connection,
+                material_id,
+                attempt_id,
+                issue,
+                provider["label"],
+                source_text,
+                target_text,
+            )
+    return stored
+
+
 EVALUATION_REUSE_KEYS = (
     "source",
     "target",
@@ -10664,43 +12028,40 @@ async def perform_evaluation(payload: EvaluationInput) -> dict[str, Any]:
     connection.commit()
     connection.close()
 
-    provider_outputs = []
+    stored_results = list(carried_results) + completed_provider_results
     for provider in providers_to_call:
         assert_processing_lease()
         output = await call_provider(provider, f"{preset['body']}{review_instruction}", source_for_review, target_for_review, reference["text"] if reference else "", material["language_pair"])
         assert_processing_lease()
-        provider_outputs.append((provider, output))
+        connection = connect()
+        try:
+            begin_fenced_business_write(connection)
+            stored_results.append(
+                persist_evaluation_provider_result(
+                    connection,
+                    provider=provider,
+                    output=output,
+                    run_id=run_id,
+                    material_id=material["id"],
+                    attempt_id=attempt_id,
+                    source_text=revision["text"],
+                    target_text=payload.text,
+                    segments=segments,
+                    answers=answers,
+                    processing_task_id=processing_task_id,
+                )
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     assert_processing_lease()
     connection = connect()
     try:
         begin_fenced_business_write(connection)
-        stored_results = list(carried_results) + completed_provider_results
-        for provider, output in provider_outputs:
-            result_id = processing_identifier("result", provider["id"])
-            if output.get("error"):
-                stored = {"id": result_id, "evaluation_run_id": run_id, "provider_id": provider["id"], "provider_label": provider["label"], "model_name": provider["model"], "status": "failed", "total_score": None, "dimensions_json": "{}", "issues_json": "[]", "strengths_json": "[]", "summary": output["error"], "created_at": now()}
-            else:
-                output["issues"] = enrich_issue_locations(output["issues"], revision["text"], payload.text, segments, answers)
-                stored = {"id": result_id, "evaluation_run_id": run_id, "provider_id": provider["id"], "provider_label": provider["label"], "model_name": provider["model"], "status": "completed", "total_score": output["total_score"], "dimensions_json": json.dumps(output["dimensions"], ensure_ascii=False), "issues_json": json.dumps(output["issues"], ensure_ascii=False), "strengths_json": json.dumps(output["strengths"], ensure_ascii=False), "summary": output["summary"], "created_at": now()}
-            if processing_task_id is not None:
-                connection.execute(
-                    "DELETE FROM model_results WHERE id = ? AND status != 'completed'",
-                    (result_id,),
-                )
-            cursor = connection.execute(
-                "INSERT OR IGNORE INTO model_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                tuple(stored.values()),
-            )
-            if cursor.rowcount == 1:
-                if stored["status"] == "completed":
-                    for issue in output["issues"]:
-                        save_review_card(connection, material["id"], attempt_id, issue, provider["label"], revision["text"], payload.text)
-                stored_results.append(stored)
-            else:
-                existing = row(connection, "SELECT * FROM model_results WHERE id = ?", (result_id,))
-                if existing:
-                    stored_results.append(existing)
         aggregate = aggregate_results(stored_results)
         connection.execute("UPDATE evaluation_runs SET status = ? WHERE id = ?", ("completed" if aggregate["status"] == "completed" else "failed", run_id))
         if payload.translation_record_id:

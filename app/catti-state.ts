@@ -3,6 +3,120 @@ export type EvaluationLike = {
   report: { status?: string };
 };
 
+export type TimeSortOrder = "newest" | "oldest";
+
+export function sortByTimestamp<T>(
+  items: readonly T[],
+  order: TimeSortOrder,
+  getTimestamp: (item: T) => string | null | undefined,
+): T[] {
+  const direction = order === "newest" ? -1 : 1;
+  return items
+    .map((item, index) => ({
+      item,
+      index,
+      timestamp: Date.parse(getTimestamp(item) || ""),
+    }))
+    .sort((first, second) => {
+      const firstMissing = Number.isNaN(first.timestamp);
+      const secondMissing = Number.isNaN(second.timestamp);
+      if (firstMissing !== secondMissing) return firstMissing ? 1 : -1;
+      const difference = (first.timestamp - second.timestamp) * direction;
+      return difference || first.index - second.index;
+    })
+    .map(({ item }) => item);
+}
+
+export function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize: number,
+) {
+  const safePageSize = Math.max(1, Math.floor(pageSize));
+  const totalPages = Math.max(1, Math.ceil(items.length / safePageSize));
+  const page = Math.min(totalPages, Math.max(1, Math.floor(requestedPage) || 1));
+  const start = (page - 1) * safePageSize;
+  return {
+    items: items.slice(start, start + safePageSize),
+    page,
+    pageSize: safePageSize,
+    totalItems: items.length,
+    totalPages,
+  };
+}
+
+export type BackgroundTaskSnapshot = {
+  id: string;
+  status: string;
+  created_at?: string;
+  updated_at?: string;
+};
+
+export function isActiveBackgroundTask(task: Pick<BackgroundTaskSnapshot, "status">) {
+  return task.status === "queued" || task.status === "running";
+}
+
+function backgroundTaskUpdatedAt(task: BackgroundTaskSnapshot) {
+  const timestamp = Date.parse(task.updated_at || task.created_at || "");
+  return Number.isNaN(timestamp) ? null : timestamp;
+}
+
+function backgroundTaskStatusRank(status: string) {
+  if (["completed", "failed", "cancelled"].includes(status)) return 3;
+  if (status === "running") return 2;
+  if (status === "queued") return 1;
+  return 0;
+}
+
+function newerTaskSnapshot<T extends BackgroundTaskSnapshot>(
+  current: T,
+  incoming: T,
+) {
+  const currentUpdatedAt = backgroundTaskUpdatedAt(current);
+  const incomingUpdatedAt = backgroundTaskUpdatedAt(incoming);
+  if (
+    currentUpdatedAt !== null &&
+    incomingUpdatedAt !== null &&
+    currentUpdatedAt !== incomingUpdatedAt
+  ) {
+    return incomingUpdatedAt > currentUpdatedAt
+      ? { ...current, ...incoming }
+      : { ...incoming, ...current };
+  }
+  if (backgroundTaskStatusRank(incoming.status) > backgroundTaskStatusRank(current.status))
+    return { ...current, ...incoming };
+  return { ...incoming, ...current };
+}
+
+/**
+ * Keep a locally-created active task visible when an older task-center fetch
+ * finishes after the task was queued. The server remains authoritative once it
+ * reports that task, including terminal state and retry transitions.
+ */
+export function mergeTaskCenterItems<T extends BackgroundTaskSnapshot>(
+  current: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const merged = new Map<string, T>();
+  for (const task of current) merged.set(task.id, task);
+  for (const task of incoming) {
+    const existing = merged.get(task.id);
+    merged.set(task.id, existing ? newerTaskSnapshot(existing, task) : task);
+  }
+  return [...merged.values()]
+    .filter(
+      (task) =>
+        incoming.some((candidate) => candidate.id === task.id) ||
+        isActiveBackgroundTask(task),
+    )
+    .sort((first, second) => {
+      const firstActive = isActiveBackgroundTask(first);
+      const secondActive = isActiveBackgroundTask(second);
+      if (firstActive !== secondActive) return firstActive ? -1 : 1;
+      return (backgroundTaskUpdatedAt(second) || 0) - (backgroundTaskUpdatedAt(first) || 0);
+    });
+}
+
 type PromptDefaultLike = {
   id: string;
   purpose: string;
@@ -250,6 +364,27 @@ function parseJsonValue<T>(value: string | undefined, fallback: T): T {
   }
 }
 
+function normalizeReviewTextList(value: unknown): string[] {
+  if (typeof value === "string") {
+    const text = value.trim();
+    return text ? [text] : [];
+  }
+  if (!Array.isArray(value)) return [];
+
+  // Some OpenAI-compatible models return a single strengths string despite
+  // the requested array. Older saved records consequently contain one item
+  // per character. Repair that representation before a detail view renders it.
+  const rawItems = value.filter((item): item is string => typeof item === "string");
+  if (
+    rawItems.length >= 8 &&
+    rawItems.every((item) => Array.from(item).length <= 1)
+  ) {
+    const restored = rawItems.join("").replace(/\s+/g, " ").trim();
+    return restored ? [restored] : [];
+  }
+  return rawItems.map((item) => item.trim()).filter(Boolean);
+}
+
 export function parseModelReviewPayload<
   TIssue extends object = Record<string, unknown>,
 >(result: {
@@ -267,7 +402,9 @@ export function parseModelReviewPayload<
       parseJsonValue<TIssue[]>(result.issues_json, []),
       result.provider_label,
     ),
-    strengths: parseJsonValue<string[]>(result.strengths_json, []),
+    strengths: normalizeReviewTextList(
+      parseJsonValue<unknown>(result.strengths_json, []),
+    ),
   };
 }
 

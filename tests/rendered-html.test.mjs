@@ -55,6 +55,29 @@ test("keeps the application shell free of starter preview code", async () => {
   await assert.rejects(access(new URL("public/_sites-preview", templateRoot)));
 });
 
+test("workspace libraries stay bounded and the training timer is global", async () => {
+  const [app, css] = await Promise.all([
+    readFile(new URL("../app/catti-app.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.equal((app.match(/<Pagination/g) || []).length, 5);
+  assert.equal((app.match(/最新导入优先/g) || []).length, 3);
+  assert.match(app, /className={`global-timer/);
+  assert.match(app, /value={prettyTime\(todayTrainingSeconds\)}/);
+  assert.match(app, /\/api\/v1\/training\/state\/sync/);
+  assert.match(app, /catti-training-server-migrated:/);
+  assert.match(app, /legacy_timer_default_seconds: legacyDuration/);
+  assert.match(app, /rotateTrainingClientSession\(\)/);
+  assert.doesNotMatch(app, /catti-training:\$\{timerOwnerKey\}/);
+  assert.match(app, /function ConfirmationDialog/);
+  assert.match(app, /setTrashConfirmation\(\{ action: "delete"/);
+  assert.match(css, /\.sidebar\s*\{[^}]*position:fixed/);
+  assert.match(css, /\.workspace\s*\{[^}]*margin-left:232px/);
+  assert.match(css, /\.pagination\s*\{/);
+  assert.match(css, /\.review-overview \.metric-card\s*\{[^}]*min-height:72px/);
+});
+
 test("remounts the provider editor when switching model profiles", async () => {
   const app = await readFile(
     new URL("../app/catti-app.tsx", import.meta.url),

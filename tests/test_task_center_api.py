@@ -66,7 +66,10 @@ def test_task_center_lists_only_current_users_tasks_with_normalized_progress(tmp
         owner_id=owner["id"],
         kind="evaluation",
         status="running",
-        payload={"provider_ids": ["provider-a", "provider-b"]},
+        payload={
+            "provider_ids": ["provider-a", "provider-b"],
+            "material_id": "material-progress",
+        },
         attempts=1,
     )
     run_id = "run_" + hashlib.sha256(b"evaluation-running").hexdigest()[:20]
@@ -81,6 +84,13 @@ def test_task_center_lists_only_current_users_tasks_with_normalized_progress(tmp
          total_score, dimensions_json, issues_json, strengths_json, summary, created_at)
         VALUES (?, ?, ?, ?, ?, 'completed', 90, '{}', '[]', '[]', '', ?)""",
         ("result-one", run_id, "provider-a", "A", "model-a", app_module.now()),
+    )
+    connection.execute(
+        """INSERT INTO model_results
+        (id, evaluation_run_id, provider_id, provider_label, model_name, status,
+         total_score, dimensions_json, issues_json, strengths_json, summary, created_at)
+        VALUES (?, ?, ?, ?, ?, 'failed', NULL, '{}', '[]', '[]', '', ?)""",
+        ("result-two", run_id, "provider-b", "B", "model-b", app_module.now()),
     )
     connection.commit()
     connection.execute("PRAGMA foreign_keys = ON")
@@ -117,12 +127,20 @@ def test_task_center_lists_only_current_users_tasks_with_normalized_progress(tmp
     assert "payload_json" not in items["evaluation-running"]
     assert items["evaluation-running"]["progress"] == {
         "phase": "processing",
-        "percent": 55,
-        "completed_units": 1,
+        "percent": 95,
+        "completed_units": 2,
         "total_units": 2,
     }
     assert items["pdf-failed"]["retryable"] is True
     assert items["unsupported-failed"]["retryable"] is False
+    assert items["evaluation-running"]["context"] == {
+        "material_id": "material-progress"
+    }
+
+    single = owner_client.get("/api/v1/tasks/evaluation-running")
+    assert single.status_code == 200, single.text
+    assert single.json()["progress"]["completed_units"] == 2
+    assert single.json()["context"] == {"material_id": "material-progress"}
 
 
 def test_task_center_retry_is_owner_scoped_and_limited_to_safe_failed_kinds(tmp_path, monkeypatch):

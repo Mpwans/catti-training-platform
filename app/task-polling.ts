@@ -1,8 +1,19 @@
 export type PollableTask<T> = {
   id: string;
+  kind?: string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | string;
   result?: T | null;
   error?: string | null;
+  progress?: {
+    phase?: string;
+    percent?: number;
+    completed_units?: number;
+    total_units?: number | null;
+  } | null;
+  context?: {
+    material_id?: string;
+    translation_record_id?: string | null;
+  } | null;
 };
 
 export class TaskPollingError extends Error {

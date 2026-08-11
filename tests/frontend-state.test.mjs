@@ -7,13 +7,96 @@ import {
   completeReportGroups,
   dedupeReferences,
   materialMatchesLibraryFilter,
+  mergeTaskCenterItems,
   mergeIssuesByLocation,
   nextEvaluationState,
+  paginateItems,
   parseModelReviewPayload,
   promptDefaultState,
+  sortByTimestamp,
   swapBilingualPairs,
   withProviderLabel,
 } from "../app/catti-state.ts";
+
+test("time sorting is stable and does not mutate the source list", () => {
+  const source = [
+    { id: "missing", created_at: undefined },
+    { id: "new", created_at: "2026-08-11T08:00:00Z" },
+    { id: "old-a", created_at: "2026-08-01T08:00:00Z" },
+    { id: "old-b", created_at: "2026-08-01T08:00:00Z" },
+  ];
+
+  assert.deepEqual(
+    sortByTimestamp(source, "newest", (item) => item.created_at).map(
+      (item) => item.id,
+    ),
+    ["new", "old-a", "old-b", "missing"],
+  );
+  assert.deepEqual(
+    sortByTimestamp(source, "oldest", (item) => item.created_at).map(
+      (item) => item.id,
+    ),
+    ["old-a", "old-b", "new", "missing"],
+  );
+  assert.deepEqual(source.map((item) => item.id), [
+    "missing",
+    "new",
+    "old-a",
+    "old-b",
+  ]);
+});
+
+test("pagination clamps invalid pages and keeps an empty list on page one", () => {
+  assert.deepEqual(paginateItems([1, 2, 3, 4, 5], 9, 2), {
+    items: [5],
+    page: 3,
+    pageSize: 2,
+    totalItems: 5,
+    totalPages: 3,
+  });
+  assert.deepEqual(paginateItems([], 3, 0), {
+    items: [],
+    page: 1,
+    pageSize: 1,
+    totalItems: 0,
+    totalPages: 1,
+  });
+});
+
+test("task-center refresh retains a locally queued evaluation and rejects stale status snapshots", () => {
+  const queued = {
+    id: "evaluation-1",
+    status: "queued",
+    created_at: "2026-08-12T08:00:00Z",
+    updated_at: "2026-08-12T08:00:00Z",
+  };
+  const staleServerList = [
+    {
+      id: "pdf-history",
+      status: "completed",
+      created_at: "2026-08-11T08:00:00Z",
+      updated_at: "2026-08-11T08:00:00Z",
+    },
+  ];
+
+  const retained = mergeTaskCenterItems([queued], staleServerList);
+  assert.deepEqual(retained.map((task) => task.id), ["evaluation-1", "pdf-history"]);
+
+  const completed = mergeTaskCenterItems(retained, [
+    {
+      ...queued,
+      status: "completed",
+      updated_at: "2026-08-12T08:01:00Z",
+    },
+  ]);
+  assert.equal(completed.find((task) => task.id === "evaluation-1")?.status, "completed");
+
+  const afterLateResponse = mergeTaskCenterItems(completed, [queued]);
+  assert.equal(
+    afterLateResponse.find((task) => task.id === "evaluation-1")?.status,
+    "completed",
+  );
+});
 
 test("personal prompt defaults override the official fallback without showing two active defaults", () => {
   const official = {
@@ -62,6 +145,24 @@ test("model review payload keeps every saved issue, strength and dimension", () 
   assert.equal(review.strengths.length, 3);
   assert.deepEqual(review.dimensions, { accuracy: 81, completeness: 79 });
   assert.ok(review.issues.every((issue) => issue.provider_label === "LIARY"));
+});
+
+test("model review payload repairs legacy character-split strengths", () => {
+  const review = parseModelReviewPayload({
+    provider_label: "Deepseek",
+    strengths_json: JSON.stringify(Array.from("译文整体流畅，信息完整。")),
+  });
+
+  assert.deepEqual(review.strengths, ["译文整体流畅，信息完整。"]);
+});
+
+test("model review payload accepts a relay strength string as one item", () => {
+  const review = parseModelReviewPayload({
+    provider_label: "Relay",
+    strengths_json: JSON.stringify("译文整体流畅，信息完整。"),
+  });
+
+  assert.deepEqual(review.strengths, ["译文整体流畅，信息完整。"]);
 });
 
 test("report display keeps every consensus and disagreement group", () => {

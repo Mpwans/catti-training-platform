@@ -15,11 +15,15 @@ import {
   completeReportGroups,
   dedupeReferences,
   issuesShareLocation,
+  isActiveBackgroundTask,
   materialMatchesLibraryFilter,
+  mergeTaskCenterItems,
   mergeIssuesByLocation,
   nextEvaluationState,
+  paginateItems,
   parseModelReviewPayload,
   promptDefaultState,
+  sortByTimestamp,
   swapBilingualPairs,
 } from "./catti-state";
 import {
@@ -47,13 +51,20 @@ import {
 } from "./content-submission";
 import { PublicLibrary } from "./public-library";
 import { PublicTranslationLibrary } from "./public-translation-library";
-import { PollableTask, pollTaskResult } from "./task-polling";
-import { TaskCenter, TaskCenterItem } from "./task-center";
+import { PollableTask, TaskPollingError, pollTaskResult } from "./task-polling";
+import { TaskCenter, TaskCenterItem, taskStatusLabel } from "./task-center";
 import { TranslationDetailViewer } from "./translation-detail";
 import {
   createCattiDraftStore,
   type CattiDraftStore,
 } from "./local-draft-store";
+import {
+  browserTrainingTimezone,
+  createTrainingClientSessionId,
+  normalizeTrainingState,
+  trainingTimerDisplay,
+  type TrainingStateSnapshot,
+} from "./training-timer";
 
 type View =
   | "home"
@@ -109,6 +120,8 @@ type Material = {
   source_name?: string | null;
   current_text: string;
   current_revision_id: string;
+  created_at?: string;
+  updated_at?: string;
   revision?: { version: number; created_at: string };
   references: ReferenceTranslation[];
   ai_references?: AiReference[];
@@ -312,6 +325,7 @@ type Term = {
   status: "new" | "learning" | "mastered";
   term_type?: "word" | "phrase" | "grammar" | "proverb" | "usage" | "note";
   tags_json?: string;
+  created_at?: string;
   updated_at?: string;
   attempt_id?: string;
   issue_json?: Issue | null;
@@ -423,6 +437,9 @@ type TrashItem = {
   trashed_at?: string;
 };
 type TrashPendingAction = "restore" | "delete" | "empty";
+type TrashConfirmation =
+  | { action: "delete"; item: TrashItem; dependencySummary?: string }
+  | { action: "empty" };
 
 const trashItemKey = (item: Pick<TrashItem, "id" | "kind">) =>
   `${item.kind}:${item.id}`;
@@ -473,6 +490,7 @@ type QueuedTaskResponse<T = Evaluation> = {
 function queuedTaskCenterItem(
   task: QueuedTaskResponse["task"],
   fallbackKind: string,
+  context?: TaskCenterItem["context"],
 ): TaskCenterItem {
   return {
     id: task.id,
@@ -480,6 +498,7 @@ function queuedTaskCenterItem(
     status: task.status,
     created_at: task.created_at,
     updated_at: task.updated_at,
+    context,
     progress: {
       phase: task.status === "running" ? "processing" : task.status,
       percent: task.status === "running" ? 15 : 0,
@@ -565,6 +584,50 @@ function dateLabel(value?: string) {
     month: "short",
     day: "numeric",
   }).format(new Date(value));
+}
+
+type TimeSort = "newest" | "oldest";
+
+function Pagination({
+  page,
+  total,
+  pageSize,
+  label,
+  onPageChange,
+}: {
+  page: number;
+  total: number;
+  pageSize: number;
+  label: string;
+  onPageChange: (page: number) => void;
+}) {
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  if (total <= pageSize) return null;
+  return (
+    <nav className="pagination" aria-label={`${label}分页`}>
+      <span>
+        第 {page} / {totalPages} 页 · 共 {total} 条
+      </span>
+      <div>
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(Math.max(1, page - 1))}
+        >
+          上一页
+        </button>
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(Math.min(totalPages, page + 1))}
+        >
+          下一页
+        </button>
+      </div>
+    </nav>
+  );
 }
 
 // Render's free instance can take more than 50 seconds to wake from sleep.
@@ -718,7 +781,11 @@ export function CattiApp() {
   const [activeIssue, setActiveIssue] = useState<Issue | null>(null);
   const [annotationMode, setAnnotationMode] = useState(false);
   const [timer, setTimer] = useState(60 * 60);
+  const [timerDuration, setTimerDuration] = useState(60 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
+  const [todayTrainingSeconds, setTodayTrainingSeconds] = useState(0);
+  const [trainingStateReady, setTrainingStateReady] = useState(false);
+  const [timerActionPending, setTimerActionPending] = useState(false);
   const [message, setMessage] = useState("正在连接本地资料库…");
   const [busy, setBusy] = useState(false);
   const [showAddMaterial, setShowAddMaterial] = useState(false);
@@ -753,6 +820,8 @@ export function CattiApp() {
     "due" | "learning" | "mastered" | "history"
   >("due");
   const [reviewCategory, setReviewCategory] = useState("all");
+  const [reviewPage, setReviewPage] = useState(1);
+  const [reviewTermPage, setReviewTermPage] = useState(1);
   const [practiceLoadedKey, setPracticeLoadedKey] = useState("");
   const [draftStatus, setDraftStatus] = useState<
     "idle" | "saving" | "saved" | "failed"
@@ -768,6 +837,15 @@ export function CattiApp() {
   const restoredFiltersForUserRef = useRef("");
   const restoredReadingForUserRef = useRef("");
   const timerRef = useRef(timer);
+  const timerDurationRef = useRef(timerDuration);
+  const timerDefaultSecondsRef = useRef(60 * 60);
+  const trainingStateRef = useRef<TrainingStateSnapshot | null>(null);
+  const trainingStateReceivedAtRef = useRef(0);
+  const trainingSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const trainingSyncSequenceRef = useRef(0);
+  const trainingHydratedOwnerRef = useRef("");
+  const trainingLegacyMigrationOwnerRef = useRef("");
+  const trainingClientSessionIdRef = useRef(createTrainingClientSessionId());
   const [promptEditor, setPromptEditor] = useState<Prompt | null>(null);
   const [referenceBusy, setReferenceBusy] = useState(false);
   const [referenceMode, setReferenceMode] = useState<
@@ -784,17 +862,22 @@ export function CattiApp() {
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
   const [libraryFilter, setLibraryFilter] = useState("all");
   const [libraryQuery, setLibraryQuery] = useState("");
+  const [librarySort, setLibrarySort] = useState<TimeSort>("newest");
+  const [libraryPage, setLibraryPage] = useState(1);
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
   const [trashLoaded, setTrashLoaded] = useState(false);
   const [trashLoading, setTrashLoading] = useState(false);
   const [trashPendingAction, setTrashPendingAction] =
     useState<{ action: TrashPendingAction; itemKey?: string } | null>(null);
+  const [trashConfirmation, setTrashConfirmation] =
+    useState<TrashConfirmation | null>(null);
   const [reviewDetail, setReviewDetail] = useState<ReviewItem | null>(null);
   const [modelDetail, setModelDetail] = useState<ModelResult | null>(null);
   const [taskCenterOpen, setTaskCenterOpen] = useState(false);
   const [taskCenterReady, setTaskCenterReady] = useState(false);
   const [taskCenterLoading, setTaskCenterLoading] = useState(false);
   const [taskCenterTasks, setTaskCenterTasks] = useState<TaskCenterItem[]>([]);
+  const [taskCenterStorageReadyFor, setTaskCenterStorageReadyFor] = useState("");
   const [referenceAction, setReferenceAction] = useState<
     "confirm" | "archive" | "delete" | null
   >(null);
@@ -805,10 +888,19 @@ export function CattiApp() {
   const workspaceReconciliationTimerRef = useRef<number | null>(null);
   const workspaceReconciliationRunningRef = useRef(false);
   const workspaceReconciliationQueuedRef = useRef(false);
+  const activeEvaluationTaskIdsRef = useRef<Set<string>>(new Set());
+  const activePracticeScopeRef = useRef("");
+  const evaluationUpdateVersionRef = useRef(0);
+  const evaluationResultHandlerRef = useRef<
+    (evaluation: Evaluation, expectedPracticeScope?: string) => Promise<void>
+  >(async () => {});
   const draftStore = useMemo(
     () => createCattiDraftStore({ userId: auth?.user?.id }),
     [auth?.user?.id],
   );
+  const taskCenterStorageKey = auth?.user?.id
+    ? `catti-active-tasks:${auth.user.id}`
+    : "";
 
   const resetUserScopedState = () => {
     evaluationTaskControllerRef.current?.abort();
@@ -825,6 +917,10 @@ export function CattiApp() {
     setTaskCenterReady(false);
     setTaskCenterLoading(false);
     setTaskCenterTasks([]);
+    setTaskCenterStorageReadyFor("");
+    activeEvaluationTaskIdsRef.current.clear();
+    activePracticeScopeRef.current = "";
+    evaluationUpdateVersionRef.current += 1;
     setSelectedMaterialId("");
     setActiveTranslationId(null);
     setTranslationDetail(null);
@@ -854,7 +950,19 @@ export function CattiApp() {
     setPdfCalibrationProgress(null);
     setActiveSegmentId(null);
     setTimer(60 * 60);
+    setTimerDuration(60 * 60);
     setTimerRunning(false);
+    setTodayTrainingSeconds(0);
+    setTrainingStateReady(false);
+    setTimerActionPending(false);
+    timerDefaultSecondsRef.current = 60 * 60;
+    trainingStateRef.current = null;
+    trainingStateReceivedAtRef.current = 0;
+    trainingSyncPromiseRef.current = null;
+    trainingSyncSequenceRef.current = 0;
+    trainingHydratedOwnerRef.current = "";
+    trainingLegacyMigrationOwnerRef.current = "";
+    trainingClientSessionIdRef.current = createTrainingClientSessionId();
     setPracticeLoadedKey("");
     setPracticeContextKey("material");
     setDraftStatus("idle");
@@ -868,6 +976,7 @@ export function CattiApp() {
     setTrashLoaded(false);
     setTrashLoading(false);
     setTrashPendingAction(null);
+    setTrashConfirmation(null);
     workspaceMutationVersionRef.current += 1;
     workspaceReconciliationQueuedRef.current = false;
     if (workspaceReconciliationTimerRef.current !== null) {
@@ -904,13 +1013,76 @@ export function CattiApp() {
       const result = await request<{ items: TaskCenterItem[] }>(
         "/api/v1/task-center?limit=20",
       );
-      setTaskCenterTasks(result.items ?? []);
+      setTaskCenterTasks((current) =>
+        mergeTaskCenterItems(current, result.items ?? []),
+      );
     } catch {
       // The task center is supplemental: leave its last known status visible.
     } finally {
       setTaskCenterLoading(false);
     }
   }, [auth?.authenticated, taskCenterReady]);
+
+  const monitorEvaluationTask = useCallback(
+    (task: TaskCenterItem, expectedPracticeScope?: string) => {
+      if (task.kind !== "evaluation" || activeEvaluationTaskIdsRef.current.has(task.id))
+        return;
+      activeEvaluationTaskIdsRef.current.add(task.id);
+      const monitor = new AbortController();
+      taskMonitorControllersRef.current.add(monitor);
+      void pollTaskResult<Evaluation>({
+        taskId: task.id,
+        loadTask: (taskId, signal) =>
+          request<PollableTask<Evaluation>>(`/api/v1/tasks/${taskId}`, {
+            signal,
+          }),
+        signal: monitor.signal,
+        onStatus: (status) => {
+          upsertTaskCenterTask({
+            ...task,
+            id: status.id,
+            kind: status.kind || "evaluation",
+            status: status.status,
+            error: status.error,
+            progress: status.progress ?? {
+              phase: status.status === "running" ? "processing" : status.status,
+              percent: status.status === "running" ? 15 : 0,
+            },
+            context: status.context ?? task.context,
+          });
+          void refreshTaskCenter();
+        },
+      })
+        .then(async (evaluation) => {
+          if (expectedPracticeScope) {
+            await evaluationResultHandlerRef.current(
+              evaluation,
+              expectedPracticeScope,
+            );
+            return;
+          }
+          setMessage("后台评阅已完成；请打开对应材料查看结果。");
+        })
+        .catch((error) => {
+          if (
+            !monitor.signal.aborted &&
+            !(error instanceof TaskPollingError && error.code === "aborted")
+          ) {
+            setMessage(
+              error instanceof Error
+                ? `后台评阅未完成：${error.message}`
+                : "后台评阅未完成，请在任务中心查看状态。",
+            );
+          }
+        })
+        .finally(() => {
+          taskMonitorControllersRef.current.delete(monitor);
+          activeEvaluationTaskIdsRef.current.delete(task.id);
+          void refreshTaskCenter();
+        });
+    },
+    [refreshTaskCenter, upsertTaskCenterTask],
+  );
 
   const retryTaskCenterTask = async (task: TaskCenterItem) => {
     const optimistic: TaskCenterItem = {
@@ -939,10 +1111,64 @@ export function CattiApp() {
       evaluationTaskControllerRef.current?.abort();
       taskMonitorControllersRef.current.forEach((controller) => controller.abort());
       taskMonitorControllersRef.current.clear();
+      activeEvaluationTaskIdsRef.current.clear();
       pdfCalibrationControllerRef.current?.abort();
     },
     [],
   );
+
+  useEffect(() => {
+    let restoreTimer: number | null = null;
+    if (!auth?.authenticated || !taskCenterStorageKey) {
+      restoreTimer = window.setTimeout(
+        () => setTaskCenterStorageReadyFor(""),
+        0,
+      );
+      return () => {
+        if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+      };
+    }
+    let saved: unknown = [];
+    try {
+      saved = JSON.parse(window.sessionStorage.getItem(taskCenterStorageKey) || "[]");
+    } catch {
+      window.sessionStorage.removeItem(taskCenterStorageKey);
+    }
+    const activeTasks = Array.isArray(saved)
+      ? saved.filter(
+          (task): task is TaskCenterItem =>
+            Boolean(task) &&
+            typeof task === "object" &&
+            typeof task.id === "string" &&
+            typeof task.status === "string" &&
+            isActiveBackgroundTask(task as TaskCenterItem),
+        )
+      : [];
+    restoreTimer = window.setTimeout(() => {
+      if (activeTasks.length) {
+        setTaskCenterTasks((current) => mergeTaskCenterItems(current, activeTasks));
+      }
+      setTaskCenterStorageReadyFor(taskCenterStorageKey);
+    }, 0);
+    return () => {
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+    };
+  }, [auth?.authenticated, taskCenterStorageKey]);
+
+  useEffect(() => {
+    if (!taskCenterStorageKey || taskCenterStorageReadyFor !== taskCenterStorageKey)
+      return;
+    const activeTasks = taskCenterTasks.filter(isActiveBackgroundTask);
+    try {
+      if (activeTasks.length) {
+        window.sessionStorage.setItem(taskCenterStorageKey, JSON.stringify(activeTasks));
+      } else {
+        window.sessionStorage.removeItem(taskCenterStorageKey);
+      }
+    } catch {
+      // Session storage is only a recovery aid; the durable task record stays on the server.
+    }
+  }, [taskCenterStorageKey, taskCenterStorageReadyFor, taskCenterTasks]);
 
   useEffect(() => {
     if (!auth?.authenticated || !taskCenterReady) return;
@@ -977,6 +1203,50 @@ export function CattiApp() {
   );
   const practiceMaterialId = selectedMaterial?.id ?? "";
   const practiceRevisionId = selectedMaterial?.current_revision_id ?? "";
+  const activeEvaluationTask = useMemo(
+    () =>
+      taskCenterTasks.find(
+        (task) =>
+          task.kind === "evaluation" &&
+          isActiveBackgroundTask(task) &&
+          task.context?.material_id === practiceMaterialId &&
+          (task.context?.translation_record_id ?? null) === activeTranslationId,
+      ) ?? null,
+    [activeTranslationId, practiceMaterialId, taskCenterTasks],
+  );
+  const evaluationInProgress =
+    Boolean(activeEvaluationTask) || latestEvaluationRun?.run.status === "running";
+  const evaluationProgressLabel = activeEvaluationTask
+    ? taskStatusLabel(activeEvaluationTask)
+    : "正在后台处理";
+  useEffect(() => {
+    if (!auth?.authenticated || !taskCenterReady) return;
+    const currentPracticeScope =
+      view === "practice" && practiceMaterialId
+        ? `${practiceMaterialId}:${practiceRevisionId}:${activeTranslationId || "material"}`
+        : undefined;
+    for (const task of taskCenterTasks) {
+      if (task.kind !== "evaluation" || !isActiveBackgroundTask(task)) continue;
+      const belongsToCurrentPractice =
+        Boolean(currentPracticeScope) &&
+        task.context?.material_id === practiceMaterialId &&
+        (task.context?.translation_record_id ?? null) === activeTranslationId;
+      monitorEvaluationTask(
+        task,
+        belongsToCurrentPractice ? currentPracticeScope : undefined,
+      );
+    }
+  }, [
+    activeTranslationId,
+    auth?.authenticated,
+    monitorEvaluationTask,
+    practiceMaterialId,
+    practiceRevisionId,
+    taskCenterReady,
+    taskCenterTasks,
+    view,
+  ]);
+
   const practiceSegments = useMemo(
     () => selectedMaterial?.segments ?? [],
     [selectedMaterial?.segments],
@@ -1062,10 +1332,26 @@ export function CattiApp() {
   }, [data.reviewItems, dueItems, reviewCategory, reviewScope]);
   const filteredMaterials = useMemo(
     () =>
-      data.materials.filter((material) =>
-        materialMatchesLibraryFilter(material, libraryFilter, libraryQuery),
+      sortByTimestamp(
+        data.materials.filter((material) =>
+          materialMatchesLibraryFilter(material, libraryFilter, libraryQuery),
+        ),
+        librarySort,
+        (material) => material.created_at || material.updated_at,
       ),
-    [data.materials, libraryFilter, libraryQuery],
+    [data.materials, libraryFilter, libraryQuery, librarySort],
+  );
+  const materialPagination = useMemo(
+    () => paginateItems(filteredMaterials, libraryPage, 8),
+    [filteredMaterials, libraryPage],
+  );
+  const reviewPagination = useMemo(
+    () => paginateItems(reviewItems, reviewPage, 6),
+    [reviewItems, reviewPage],
+  );
+  const reviewTermPagination = useMemo(
+    () => paginateItems(data.terms, reviewTermPage, 6),
+    [data.terms, reviewTermPage],
   );
 
   useEffect(() => {
@@ -1651,7 +1937,207 @@ export function CattiApp() {
       ),
     });
   };
+  const timerOwnerKey = auth?.user?.id || "";
   const timing = timerRunning && timer > 0;
+  const rotateTrainingClientSession = () => {
+    trainingClientSessionIdRef.current = createTrainingClientSessionId();
+  };
+
+  const applyTrainingState = useCallback((payload: unknown) => {
+    const state = normalizeTrainingState(payload);
+    const receivedAtMs = Date.now();
+    const display = trainingTimerDisplay(state, receivedAtMs, receivedAtMs);
+    const durationSeconds = state.timer?.duration_seconds ?? timerDefaultSecondsRef.current;
+    const remainingSeconds = Math.ceil(display.remainingMs / 1000);
+
+    trainingStateRef.current = state;
+    trainingStateReceivedAtRef.current = receivedAtMs;
+    timerDurationRef.current = durationSeconds;
+    timerRef.current = remainingSeconds;
+    setTimerDuration(durationSeconds);
+    setTimer(remainingSeconds);
+    setTodayTrainingSeconds(display.todayTrainingSeconds);
+    setTimerRunning(display.running);
+    setTrainingStateReady(true);
+    return state;
+  }, []);
+
+  const syncTrainingState = useCallback(async (force = false): Promise<void> => {
+    if (!auth?.authenticated || !timerOwnerKey) return;
+    if (!force && trainingSyncPromiseRef.current)
+      return trainingSyncPromiseRef.current;
+    const ownerKey = timerOwnerKey;
+    const requestSequence = ++trainingSyncSequenceRef.current;
+
+    const pending = request<unknown>("/api/v1/training/state/sync", {
+      method: "POST",
+      body: JSON.stringify({
+        client_session_id: trainingClientSessionIdRef.current,
+      }),
+    })
+      .then((state) => {
+        if (
+          trainingHydratedOwnerRef.current === ownerKey &&
+          trainingSyncSequenceRef.current === requestSequence
+        )
+          applyTrainingState(state);
+      })
+      .finally(() => {
+        if (trainingSyncPromiseRef.current === pending)
+          trainingSyncPromiseRef.current = null;
+      });
+    trainingSyncPromiseRef.current = pending;
+    return pending;
+  }, [applyTrainingState, auth?.authenticated, timerOwnerKey]);
+
+  const recoverTrainingTimer = useCallback(
+    async (error: unknown) => {
+      try {
+        await syncTrainingState(true);
+      } catch {
+        // Keep the last server snapshot on screen when reconnection also fails.
+      }
+      if (error instanceof ApiError && error.status === 409) {
+        setMessage("计时器已在其他窗口更新，已重新同步服务器状态。");
+        return;
+      }
+      setMessage(error instanceof Error ? error.message : "训练计时操作失败，请稍后重试。");
+    },
+    [syncTrainingState],
+  );
+
+  const toggleGlobalTimer = async () => {
+    if (!auth?.authenticated || !trainingStateReady || timerActionPending) return;
+    const currentTimer = trainingStateRef.current?.timer;
+    const currentDisplay = trainingStateRef.current
+      ? trainingTimerDisplay(
+          trainingStateRef.current,
+          trainingStateReceivedAtRef.current,
+          Date.now(),
+        )
+      : null;
+    setTimerActionPending(true);
+    try {
+      if (
+        currentTimer?.id &&
+        currentTimer.status === "running" &&
+        currentDisplay?.running
+      ) {
+        await request(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/pause`, {
+          method: "POST",
+          body: JSON.stringify({ expected_version: currentTimer.version }),
+        });
+      } else if (
+        currentTimer?.id &&
+        currentTimer.remaining_ms > 0 &&
+        (currentTimer.status === "paused" ||
+          (currentTimer.status === "running" && !currentDisplay?.running))
+      ) {
+        await request(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/resume`, {
+          method: "POST",
+          body: JSON.stringify({ expected_version: currentTimer.version }),
+        });
+      } else {
+        if (
+          currentTimer?.id &&
+          (currentTimer.remaining_ms <= 0 || currentDisplay?.remainingMs === 0)
+        ) {
+          await request(
+            `/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/reset`,
+            {
+              method: "POST",
+              body: JSON.stringify({ expected_version: currentTimer.version }),
+            },
+          );
+          rotateTrainingClientSession();
+        }
+        await request("/api/v1/training/sessions", {
+          method: "POST",
+          body: JSON.stringify({
+            duration_seconds: timerDurationRef.current,
+            client_session_id: trainingClientSessionIdRef.current,
+            ...(currentTimer ? { expected_version: currentTimer.version } : {}),
+          }),
+        });
+      }
+      await syncTrainingState(true);
+    } catch (error) {
+      await recoverTrainingTimer(error);
+    } finally {
+      setTimerActionPending(false);
+    }
+  };
+
+  const resetGlobalTimer = async () => {
+    if (!auth?.authenticated || !trainingStateReady || timerActionPending) return;
+    const currentTimer = trainingStateRef.current?.timer;
+    if (!currentTimer?.id) {
+      rotateTrainingClientSession();
+      try {
+        await syncTrainingState(true);
+      } catch (error) {
+        await recoverTrainingTimer(error);
+      }
+      return;
+    }
+    setTimerActionPending(true);
+    try {
+      await request(
+        `/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/reset`,
+        {
+          method: "POST",
+          body: JSON.stringify({ expected_version: currentTimer.version }),
+        },
+      );
+      rotateTrainingClientSession();
+      await syncTrainingState(true);
+    } catch (error) {
+      await recoverTrainingTimer(error);
+    } finally {
+      setTimerActionPending(false);
+    }
+  };
+
+  const updateGlobalTimerMinutes = async (minutes: number) => {
+    if (!auth?.authenticated || !trainingStateReady || timing || timerActionPending)
+      return;
+    const duration = Math.min(240, Math.max(1, Math.round(minutes || 1))) * 60;
+    const currentTimer = trainingStateRef.current?.timer;
+    setTimerActionPending(true);
+    try {
+      if (
+        currentTimer?.id &&
+        (currentTimer.status === "paused" ||
+          currentTimer.status === "expired" ||
+          currentTimer.status === "running")
+      ) {
+        await request(
+          `/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/reset`,
+          {
+            method: "POST",
+            body: JSON.stringify({ expected_version: currentTimer.version }),
+          },
+        );
+        rotateTrainingClientSession();
+      }
+      const preferences = await request<{ timer_default_seconds?: number }>(
+        "/api/v1/me/training-preferences",
+        {
+          method: "PATCH",
+          body: JSON.stringify({ timer_default_seconds: duration }),
+        },
+      );
+      timerDefaultSecondsRef.current = Math.max(
+        60,
+        Number(preferences?.timer_default_seconds) || duration,
+      );
+      await syncTrainingState(true);
+    } catch (error) {
+      await recoverTrainingTimer(error);
+    } finally {
+      setTimerActionPending(false);
+    }
+  };
   const issuePanelId = (issue: Issue) =>
     `issue-${issue.segment_id ?? "full"}-${issue.category}-${issue.source_quote}-${issue.target_quote}`;
   const openIssue = (issue: Issue, anchor?: DOMRect) => {
@@ -1723,6 +2209,52 @@ export function CattiApp() {
       return false;
     }
   };
+
+  const applyEvaluationResult = async (
+    evaluation: Evaluation,
+    expectedPracticeScope?: string,
+  ) => {
+    if (
+      expectedPracticeScope &&
+      activePracticeScopeRef.current &&
+      activePracticeScopeRef.current !== expectedPracticeScope
+    ) {
+      setMessage("后台评阅已完成；请打开对应材料查看结果。");
+      await refresh(true);
+      return;
+    }
+    evaluationUpdateVersionRef.current += 1;
+    const transition = nextEvaluationState(latestEvaluation, evaluation);
+    setLatestEvaluation(transition.evaluation);
+    setLatestEvaluationRun(transition.latestRun);
+    setAnnotationMode(transition.annotationMode);
+    setPanel("models");
+    const carriedCount = evaluation.run.carried_provider_ids?.length ?? 0;
+    const failedCount = evaluation.results.filter(
+      (result) => result.status === "failed",
+    ).length;
+    if (!transition.completed) {
+      setMessage(
+        "本次评阅全部失败，旧的成功评阅仍保留；请在评阅栏查看各模型失败原因。",
+      );
+    } else if (evaluation.run.carry_status === "snapshot_changed") {
+      setMessage(
+        "评阅完成；由于译文、参考译文或提示词已经变化，旧模型结果未合并。",
+      );
+    } else if (carriedCount || failedCount) {
+      setMessage(
+        `补充评阅完成：保留 ${carriedCount} 个已有成功结果${failedCount ? `，本次仍有 ${failedCount} 个模型失败` : ""}。`,
+      );
+    } else {
+      setMessage("评阅完成：各模型结果已保留，综合报告不会掩盖分歧。");
+    }
+    await refresh(true);
+  };
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    evaluationResultHandlerRef.current = applyEvaluationResult;
+  });
 
   const queueWorkspaceReconciliation = () => {
     workspaceReconciliationQueuedRef.current = true;
@@ -2004,17 +2536,152 @@ export function CattiApp() {
   }, [authRetryKey]);
 
   useEffect(() => {
-    if (!timerRunning || timer === 0) return;
-    const handle = window.setInterval(
-      () => setTimer((value) => Math.max(0, value - 1)),
-      1000,
-    );
+    if (!timerRunning) return;
+    const tick = () => {
+      const state = trainingStateRef.current;
+      if (!state) return;
+      const display = trainingTimerDisplay(
+        state,
+        trainingStateReceivedAtRef.current,
+        Date.now(),
+      );
+      const remainingSeconds = Math.ceil(display.remainingMs / 1000);
+      timerRef.current = remainingSeconds;
+      setTimer(remainingSeconds);
+      setTodayTrainingSeconds(display.todayTrainingSeconds);
+      if (!display.running) {
+        setTimerRunning(false);
+        void syncTrainingState().catch(() => undefined);
+      }
+    };
+    tick();
+    const handle = window.setInterval(tick, 1000);
     return () => window.clearInterval(handle);
-  }, [timerRunning, timer]);
+  }, [syncTrainingState, timerRunning]);
 
   useEffect(() => {
     timerRef.current = timer;
   }, [timer]);
+
+  useEffect(() => {
+    timerDurationRef.current = timerDuration;
+  }, [timerDuration]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !timerOwnerKey) return;
+    if (trainingHydratedOwnerRef.current === timerOwnerKey) return;
+    trainingHydratedOwnerRef.current = timerOwnerKey;
+    setTrainingStateReady(false);
+    let active = true;
+    void (async () => {
+      const timezone = browserTrainingTimezone();
+      if (timezone) {
+        try {
+          await request("/api/v1/me/training-preferences", {
+            method: "PATCH",
+            body: JSON.stringify({ timezone }),
+          });
+        } catch {
+          // A failed preference update must not stop timer state hydration.
+        }
+      }
+      try {
+        await syncTrainingState();
+      } catch (error) {
+        if (active)
+          setMessage(
+            error instanceof Error
+              ? `训练计时同步失败：${error.message}`
+              : "训练计时同步失败，请稍后重试。",
+          );
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [auth?.authenticated, syncTrainingState, timerOwnerKey]);
+
+  useEffect(() => {
+    if (
+      !auth?.authenticated ||
+      !timerOwnerKey ||
+      !trainingStateReady ||
+      trainingLegacyMigrationOwnerRef.current === timerOwnerKey
+    )
+      return;
+    trainingLegacyMigrationOwnerRef.current = timerOwnerKey;
+
+    let legacyDuration: number | null = null;
+    const legacyTimerStorageKey = `catti-global-timer:${timerOwnerKey}`;
+    const legacyMigrationMarker = `catti-training-server-migrated:${timerOwnerKey}:v1`;
+    try {
+      if (window.localStorage.getItem(legacyMigrationMarker)) return;
+      const rawLegacySetting = window.localStorage.getItem(legacyTimerStorageKey);
+      const saved = JSON.parse(rawLegacySetting || "null") as {
+        duration?: number;
+      } | null;
+      const candidate = Math.round(Number(saved?.duration));
+      if (Number.isFinite(candidate) && candidate >= 60)
+        legacyDuration = Math.min(240 * 60, candidate);
+    } catch {
+      // The legacy setting is optional and never controls elapsed training time.
+    }
+    if (legacyDuration === null) return;
+
+    let active = true;
+    void request<{ timer_default_seconds?: number }>(
+      "/api/v1/me/training-preferences",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ legacy_timer_default_seconds: legacyDuration }),
+      },
+    )
+      .then((preferences) => {
+        if (!active) return;
+        timerDefaultSecondsRef.current = Math.max(
+          60,
+          Number(preferences?.timer_default_seconds) || legacyDuration || 60 * 60,
+        );
+        window.localStorage.setItem(legacyMigrationMarker, "1");
+        window.localStorage.removeItem(legacyTimerStorageKey);
+        return syncTrainingState();
+      })
+      .catch(() => {
+        // Keep the server default if legacy migration cannot be persisted.
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    auth?.authenticated,
+    syncTrainingState,
+    timerOwnerKey,
+    trainingStateReady,
+  ]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !timerRunning) return;
+    const handle = window.setInterval(() => {
+      void syncTrainingState().catch(() => undefined);
+    }, 30_000);
+    return () => window.clearInterval(handle);
+  }, [auth?.authenticated, syncTrainingState, timerRunning]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    const syncWhenActive = () => {
+      if (document.visibilityState !== "hidden")
+        void syncTrainingState().catch(() => undefined);
+    };
+    window.addEventListener("focus", syncWhenActive);
+    window.addEventListener("online", syncWhenActive);
+    document.addEventListener("visibilitychange", syncWhenActive);
+    return () => {
+      window.removeEventListener("focus", syncWhenActive);
+      window.removeEventListener("online", syncWhenActive);
+      document.removeEventListener("visibilitychange", syncWhenActive);
+    };
+  }, [auth?.authenticated, syncTrainingState]);
 
   useEffect(() => {
     if (view !== "practice" || !practiceMaterialId || !auth?.authenticated)
@@ -2022,6 +2689,8 @@ export function CattiApp() {
     const materialId = practiceMaterialId;
     const revisionId = practiceRevisionId;
     const key = `${materialId}:${revisionId}:${activeTranslationId || "material"}`;
+    activePracticeScopeRef.current = key;
+    const evaluationUpdateAtLoad = evaluationUpdateVersionRef.current;
     let active = true;
     void Promise.resolve().then(async () => {
       if (!active) return;
@@ -2033,7 +2702,6 @@ export function CattiApp() {
       setLatestEvaluation(null);
       setLatestEvaluationRun(null);
       setAnnotationMode(false);
-      setTimerRunning(false);
       const localDraft = draftStore?.load<LocalPracticeDraft>("translation", key);
       if (localDraft) {
         setAnswerMode(localDraft.answerMode);
@@ -2042,7 +2710,6 @@ export function CattiApp() {
         setSelectedProviders(
           localDraft.providerIds.filter((id) => verifiedProviderIds.has(id)),
         );
-        setTimer(localDraft.timerSeconds || 60 * 60);
         setDraftStatus("saved");
         setDraftSavedAt(new Date(localDraft.savedAt).toISOString());
         setMessage("已恢复此设备上的草稿，正在同步云端记录…");
@@ -2080,15 +2747,16 @@ export function CattiApp() {
                 verifiedProviderIds.has(id),
             ),
           );
-          setTimer(draft.timer_seconds ?? 3600);
           setDraftStatus("saved");
           setDraftSavedAt(draft.updated_at || null);
-        } else if (!freshestLocalDraft) {
-          setTimer(60 * 60);
         }
-        setLatestEvaluation(state.evaluation);
-        setLatestEvaluationRun(state.latest_run);
-        setAnnotationMode(Boolean(state.evaluation));
+        const evaluationUpdatedWhileLoading =
+          evaluationUpdateVersionRef.current !== evaluationUpdateAtLoad;
+        if (!evaluationUpdatedWhileLoading) {
+          setLatestEvaluation(state.evaluation);
+          setLatestEvaluationRun(state.latest_run);
+          setAnnotationMode(Boolean(state.evaluation));
+        }
         setPracticeContextKey(
           state.context_key ||
             (activeTranslationId
@@ -2098,6 +2766,7 @@ export function CattiApp() {
         saveSequenceRef.current = state.draft?.save_sequence || 0;
         if (state.translation) setActiveTranslationId(state.translation.id);
         setPracticeLoadedKey(key);
+        if (evaluationUpdatedWhileLoading) return;
         setMessage(
           localIsNewer
             ? "已恢复此设备草稿，正在同步到云端。"
@@ -2109,6 +2778,7 @@ export function CattiApp() {
         if (!active) return;
         setPracticeLoadedKey(key);
         setDraftStatus("failed");
+        if (evaluationUpdateVersionRef.current !== evaluationUpdateAtLoad) return;
         if (localDraft)
           setMessage("已恢复此设备草稿；云端暂时不可用，网络恢复后会自动同步。");
       }
@@ -2229,7 +2899,8 @@ export function CattiApp() {
                 text: translation,
                 segment_translations: segmentTranslationsPayload,
                 provider_ids: selectedProviders,
-                duration_seconds: 3600 - timerRef.current,
+                duration_seconds:
+                  timerDurationRef.current - timerRef.current,
                 timer_seconds: timerRef.current,
                 context_key: practiceContextKey,
                 translation_record_id: activeTranslationId,
@@ -2294,7 +2965,7 @@ export function CattiApp() {
           text: translation,
           segment_translations: segmentTranslationsPayload,
           provider_ids: selectedProviders,
-          duration_seconds: 3600 - timerRef.current,
+          duration_seconds: timerDurationRef.current - timerRef.current,
           timer_seconds: timerRef.current,
           context_key: practiceContextKey,
           translation_record_id: activeTranslationId,
@@ -2464,7 +3135,7 @@ export function CattiApp() {
             text: translation,
             segment_translations: segmentTranslationsPayload,
             provider_ids: selectedProviders,
-            duration_seconds: 3600 - timer,
+            duration_seconds: timerDuration - timer,
             timer_seconds: timer,
             context_key: practiceContextKey,
             translation_record_id: activeTranslationId,
@@ -2736,36 +3407,9 @@ export function CattiApp() {
     }
   };
 
-  const applyEvaluationResult = async (evaluation: Evaluation) => {
-    const transition = nextEvaluationState(latestEvaluation, evaluation);
-    setLatestEvaluation(transition.evaluation);
-    setLatestEvaluationRun(transition.latestRun);
-    setAnnotationMode(transition.annotationMode);
-    setPanel("models");
-    const carriedCount = evaluation.run.carried_provider_ids?.length ?? 0;
-    const failedCount = evaluation.results.filter(
-      (result) => result.status === "failed",
-    ).length;
-    if (!transition.completed) {
-      setMessage(
-        "本次评阅全部失败，旧的成功评阅仍保留；请在评阅栏查看各模型失败原因。",
-      );
-    } else if (evaluation.run.carry_status === "snapshot_changed") {
-      setMessage(
-        "评阅完成；由于译文、参考译文或提示词已经变化，旧模型结果未合并。",
-      );
-    } else if (carriedCount || failedCount) {
-      setMessage(
-        `补充评阅完成：保留 ${carriedCount} 个已有成功结果${failedCount ? `，本次仍有 ${failedCount} 个模型失败` : ""}。`,
-      );
-    } else {
-      setMessage("评阅完成：各模型结果已保留，综合报告不会掩盖分歧。");
-    }
-    await refresh(true);
-  };
-
   const evaluate = async () => {
     if (!selectedMaterial) return;
+    const evaluationPracticeScope = `${selectedMaterial.id}:${selectedMaterial.current_revision_id}:${activeTranslationId || "material"}`;
     const segmentAnswers = selectedMaterial.segments.map((segment) => ({
       segment_id: segment.id,
       text: (segmentTranslations[segment.id] ?? "").trim(),
@@ -2802,7 +3446,7 @@ export function CattiApp() {
             answerMode === "segment"
               ? segmentAnswers.map((answer) => answer.text).join("\n\n")
               : translation,
-          duration_seconds: 3600 - timer,
+          duration_seconds: timerDuration - timer,
           provider_ids: selectedProviders,
           answer_mode: answerMode,
           segment_translations: answerMode === "segment" ? segmentAnswers : [],
@@ -2811,8 +3455,18 @@ export function CattiApp() {
         }),
       });
       if ("queued" in response && response.queued) {
-        upsertTaskCenterTask(queuedTaskCenterItem(response.task, "evaluation"));
+        upsertTaskCenterTask(
+          queuedTaskCenterItem(response.task, "evaluation", {
+            material_id: selectedMaterial.id,
+            translation_record_id: activeTranslationId,
+          }),
+        );
         setMessage("评阅任务已转入后台，可继续编辑或浏览；完成后会自动显示结果。");
+        if (activeEvaluationTaskIdsRef.current.has(response.task.id)) {
+          void refreshTaskCenter();
+          return;
+        }
+        activeEvaluationTaskIdsRef.current.add(response.task.id);
         const monitor = new AbortController();
         taskMonitorControllersRef.current.add(monitor);
         void pollTaskResult<Evaluation>({
@@ -2828,7 +3482,7 @@ export function CattiApp() {
               kind: "evaluation",
               status: task.status,
               error: task.error,
-              progress: {
+              progress: task.progress ?? {
                 phase: task.status === "running" ? "processing" : task.status,
                 percent: task.status === "running" ? 15 : 0,
               },
@@ -2836,12 +3490,24 @@ export function CattiApp() {
             void refreshTaskCenter();
           },
         })
-          .then((evaluation) => applyEvaluationResult(evaluation))
-          .catch(() => {
-            // The task center retains the server-side failure and its retry action.
+          .then((evaluation) =>
+            applyEvaluationResult(evaluation, evaluationPracticeScope),
+          )
+          .catch((error) => {
+            if (
+              !monitor.signal.aborted &&
+              !(error instanceof TaskPollingError && error.code === "aborted")
+            ) {
+              setMessage(
+                error instanceof Error
+                  ? `后台评阅未完成：${error.message}`
+                  : "后台评阅未完成，请在任务中心查看状态。",
+              );
+            }
           })
           .finally(() => {
             taskMonitorControllersRef.current.delete(monitor);
+            activeEvaluationTaskIdsRef.current.delete(response.task.id);
             void refreshTaskCenter();
           });
         return;
@@ -2850,7 +3516,7 @@ export function CattiApp() {
       if (evaluationTaskControllerRef.current === controller) {
         evaluationTaskControllerRef.current = null;
       }
-      await applyEvaluationResult(evaluation);
+      await applyEvaluationResult(evaluation, evaluationPracticeScope);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "评阅失败");
     } finally {
@@ -3279,24 +3945,11 @@ export function CattiApp() {
             )
           : null;
       const suffix = dependencies
-        ? `\n关联作答 ${dependencies.attempts}、译文 ${dependencies.translations}、词条 ${dependencies.terms}、复盘 ${dependencies.reviews}。默认保留学习资产并解除关联。`
-        : "";
-      if (!window.confirm(`永久删除“${item.name}”吗？此操作不可恢复。${suffix}`))
-        return;
-      await request(`/api/trash/${item.kind}/${item.id}`, {
-        method: "DELETE",
-        body: JSON.stringify({
-          delete_attempts: false,
-          delete_translations: false,
-          delete_terms: false,
-          delete_reviews: false,
-        }),
-      });
-      removeTrashItem(item);
-      markWorkspaceChanged();
-      setMessage("已永久删除；默认保留的学习资产已解除材料关联。");
+        ? `关联作答 ${dependencies.attempts}、译文 ${dependencies.translations}、词条 ${dependencies.terms}、复盘 ${dependencies.reviews}。默认保留学习资产并解除关联。`
+        : undefined;
+      setTrashConfirmation({ action: "delete", item, dependencySummary: suffix });
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "永久删除回收站项目失败");
+      setMessage(error instanceof Error ? error.message : "读取项目依赖失败");
     } finally {
       setTrashPendingAction(null);
     }
@@ -3304,12 +3957,39 @@ export function CattiApp() {
 
   const emptyTrash = async () => {
     if (trashPendingAction) return;
-    if (
-      !window.confirm(
-        "清空回收站中的译文、参考译文、术语、复盘项与来源吗？材料及其依赖需逐项确认，默认不会批量删除。",
-      )
-    )
+    setTrashConfirmation({ action: "empty" });
+  };
+
+  const confirmTrashAction = async () => {
+    const confirmation = trashConfirmation;
+    if (!confirmation || trashPendingAction) return;
+    setTrashConfirmation(null);
+    if (confirmation.action === "delete") {
+      const item = confirmation.item;
+      setTrashPendingAction({
+        action: "delete",
+        itemKey: trashItemKey(item),
+      });
+      try {
+        await request(`/api/trash/${item.kind}/${item.id}`, {
+          method: "DELETE",
+          body: JSON.stringify({
+            delete_attempts: false,
+            delete_translations: false,
+            delete_terms: false,
+            delete_reviews: false,
+          }),
+        });
+        removeTrashItem(item);
+        markWorkspaceChanged();
+        setMessage("已永久删除；默认保留的学习资产已解除材料关联。");
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : "永久删除回收站项目失败");
+      } finally {
+        setTrashPendingAction(null);
+      }
       return;
+    }
     const kinds: TrashItem["kind"][] = [
       "translation",
       "reference",
@@ -3513,6 +4193,39 @@ export function CattiApp() {
             </h1>
           </div>
           <div className="topbar-actions">
+            <div className={`global-timer ${timing ? "running" : ""}`}>
+              <span className="timer-dot" aria-hidden="true" />
+              <b>{prettyTime(timer)}</b>
+              <label title="设置本轮训练时长">
+                <input
+                  type="number"
+                  min="1"
+                  max="240"
+                  value={Math.round(timerDuration / 60)}
+                  disabled={timing || !trainingStateReady || timerActionPending}
+                  onChange={(event) =>
+                    updateGlobalTimerMinutes(Number(event.target.value))
+                  }
+                  aria-label="计时分钟数"
+                />
+                分钟
+              </label>
+              <button
+                className="timer-primary"
+                type="button"
+                onClick={toggleGlobalTimer}
+                disabled={!trainingStateReady || timerActionPending}
+              >
+                {timing ? "暂停" : "开始"}
+              </button>
+              <button
+                type="button"
+                onClick={resetGlobalTimer}
+                disabled={!trainingStateReady || timerActionPending}
+              >
+                重置
+              </button>
+            </div>
             <span
               className={`status-message${workspaceIsSyncing ? " is-pending" : ""}`}
               role="status"
@@ -3573,8 +4286,8 @@ export function CattiApp() {
               />
               <Metric
                 label="今日训练"
-                value="00:00"
-                note="开始计时后自动记录"
+                value={prettyTime(todayTrainingSeconds)}
+                note="每次暂停后自动累计"
                 tone="blue"
               />
               <Metric
@@ -3675,17 +4388,35 @@ export function CattiApp() {
                   <button
                     className={`filter ${libraryFilter === value ? "selected" : ""}`}
                     key={value}
-                    onClick={() => setLibraryFilter(value)}
+                    onClick={() => {
+                      setLibraryFilter(value);
+                      setLibraryPage(1);
+                    }}
                   >
                     {label}
                   </button>
                 ))}
               </div>
               <div>
+                <select
+                  className="time-sort-select"
+                  value={librarySort}
+                  onChange={(event) => {
+                    setLibrarySort(event.target.value as TimeSort);
+                    setLibraryPage(1);
+                  }}
+                  aria-label="按导入时间排序材料"
+                >
+                  <option value="newest">最新导入优先</option>
+                  <option value="oldest">最早导入优先</option>
+                </select>
                 <input
                   className="library-search"
                   value={libraryQuery}
-                  onChange={(event) => setLibraryQuery(event.target.value)}
+                  onChange={(event) => {
+                    setLibraryQuery(event.target.value);
+                    setLibraryPage(1);
+                  }}
                   placeholder="搜索标题、主题或来源"
                   aria-label="搜索材料"
                 />
@@ -3789,8 +4520,9 @@ export function CattiApp() {
               />
             )}
             <div className="library-layout">
-              <div className="material-list">
-                {filteredMaterials.map((item) => (
+              <div className="library-results">
+                <div className="material-list">
+                {materialPagination.items.map((item) => (
                   <article
                     className={`material-card ${selectedMaterial?.id === item.id ? "selected" : ""}`}
                     key={item.id}
@@ -3894,6 +4626,14 @@ export function CattiApp() {
                 {!filteredMaterials.length && (
                   <Empty label="当前筛选条件下没有材料。" />
                 )}
+                </div>
+                <Pagination
+                  page={materialPagination.page}
+                  total={filteredMaterials.length}
+                  pageSize={8}
+                  label="资料库"
+                  onPageChange={setLibraryPage}
+                />
               </div>
               <aside className="source-registry">
                 <div className="section-title">
@@ -4001,26 +4741,6 @@ export function CattiApp() {
                 {selectedMaterial?.title ?? "请选择材料"}
               </div>
               <div className="practice-toolbar-actions">
-                <div className="timer">
-                  <span className={`timer-dot ${timing ? "running" : ""}`} />{" "}
-                  <b>{prettyTime(timer)}</b>
-                  <button
-                    onClick={() => {
-                      if (timer === 0) setTimer(60 * 60);
-                      setTimerRunning(!timing);
-                    }}
-                  >
-                    {timing ? "暂停" : "开始"}
-                  </button>
-                  <button
-                    onClick={() => {
-                      setTimer(60 * 60);
-                      setTimerRunning(false);
-                    }}
-                  >
-                    重置
-                  </button>
-                </div>
                 <button
                   className={`draft-save-button ${draftStatus}`}
                   disabled={!selectedMaterial || draftStatus === "saving"}
@@ -4334,11 +5054,12 @@ export function CattiApp() {
                         className="primary-button"
                         disabled={
                           busy ||
+                          evaluationInProgress ||
                           selectedProviders.length === 0
                         }
                         onClick={evaluate}
                       >
-                        {busy
+                        {busy || evaluationInProgress
                           ? "评阅中…"
                           : selectedProviders.length
                             ? latestEvaluation && retainedSuccessfulModelCount
@@ -4348,6 +5069,11 @@ export function CattiApp() {
                       </button>
                     </div>
                   </div>
+                  {evaluationInProgress && (
+                    <p className="background-evaluation-status" role="status">
+                      后台评阅中 · {evaluationProgressLabel}
+                    </p>
+                  )}
                   <p className="answer-mode-note">
                     {answerMode === "segment"
                       ? "分段模式逐段对应原文；每段可独立保存，评阅后双栏同步高亮。"
@@ -4518,31 +5244,46 @@ export function CattiApp() {
               <div className="review-filters">
                 <button
                   className={`filter ${reviewScope === "due" ? "selected" : ""}`}
-                  onClick={() => setReviewScope("due")}
+                  onClick={() => {
+                    setReviewScope("due");
+                    setReviewPage(1);
+                  }}
                 >
                   待复习 {dueItems.length}
                 </button>
                 <button
                   className={`filter ${reviewScope === "learning" ? "selected" : ""}`}
-                  onClick={() => setReviewScope("learning")}
+                  onClick={() => {
+                    setReviewScope("learning");
+                    setReviewPage(1);
+                  }}
                 >
                   学习中
                 </button>
                 <button
                   className={`filter ${reviewScope === "mastered" ? "selected" : ""}`}
-                  onClick={() => setReviewScope("mastered")}
+                  onClick={() => {
+                    setReviewScope("mastered");
+                    setReviewPage(1);
+                  }}
                 >
                   已掌握
                 </button>
                 <button
                   className={`filter ${reviewScope === "history" ? "selected" : ""}`}
-                  onClick={() => setReviewScope("history")}
+                  onClick={() => {
+                    setReviewScope("history");
+                    setReviewPage(1);
+                  }}
                 >
                   复习历史
                 </button>
               </div>
             </div>
-            <ReviewOverview summary={reviewSummary} categories={reviewCategories} selectedCategory={reviewCategory} onSelectCategory={setReviewCategory} />
+            <ReviewOverview summary={reviewSummary} categories={reviewCategories} selectedCategory={reviewCategory} onSelectCategory={(category) => {
+              setReviewCategory(category);
+              setReviewPage(1);
+            }} />
             <div className="review-grid">
               <section className="surface-card">
                 <div className="section-title">
@@ -4561,7 +5302,7 @@ export function CattiApp() {
                   <span className="count-chip">{reviewItems.length}</span>
                 </div>
                 {reviewItems.length ? (
-                  reviewItems.map((item) => (
+                  reviewPagination.items.map((item) => (
                     <ReviewRow
                       item={item}
                       onGrade={gradeReview}
@@ -4573,6 +5314,13 @@ export function CattiApp() {
                 ) : (
                   <Empty label="这个分组暂时没有复习项。完成真实模型评阅后，主要和严重问题会自动生成一张可追溯的复习卡。" />
                 )}
+                <Pagination
+                  page={reviewPagination.page}
+                  total={reviewItems.length}
+                  pageSize={6}
+                  label="复盘条目"
+                  onPageChange={setReviewPage}
+                />
               </section>
               <section className="surface-card">
                 <div className="section-title">
@@ -4596,7 +5344,7 @@ export function CattiApp() {
                     </button>
                   </div>
                 </div>
-                {data.terms.map((term) => (
+                {reviewTermPagination.items.map((term) => (
                   <button
                     className="term-card"
                     key={term.id}
@@ -4608,6 +5356,13 @@ export function CattiApp() {
                     <i>查看语境 →</i>
                   </button>
                 ))}
+                <Pagination
+                  page={reviewTermPagination.page}
+                  total={data.terms.length}
+                  pageSize={6}
+                  label="个人术语库"
+                  onPageChange={setReviewTermPage}
+                />
               </section>
             </div>
           </section>
@@ -5267,6 +6022,30 @@ export function CattiApp() {
           </button>
         </FloatingWindow>
       ))}
+      {trashConfirmation && (
+        <ConfirmationDialog
+          title={
+            trashConfirmation.action === "delete"
+              ? `永久删除“${trashConfirmation.item.name}”`
+              : "清理回收站"
+          }
+          description={
+            trashConfirmation.action === "delete"
+              ? "此操作不可恢复。"
+              : "将永久删除回收站中的译文、参考译文、术语、复盘项与来源。材料及其依赖仍需逐项确认，不会被批量删除。"
+          }
+          detail={
+            trashConfirmation.action === "delete"
+              ? trashConfirmation.dependencySummary
+              : undefined
+          }
+          confirmLabel={
+            trashConfirmation.action === "delete" ? "永久删除" : "确认清理"
+          }
+          onCancel={() => setTrashConfirmation(null)}
+          onConfirm={() => void confirmTrashAction()}
+        />
+      )}
       {pdfCalibrationProgress && (
         <div
           className="interactive-processing-overlay"
@@ -5292,6 +6071,56 @@ export function CattiApp() {
         </div>
       )}
     </main>
+  );
+}
+
+function ConfirmationDialog({
+  title,
+  description,
+  detail,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  description: string;
+  detail?: string;
+  confirmLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={onCancel}>
+      <section
+        className="confirmation-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirmation-dialog-title"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <header className="modal-header">
+          <div>
+            <p className="eyebrow">请确认操作</p>
+            <h2 id="confirmation-dialog-title">{title}</h2>
+          </div>
+          <button className="icon-close" type="button" onClick={onCancel} aria-label="关闭">
+            ×
+          </button>
+        </header>
+        <div className="confirmation-dialog-body">
+          <p>{description}</p>
+          {detail && <p className="confirmation-detail">{detail}</p>}
+        </div>
+        <footer>
+          <button className="secondary-button" type="button" onClick={onCancel}>
+            取消
+          </button>
+          <button className="danger-button" type="button" onClick={onConfirm} autoFocus>
+            {confirmLabel}
+          </button>
+        </footer>
+      </section>
+    </div>
   );
 }
 
@@ -5860,17 +6689,27 @@ function TermsPage({
 }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
+  const [sort, setSort] = useState<TimeSort>("newest");
+  const [page, setPage] = useState(1);
   const [importCategory, setImportCategory] = useState("Anki 导入");
   const filtered = useMemo(
     () =>
-      terms.filter(
-        (term) =>
-          (kind === "all" || term.term_type === kind) &&
-          `${term.japanese} ${term.chinese} ${term.category || ""} ${term.note || ""} ${decode<string[]>(term.tags_json || "[]", []).join(" ")}`
-            .toLowerCase()
-            .includes(query.toLowerCase()),
+      sortByTimestamp(
+        terms.filter(
+          (term) =>
+            (kind === "all" || term.term_type === kind) &&
+            `${term.japanese} ${term.chinese} ${term.category || ""} ${term.note || ""} ${decode<string[]>(term.tags_json || "[]", []).join(" ")}`
+              .toLowerCase()
+              .includes(query.toLowerCase()),
+        ),
+        sort,
+        (term) => term.created_at || term.updated_at,
       ),
-    [kind, query, terms],
+    [kind, query, sort, terms],
+  );
+  const pagination = useMemo(
+    () => paginateItems(filtered, page, 12),
+    [filtered, page],
   );
   const counts = useMemo(
     () =>
@@ -5920,16 +6759,33 @@ function TermsPage({
       <div className="term-filter-bar">
         <input
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setPage(1);
+          }}
           placeholder="搜索日文、中文、标签、笔记…"
         />
-        <select value={kind} onChange={(event) => setKind(event.target.value)}>
+        <select value={kind} onChange={(event) => {
+          setKind(event.target.value);
+          setPage(1);
+        }}>
           <option value="all">全部类型</option>
           {Object.entries(termTypeName).map(([value, label]) => (
             <option value={value} key={value}>
               {label}（{counts[value] ?? 0}）
             </option>
           ))}
+        </select>
+        <select
+          value={sort}
+          onChange={(event) => {
+            setSort(event.target.value as TimeSort);
+            setPage(1);
+          }}
+          aria-label="按导入时间排序词条"
+        >
+          <option value="newest">最新导入优先</option>
+          <option value="oldest">最早导入优先</option>
         </select>
         <label>
           Anki 导入分类
@@ -5964,7 +6820,7 @@ function TermsPage({
         />
       </div>
       <section className="term-library-grid">
-        {filtered.map((term) => (
+        {pagination.items.map((term) => (
           <article className="term-library-card" key={term.id}>
             <button className="term-library-main" onClick={() => onOpen(term)}>
               <div className="term-card-head">
@@ -6010,6 +6866,13 @@ function TermsPage({
           </article>
         ))}
       </section>
+      <Pagination
+        page={pagination.page}
+        total={pagination.totalItems}
+        pageSize={pagination.pageSize}
+        label="术语库"
+        onPageChange={setPage}
+      />
       {!filtered.length && (
         <Empty label="没有找到匹配词条。可以新建，或从 Anki 的 .apkg / CSV / TSV 文件导入。" />
       )}
@@ -6649,6 +7512,8 @@ function TranslationLibraryPage({
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
+  const [sort, setSort] = useState<TimeSort>("newest");
+  const [page, setPage] = useState(1);
   const categories = useMemo(
     () =>
       Array.from(
@@ -6658,14 +7523,22 @@ function TranslationLibraryPage({
   );
   const filtered = useMemo(
     () =>
-      translations.filter(
-        (item) =>
-          (category === "all" || item.category === category) &&
-          `${item.title} ${item.text} ${item.category} ${decode<string[]>(item.tags_json || "[]", []).join(" ")}`
-            .toLowerCase()
-            .includes(query.toLowerCase()),
+      sortByTimestamp(
+        translations.filter(
+          (item) =>
+            (category === "all" || item.category === category) &&
+            `${item.title} ${item.text} ${item.category} ${decode<string[]>(item.tags_json || "[]", []).join(" ")}`
+              .toLowerCase()
+              .includes(query.toLowerCase()),
+        ),
+        sort,
+        (item) => item.created_at || item.updated_at,
       ),
-    [category, query, translations],
+    [category, query, sort, translations],
+  );
+  const pagination = useMemo(
+    () => paginateItems(filtered, page, 9),
+    [filtered, page],
   );
   return (
     <section className="page-content translation-library-page">
@@ -6694,12 +7567,18 @@ function TranslationLibraryPage({
       <div className="translation-filter">
         <input
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setPage(1);
+          }}
           placeholder="搜索标题、译文、标签或分类…"
         />
         <select
           value={category}
-          onChange={(event) => setCategory(event.target.value)}
+          onChange={(event) => {
+            setCategory(event.target.value);
+            setPage(1);
+          }}
         >
           <option value="all">全部分类</option>
           {categories.map((item) => (
@@ -6707,6 +7586,17 @@ function TranslationLibraryPage({
               {item}
             </option>
           ))}
+        </select>
+        <select
+          value={sort}
+          onChange={(event) => {
+            setSort(event.target.value as TimeSort);
+            setPage(1);
+          }}
+          aria-label="按导入时间排序译文"
+        >
+          <option value="newest">最新导入优先</option>
+          <option value="oldest">最早导入优先</option>
         </select>
       </div>
       <div className="term-stat-grid">
@@ -6732,7 +7622,7 @@ function TranslationLibraryPage({
         />
       </div>
       <section className="translation-card-grid">
-        {filtered.map((item) => {
+        {pagination.items.map((item) => {
           const linkedMaterial = materials.find(
             (material) => material.id === item.material_id,
           );
@@ -6820,6 +7710,13 @@ function TranslationLibraryPage({
           );
         })}
       </section>
+      <Pagination
+        page={pagination.page}
+        total={pagination.totalItems}
+        pageSize={pagination.pageSize}
+        label="译文库"
+        onPageChange={setPage}
+      />
       {!filtered.length && (
         <Empty label="译文库还是空的。可从翻译练习点“存入译文库”，或手动录入一篇译文。" />
       )}

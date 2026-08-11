@@ -2195,6 +2195,9 @@ export function AdminWorkspace({
   const refreshing =
     (loadingSection === active && loadedSections.has(active)) ||
     backgroundSyncSections.has(active);
+  const submissionsRefreshing =
+    loadingSection === "submissions" ||
+    backgroundSyncSections.has("submissions");
 
   return (
     <section className="page-content admin-workspace">
@@ -2253,7 +2256,17 @@ export function AdminWorkspace({
 
       {!initialLoading && active === "submissions" && (
         <section className="admin-section" role="tabpanel">
-          <div className="admin-filterbar compact"><label>审核状态<select value={submissionStatus} onChange={(event) => setSubmissionStatus(event.target.value)}><option value="pending">待审核</option><option value="approved">已批准</option><option value="rejected">已驳回</option><option value="">全部</option></select></label></div>
+          <div className="admin-filterbar compact">
+            <label>审核状态<select value={submissionStatus} onChange={(event) => setSubmissionStatus(event.target.value)}><option value="pending">待审核</option><option value="approved">已批准</option><option value="rejected">已驳回</option><option value="">全部</option></select></label>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={submissionsRefreshing}
+              onClick={() => void load("submissions", { force: true })}
+            >
+              {submissionsRefreshing ? "刷新中…" : "刷新"}
+            </button>
+          </div>
           <div className="admin-list">
             {submissions.map((item) => (
               <article className="admin-submission-row" key={item.id}>

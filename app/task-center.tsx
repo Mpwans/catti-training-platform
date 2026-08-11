@@ -14,6 +14,10 @@ export type TaskCenterItem = {
   created_at?: string;
   updated_at?: string;
   retryable?: boolean;
+  context?: {
+    material_id?: string;
+    translation_record_id?: string | null;
+  } | null;
 };
 
 const taskNames: Record<string, string> = {

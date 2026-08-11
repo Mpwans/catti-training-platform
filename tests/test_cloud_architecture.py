@@ -1368,10 +1368,17 @@ def test_alembic_fresh_upgrade_reaches_current_security_head(tmp_path):
     indexes = {
         item[1] for item in connection.execute("PRAGMA index_list(users)")
     }
+    tables = {
+        item[0]
+        for item in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
     connection.close()
     assert "lease_token" in columns
     assert "idx_users_email_normalized" in indexes
-    assert revision == "20260810_07"
+    assert {"training_sessions", "training_daily_summaries"} <= tables
+    assert revision == "20260812_08"
 
 
 def test_pdf_reprocess_worker_handler_creates_recoverable_draft(tmp_path, monkeypatch):

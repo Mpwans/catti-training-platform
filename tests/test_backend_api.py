@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 
 
 def make_client(tmp_path, monkeypatch):
+    # Most API behavior tests exercise the direct response contract. Background
+    # queue execution has dedicated coverage in the cloud architecture suite.
+    monkeypatch.setenv("CATTI_TASK_MODE", "inline")
     app_module = importlib.import_module("backend.app")
     monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "catti-test.db")
     monkeypatch.setattr(app_module, "ASSET_DIR", tmp_path / "assets")
@@ -282,6 +285,144 @@ def test_auto_api_style_uses_chat_completions_for_openai_relay():
     ) == "responses"
 
 
+def test_provider_base_accepts_a_pasted_completion_endpoint():
+    app_module = importlib.import_module("backend.app")
+
+    assert app_module.normalized_provider_base(
+        "openai_compatible",
+        "https://relay.example/api/v1/chat/completions/",
+    ) == "https://relay.example/api/v1"
+    assert app_module.normalized_provider_base(
+        "openai_compatible",
+        "https://relay.example/openai/v1/responses",
+    ) == "https://relay.example/openai/v1"
+    assert app_module.versioned_api_root_candidate(
+        {"provider_type": "openai_compatible", "base_url": "https://relay.example"}
+    ) == "https://relay.example/v1"
+    assert app_module.versioned_api_root_candidate(
+        {"provider_type": "deepseek", "base_url": "https://api.deepseek.com"}
+    ) is None
+
+
+def test_upstream_error_detail_extracts_json_and_hides_html():
+    app_module = importlib.import_module("backend.app")
+
+    class JsonResponse:
+        headers = {"content-type": "application/json"}
+        text = '{"error":{"message":"model unavailable","code":"upstream_busy"}}'
+        reason_phrase = "Bad Gateway"
+
+        @staticmethod
+        def json():
+            return {"error": {"message": "model unavailable", "code": "upstream_busy"}}
+
+    class HtmlResponse:
+        headers = {"content-type": "text/html; charset=UTF-8"}
+        text = "<!DOCTYPE html><html><head><title>relay.example | 524: A timeout occurred</title></head><body>internal proxy markup</body></html>"
+        reason_phrase = "Timeout"
+
+        @staticmethod
+        def json():
+            raise ValueError("not json")
+
+    assert app_module.upstream_error_detail(JsonResponse()) == "model unavailable（upstream_busy）"
+    html_detail = app_module.upstream_error_detail(HtmlResponse())
+    assert html_detail == "上游网关返回 HTML 错误页（relay.example | 524: A timeout occurred）"
+    assert "DOCTYPE" not in html_detail
+    assert "internal proxy markup" not in html_detail
+
+
+def test_raw_completion_turns_html_524_into_safe_typed_error(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+
+    class FakeResponse:
+        is_error = True
+        status_code = 524
+        reason_phrase = "A Timeout Occurred"
+        headers = {"content-type": "text/html"}
+        text = "<!DOCTYPE html><html><head><title>524: A timeout occurred</title></head><body>proxy internals</body></html>"
+
+        @staticmethod
+        def json():
+            raise ValueError("not json")
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", FakeAsyncClient)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "relay-model",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    with pytest.raises(app_module.ProviderHTTPError) as raised:
+        asyncio.run(app_module.raw_chat_completion(provider, "relay-key", []))
+
+    assert raised.value.status_code == 524
+    readable = app_module.readable_model_error(raised.value, 20)
+    assert readable.startswith("中转站等待上游模型超时（HTTP 524）")
+    assert "DOCTYPE" not in readable
+    assert "proxy internals" not in readable
+
+
+def test_raw_completion_rejects_successful_html_proxy_page(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+
+    class FakeResponse:
+        is_error = False
+        status_code = 200
+        reason_phrase = "OK"
+        headers = {"content-type": "text/html"}
+        text = "<html><head><title>Sign in</title></head><body>relay login</body></html>"
+
+        @staticmethod
+        def json():
+            raise ValueError("not json")
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", FakeAsyncClient)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "relay-model",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    with pytest.raises(ValueError, match="HTML 页面而不是模型 JSON") as raised:
+        asyncio.run(app_module.raw_chat_completion(provider, "relay-key", []))
+    assert "relay login" not in str(raised.value)
+
+
 def test_deepseek_named_compatible_payload_disables_thinking():
     app_module = importlib.import_module("backend.app")
 
@@ -525,14 +666,19 @@ def test_portable_json_completion_falls_back_from_responses_to_chat_completions(
     assert attempts == ["responses", "chat_completions"]
 
 
-def test_portable_json_completion_falls_back_from_responses_gateway_timeout(monkeypatch):
+def test_portable_json_completion_falls_back_from_responses_html_524(monkeypatch):
     app_module = importlib.import_module("backend.app")
     attempts = []
 
     async def fake_completion(provider, _api_key, _messages, **_kwargs):
         attempts.append(app_module.resolved_provider_api_style(provider))
         if app_module.resolved_provider_api_style(provider) == "responses":
-            raise ValueError("Responses API HTTP 504：Gateway Timeout")
+            raise app_module.ProviderHTTPError(
+                "Responses API",
+                524,
+                "上游网关返回 HTML 错误页（524: A timeout occurred）",
+                content_type="text/html",
+            )
         return json.dumps(_evaluation_json_payload())
 
     monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
@@ -555,7 +701,163 @@ def test_portable_json_completion_falls_back_from_responses_gateway_timeout(monk
     )
 
     assert result["total_score"] == 84
-    assert attempts == ["responses", "chat_completions"]
+    assert attempts == ["responses", "responses", "chat_completions"]
+
+
+def test_portable_json_completion_retries_responses_after_remote_disconnect(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **kwargs):
+        attempts.append(
+            {
+                "api_style": app_module.resolved_provider_api_style(provider),
+                "json_mode": kwargs["json_mode"],
+                "max_tokens": kwargs["max_tokens"],
+                "omit_reasoning": bool(provider.get("_omit_reasoning_effort")),
+            }
+        )
+        if len(attempts) == 1:
+            raise app_module.httpx.RemoteProtocolError(
+                "Server disconnected without sending a response."
+            )
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "gpt-5-relay-alias",
+        "base_url": "https://relay.example/v1",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "max",
+        "api_style": "responses",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "Return one json object."}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert attempts == [
+        {
+            "api_style": "responses",
+            "json_mode": True,
+            "max_tokens": 3000,
+            "omit_reasoning": False,
+        },
+        {
+            "api_style": "responses",
+            "json_mode": False,
+            "max_tokens": 2048,
+            "omit_reasoning": True,
+        },
+    ]
+
+
+def test_portable_json_completion_tries_versioned_root_before_chat_fallback(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **kwargs):
+        base_url = app_module.provider_request_base_url(provider)
+        attempts.append(
+            {
+                "api_style": app_module.resolved_provider_api_style(provider),
+                "base_url": base_url,
+                "json_mode": kwargs["json_mode"],
+            }
+        )
+        if base_url == "https://relay.example":
+            raise app_module.httpx.RemoteProtocolError(
+                "Server disconnected without sending a response."
+            )
+        return json.dumps(_evaluation_json_payload())
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "gpt-5-relay-alias",
+        "base_url": "https://relay.example",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "max",
+        "api_style": "responses",
+    }
+
+    result = asyncio.run(
+        app_module.portable_json_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "Return one json object."}],
+        )
+    )
+
+    assert result["total_score"] == 84
+    assert attempts == [
+        {"api_style": "responses", "base_url": "https://relay.example", "json_mode": True},
+        {"api_style": "responses", "base_url": "https://relay.example", "json_mode": False},
+        {"api_style": "responses", "base_url": "https://relay.example/v1", "json_mode": False},
+    ]
+
+
+def test_portable_text_completion_tries_versioned_root_for_html_dashboard(monkeypatch):
+    app_module = importlib.import_module("backend.app")
+    attempts = []
+
+    async def fake_completion(provider, _api_key, _messages, **_kwargs):
+        base_url = app_module.provider_request_base_url(provider)
+        attempts.append(base_url)
+        if base_url == "https://relay.example":
+            raise ValueError("Chat Completions API returned an HTML dashboard page")
+        return "OK"
+
+    monkeypatch.setattr(app_module, "raw_chat_completion", fake_completion)
+    provider = {
+        "provider_type": "openai_compatible",
+        "model": "relay-model",
+        "base_url": "https://relay.example",
+        "timeout_seconds": 20,
+        "thinking_mode": "disabled",
+        "reasoning_effort": "standard",
+        "api_style": "chat_completions",
+    }
+
+    assert asyncio.run(
+        app_module.portable_text_completion(
+            provider,
+            "relay-key",
+            [{"role": "user", "content": "Return OK"}],
+        )
+    ) == "OK"
+    assert attempts == ["https://relay.example", "https://relay.example/v1"]
+
+
+def test_responses_payload_can_remove_optional_relay_incompatible_fields():
+    app_module = importlib.import_module("backend.app")
+
+    payload = app_module.responses_completion_payload(
+        {
+            "model": "gpt-5-relay-alias",
+            "reasoning_effort": "max",
+            "_omit_reasoning_effort": True,
+            "_use_legacy_responses_max_tokens": True,
+            "_omit_responses_store": True,
+        },
+        [{"role": "user", "content": "Return one json object."}],
+        max_tokens=512,
+        json_mode=False,
+    )
+
+    assert payload["max_tokens"] == 512
+    assert "max_output_tokens" not in payload
+    assert "reasoning" not in payload
+    assert "store" not in payload
+    assert "text" not in payload
 
 
 def test_portable_text_completion_falls_back_from_responses_gateway_timeout(monkeypatch):
@@ -681,6 +983,40 @@ def test_normalized_model_result_keeps_all_structured_feedback():
 
     assert len(normalized["issues"]) == 7
     assert len(normalized["strengths"]) == 8
+
+
+def test_normalized_model_result_coerces_scalar_and_alias_strengths():
+    app_module = importlib.import_module("backend.app")
+    payload = {
+        "total_score": 80,
+        "dimensions": {
+            "accuracy": 80,
+            "completeness": 80,
+            "expression": 80,
+            "style": 80,
+            "terminology": 80,
+        },
+        "issues": [],
+        "summary": "完整总结",
+    }
+
+    scalar = app_module.normalize_result(
+        {**payload, "strengths": "整体翻译流畅，对原文信息把握准确。"}
+    )
+    alias = app_module.normalize_result(
+        {
+            **payload,
+            "strengths": [],
+            "positives": {"items": ["信息完整", {"content": "表达自然"}]},
+        }
+    )
+    fragmented = app_module.normalize_result(
+        {**payload, "strengths": list("整体翻译流畅")}
+    )
+
+    assert scalar["strengths"] == ["整体翻译流畅，对原文信息把握准确。"]
+    assert alias["strengths"] == ["信息完整", "表达自然"]
+    assert fragmented["strengths"] == ["整体翻译流畅"]
 
 
 def test_deepseek_reason_recovers_exact_source_and_target_quotes():

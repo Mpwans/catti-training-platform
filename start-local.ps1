@@ -13,6 +13,15 @@ if (-not (Test-Path $pythonPath)) {
 
 New-Item -ItemType Directory -Force -Path $dataDirectory | Out-Null
 
+# Long model reviews must not remain attached to the browser request. Preserve
+# an explicit operator override, but make the supported local launch durable.
+if ([string]::IsNullOrWhiteSpace($env:CATTI_TASK_MODE)) {
+  $env:CATTI_TASK_MODE = 'embedded'
+}
+if ([string]::IsNullOrWhiteSpace($env:CATTI_EMBEDDED_WORKER)) {
+  $env:CATTI_EMBEDDED_WORKER = '1'
+}
+
 function Test-LocalPort([int]$Port) {
   return $null -ne (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1)
 }
