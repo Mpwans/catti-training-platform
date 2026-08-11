@@ -50,6 +50,32 @@ def start_timer(client, client_session_id="browser-session"):
     return response.json()
 
 
+def test_training_daily_summary_upsert_qualifies_postgres_target_column(
+    monkeypatch,
+):
+    app_module = importlib.import_module("backend.app")
+
+    class CapturingConnection:
+        def __init__(self):
+            self.query = ""
+
+        def execute(self, query, _values):
+            self.query = query
+
+    connection = CapturingConnection()
+    app_module.record_training_daily_parts(
+        connection,
+        "owner-1",
+        {"2026-01-01": 1_000},
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    assert (
+        "elapsed_ms = training_daily_summaries.elapsed_ms + excluded.elapsed_ms"
+        in connection.query
+    )
+
+
 def test_training_state_and_lightweight_heartbeat_are_server_authoritative(
     tmp_path, monkeypatch
 ):

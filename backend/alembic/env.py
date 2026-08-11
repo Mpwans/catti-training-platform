@@ -46,7 +46,10 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
-    with connectable.connect() as connection:
+    # The session advisory lock starts PostgreSQL's implicit transaction. Keep
+    # the full migration lifecycle inside an engine-managed transaction so the
+    # Alembic version row and DDL are committed before the connection closes.
+    with connectable.begin() as connection:
         is_postgresql = connection.dialect.name == "postgresql"
         if is_postgresql:
             connection.exec_driver_sql(

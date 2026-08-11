@@ -2728,8 +2728,15 @@ def _run_mocked_alembic_online(monkeypatch, dialect, *, fail=False, events=None)
 
     class Connectable:
         @contextmanager
-        def connect(self):
-            yield Connection()
+        def begin(self):
+            events.append(("transaction_begin", None))
+            try:
+                yield Connection()
+            except Exception:
+                events.append(("transaction_rollback", None))
+                raise
+            else:
+                events.append(("transaction_commit", None))
 
     @contextmanager
     def transaction():
@@ -2763,11 +2770,17 @@ def test_alembic_online_postgres_locks_migrations_but_sqlite_does_not(monkeypatc
 
     lock_id = app_module.POSTGRES_INITIALIZE_ADVISORY_LOCK_ID
     assert postgres_events == [
+        ("transaction_begin", None),
         ("lock", lock_id),
         ("migrate", None),
         ("unlock", lock_id),
+        ("transaction_commit", None),
     ]
-    assert sqlite_events == [("migrate", None)]
+    assert sqlite_events == [
+        ("transaction_begin", None),
+        ("migrate", None),
+        ("transaction_commit", None),
+    ]
 
 
 def test_alembic_online_postgres_unlocks_when_migration_fails(monkeypatch):
@@ -2780,7 +2793,13 @@ def test_alembic_online_postgres_unlocks_when_migration_fails(monkeypatch):
         )
 
     lock_id = app_module.POSTGRES_INITIALIZE_ADVISORY_LOCK_ID
-    assert events == [("lock", lock_id), ("migrate", None), ("unlock", lock_id)]
+    assert events == [
+        ("transaction_begin", None),
+        ("lock", lock_id),
+        ("migrate", None),
+        ("unlock", lock_id),
+        ("transaction_rollback", None),
+    ]
 
 
 def _mock_postgres_initialize(monkeypatch, app_module, *, fail=False):

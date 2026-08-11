@@ -3272,7 +3272,7 @@ def record_training_daily_parts(
             """INSERT INTO training_daily_summaries
             (owner_id, local_date, elapsed_ms, updated_at) VALUES (?, ?, ?, ?)
             ON CONFLICT(owner_id, local_date) DO UPDATE SET
-              elapsed_ms = elapsed_ms + excluded.elapsed_ms,
+              elapsed_ms = training_daily_summaries.elapsed_ms + excluded.elapsed_ms,
               updated_at = excluded.updated_at""",
             (owner_id, local_date, elapsed_ms, timestamp),
         )
