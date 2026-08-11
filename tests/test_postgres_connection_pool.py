@@ -257,7 +257,7 @@ def test_postgres_pool_factory_uses_the_small_process_local_configuration(
     db_compat._new_postgres_pool("postgresql://pool-test.invalid/catti")
 
     assert captured["min_size"] == 1
-    assert captured["max_size"] == 2
+    assert captured["max_size"] == 4
     assert captured["num_workers"] == 1
     assert captured["open"] is False
     assert captured["open_wait"] is False

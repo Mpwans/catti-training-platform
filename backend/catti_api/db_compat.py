@@ -15,9 +15,9 @@ _PRAGMA_TABLE_INFO = re.compile(
 )
 
 # The cloud service is deliberately small: one Python process reuses at most
-# two PostgreSQL sessions. SQLite never enters this path.
+# four PostgreSQL sessions. SQLite never enters this path.
 POSTGRES_POOL_MIN_SIZE = 1
-POSTGRES_POOL_MAX_SIZE = 2
+POSTGRES_POOL_MAX_SIZE = 4
 POSTGRES_POOL_TIMEOUT_SECONDS = 10.0
 
 _POSTGRES_POOL_LOCK = threading.Lock()
