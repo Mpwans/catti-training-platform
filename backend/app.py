@@ -5387,8 +5387,30 @@ def bootstrap() -> dict[str, Any]:
                     ORDER BY purpose, language_pair, scope DESC, created_at DESC
                 """, (OWNER_ID,))
             subscriptions = rows(connection, "SELECT * FROM subscriptions WHERE owner_id = ? ORDER BY created_at DESC", (OWNER_ID,))
+            pending_counts_by_subscription = {
+                str(subscription["id"]): 0 for subscription in subscriptions
+            }
+            if subscriptions:
+                subscription_ids = [str(subscription["id"]) for subscription in subscriptions]
+                subscription_placeholders = ", ".join(
+                    "?" for _ in subscription_ids
+                )
+                for item in rows(
+                    connection,
+                    f"""SELECT subscription_id, COUNT(*) AS pending_count
+                    FROM subscription_items
+                    WHERE subscription_id IN ({subscription_placeholders})
+                      AND status = 'pending_review'
+                    GROUP BY subscription_id""",
+                    tuple(subscription_ids),
+                ):
+                    pending_counts_by_subscription[str(item["subscription_id"])] = int(
+                        item["pending_count"]
+                    )
             for subscription in subscriptions:
-                subscription["pending_count"] = connection.execute("SELECT COUNT(*) FROM subscription_items WHERE subscription_id = ? AND status = 'pending_review'", (subscription["id"],)).fetchone()[0]
+                subscription["pending_count"] = pending_counts_by_subscription[
+                    str(subscription["id"])
+                ]
             subscription_items = rows(connection, "SELECT * FROM subscription_items WHERE owner_id = ? AND status = 'pending_review' ORDER BY created_at DESC LIMIT 30", (OWNER_ID,))
             recent_runs = rows(connection, """
                 SELECT evaluation_runs.* FROM evaluation_runs

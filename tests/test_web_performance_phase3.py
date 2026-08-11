@@ -346,6 +346,80 @@ def test_bootstrap_batches_review_events_without_mixing_groups(tmp_path, monkeyp
     assert metric["sql_query_count"] == 16
 
 
+def test_bootstrap_batches_subscription_pending_counts(tmp_path, monkeypatch):
+    app_module = configure_app(tmp_path, monkeypatch)
+    client = TestClient(app_module.app)
+    register(client)
+    connection = app_module.connect()
+    try:
+        owner_id = app_module.row(
+            connection,
+            "SELECT id FROM users WHERE email = ?",
+            ("phase3@example.test",),
+        )["id"]
+        created_at = "2026-08-11T00:00:00+00:00"
+        for subscription_id in (
+            "phase5-subscription-a",
+            "phase5-subscription-b",
+            "phase5-subscription-c",
+        ):
+            connection.execute(
+                """INSERT INTO subscriptions
+                (id, owner_id, source_id, name, feed_url, interval_hours, enabled,
+                 last_checked_at, created_at)
+                VALUES (?, ?, NULL, ?, ?, 24, 1, NULL, ?)""",
+                (
+                    subscription_id,
+                    owner_id,
+                    subscription_id,
+                    f"https://example.test/{subscription_id}",
+                    created_at,
+                ),
+            )
+        for item_id, subscription_id, status in (
+            ("phase5-item-a-1", "phase5-subscription-a", "pending_review"),
+            ("phase5-item-a-2", "phase5-subscription-a", "pending_review"),
+            ("phase5-item-a-done", "phase5-subscription-a", "approved"),
+            ("phase5-item-c-1", "phase5-subscription-c", "pending_review"),
+        ):
+            connection.execute(
+                """INSERT INTO subscription_items
+                (id, subscription_id, owner_id, title, url, published_at, summary,
+                 status, created_at)
+                VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)""",
+                (
+                    item_id,
+                    subscription_id,
+                    owner_id,
+                    item_id,
+                    f"https://example.test/{item_id}",
+                    status,
+                    created_at,
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with capture_web_performance_logs(app_module) as records:
+        response = client.get("/api/bootstrap")
+    assert response.status_code == 200
+    pending_counts = {
+        item["id"]: item["pending_count"]
+        for item in response.json()["subscriptions"]
+    }
+    assert pending_counts == {
+        "phase5-subscription-a": 2,
+        "phase5-subscription-b": 0,
+        "phase5-subscription-c": 1,
+    }
+
+    metric = web_performance_record(records, "/api/bootstrap")
+    # Three subscriptions share one GROUP BY query. The previous per-card
+    # COUNT(*) loop used two more statements in this scenario.
+    assert metric["sql_query_count"] == 16
+
+
 def test_translation_list_batches_current_snapshot_payloads(tmp_path, monkeypatch):
     app_module = configure_app(tmp_path, monkeypatch)
     client = TestClient(app_module.app)
