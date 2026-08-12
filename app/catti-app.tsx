@@ -61,9 +61,12 @@ import {
 import {
   browserTrainingTimezone,
   createOptimisticTrainingState,
+  createTrainingPreferenceSaveCoordinator,
   createTrainingClientSessionId,
   createTrainingMutationGate,
+  commitTrainingMinutesDraft,
   normalizeTrainingState,
+  reconcileTrainingMutationResponse,
   trainingMonotonicNow,
   trainingSnapshotBaselineMonotonicMs,
   trainingTimerDisplay,
@@ -787,9 +790,11 @@ export function CattiApp() {
   const [timer, setTimer] = useState(60 * 60);
   const [timerDuration, setTimerDuration] = useState(60 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
+  const [timerMinutesDraft, setTimerMinutesDraft] = useState("60");
   const [todayTrainingSeconds, setTodayTrainingSeconds] = useState(0);
   const [trainingStateReady, setTrainingStateReady] = useState(false);
   const [timerActionPending, setTimerActionPending] = useState(false);
+  const [, setTrainingPreferenceSavePending] = useState(false);
   const [message, setMessage] = useState("正在连接本地资料库…");
   const [busy, setBusy] = useState(false);
   const [showAddMaterial, setShowAddMaterial] = useState(false);
@@ -843,6 +848,9 @@ export function CattiApp() {
   const timerRef = useRef(timer);
   const timerDurationRef = useRef(timerDuration);
   const timerDefaultSecondsRef = useRef(60 * 60);
+  const timerMinutesDraftRef = useRef("60");
+  const timerMinutesEditingRef = useRef(false);
+  const timerDurationDirtyRef = useRef(false);
   const trainingStateRef = useRef<TrainingStateSnapshot | null>(null);
   const trainingStateBaselineMonotonicRef = useRef(0);
   const trainingMutationGateRef = useRef(createTrainingMutationGate());
@@ -851,6 +859,30 @@ export function CattiApp() {
   const trainingHydratedOwnerRef = useRef("");
   const trainingLegacyMigrationOwnerRef = useRef("");
   const trainingClientSessionIdRef = useRef(createTrainingClientSessionId());
+  const trainingPreferenceSaveRef = useRef<ReturnType<
+    typeof createTrainingPreferenceSaveCoordinator
+  > | null>(null);
+  useEffect(() => {
+    trainingPreferenceSaveRef.current = createTrainingPreferenceSaveCoordinator({
+      save: async (durationSeconds) => {
+        await request("/api/v1/me/training-preferences", {
+          method: "PATCH",
+          body: JSON.stringify({ timer_default_seconds: durationSeconds }),
+        });
+      },
+      onSaved: (durationSeconds) => {
+        timerDefaultSecondsRef.current = durationSeconds;
+        setTrainingPreferenceSavePending(false);
+      },
+      onError: () => {
+        setTrainingPreferenceSavePending(false);
+        setMessage("默认计时时长保存失败，本轮计时不受影响。");
+      },
+    });
+    return () => {
+      trainingPreferenceSaveRef.current = null;
+    };
+  }, []);
   const [promptEditor, setPromptEditor] = useState<Prompt | null>(null);
   const [referenceBusy, setReferenceBusy] = useState(false);
   const [referenceMode, setReferenceMode] = useState<
@@ -956,11 +988,16 @@ export function CattiApp() {
     setActiveSegmentId(null);
     setTimer(60 * 60);
     setTimerDuration(60 * 60);
+    setTimerMinutesDraft("60");
     setTimerRunning(false);
     setTodayTrainingSeconds(0);
     setTrainingStateReady(false);
     setTimerActionPending(false);
+    setTrainingPreferenceSavePending(false);
     timerDefaultSecondsRef.current = 60 * 60;
+    timerMinutesDraftRef.current = "60";
+    timerMinutesEditingRef.current = false;
+    timerDurationDirtyRef.current = false;
     trainingStateRef.current = null;
     trainingStateBaselineMonotonicRef.current = 0;
     trainingMutationGateRef.current = createTrainingMutationGate();
@@ -1965,15 +2002,25 @@ export function CattiApp() {
         receivedAtMonotonicMs,
       );
       const durationSeconds =
-        state.timer?.duration_seconds ?? timerDefaultSecondsRef.current;
+        !state.timer?.id && trainingPreferenceSaveRef.current?.isPending()
+          ? timerDurationRef.current
+          : state.timer?.duration_seconds ?? state.default_duration_seconds;
       const remainingSeconds = Math.ceil(display.remainingMs / 1000);
 
       trainingStateRef.current = state;
       trainingStateBaselineMonotonicRef.current = baselineMonotonicMs;
+      timerDefaultSecondsRef.current = state.default_duration_seconds;
       timerDurationRef.current = durationSeconds;
-      timerRef.current = remainingSeconds;
+      timerRef.current = !state.timer?.id && trainingPreferenceSaveRef.current?.isPending()
+        ? durationSeconds
+        : remainingSeconds;
       setTimerDuration(durationSeconds);
-      setTimer(remainingSeconds);
+      setTimer(timerRef.current);
+      if (!timerMinutesEditingRef.current) {
+        const nextDraft = String(Math.round(durationSeconds / 60));
+        timerMinutesDraftRef.current = nextDraft;
+        setTimerMinutesDraft(nextDraft);
+      }
       setTodayTrainingSeconds(display.todayTrainingSeconds);
       setTimerRunning(display.running);
       setTrainingStateReady(true);
@@ -2018,6 +2065,73 @@ export function CattiApp() {
     },
     [],
   );
+
+  const applyReconciledTrainingState = useCallback(
+    (
+      payload: unknown,
+      action: "start" | "resume" | "pause" | "reset",
+      requestStartedAtMonotonicMs: number,
+      frozenRemainingSeconds?: number,
+    ) => {
+      const receivedAtMonotonicMs = trainingMonotonicNow();
+      const reconciled = reconcileTrainingMutationResponse(
+        payload,
+        trainingStateRef.current ?? normalizeTrainingState(payload),
+        trainingStateBaselineMonotonicRef.current || receivedAtMonotonicMs,
+        action,
+        {
+          requestStartedAtMonotonicMs,
+          receivedAtMonotonicMs,
+          receivedAtWallClockMs: Date.now(),
+          frozenRemainingSeconds,
+          committedDurationSeconds: timerDurationRef.current,
+        },
+      );
+      const display = trainingTimerDisplay(
+        reconciled.state,
+        reconciled.baselineMonotonicMs,
+        receivedAtMonotonicMs,
+      );
+      const durationSeconds = reconciled.state.timer?.duration_seconds
+        ?? timerDurationRef.current;
+      const remainingSeconds = Math.ceil(display.remainingMs / 1000);
+      trainingStateRef.current = reconciled.state;
+      trainingStateBaselineMonotonicRef.current = reconciled.baselineMonotonicMs;
+      timerDefaultSecondsRef.current = reconciled.state.default_duration_seconds;
+      timerDurationRef.current = durationSeconds;
+      timerRef.current = remainingSeconds;
+      setTimerDuration(durationSeconds);
+      setTimer(remainingSeconds);
+      setTodayTrainingSeconds(display.todayTrainingSeconds);
+      setTimerRunning(display.running);
+      setTrainingStateReady(true);
+    },
+    [],
+  );
+
+  const commitGlobalTimerMinutes = useCallback(() => {
+    const committed = commitTrainingMinutesDraft(
+      timerMinutesDraftRef.current,
+      timerDurationRef.current,
+    );
+    timerMinutesDraftRef.current = committed.draftMinutes;
+    setTimerMinutesDraft(committed.draftMinutes);
+    if (!committed.valid) return timerDurationRef.current;
+
+    const durationSeconds = committed.durationSeconds;
+    if (durationSeconds === timerDurationRef.current) return durationSeconds;
+    timerDurationRef.current = durationSeconds;
+    timerDefaultSecondsRef.current = durationSeconds;
+    timerRef.current = durationSeconds;
+    timerDurationDirtyRef.current =
+      Boolean(trainingStateRef.current?.timer?.id) &&
+      trainingStateRef.current?.timer?.duration_seconds !== durationSeconds;
+    setTimerDuration(durationSeconds);
+    setTimer(durationSeconds);
+    setTrainingPreferenceSavePending(true);
+    trainingPreferenceSaveRef.current?.enqueue(durationSeconds);
+    return durationSeconds;
+  }, []);
 
   const syncTrainingState = useCallback(async (force = false): Promise<void> => {
     if (!auth?.authenticated || !timerOwnerKey) return;
@@ -2085,45 +2199,59 @@ export function CattiApp() {
           trainingMonotonicNow(),
         )
       : null;
+    const committedDurationSeconds = timing
+      ? timerDurationRef.current
+      : commitGlobalTimerMinutes();
+    const startsNewDuration = timerDurationDirtyRef.current;
     const action =
       currentTimer?.id &&
+      !startsNewDuration &&
       currentTimer.status === "running" &&
       currentDisplay?.running
         ? "pause"
         : currentTimer?.id &&
+            !startsNewDuration &&
             currentTimer.remaining_ms > 0 &&
             (currentTimer.status === "paused" ||
               (currentTimer.status === "running" && !currentDisplay?.running))
           ? "resume"
           : "start";
     const requestStartedAtMonotonicMs = trainingMonotonicNow();
+    const frozenRemainingSeconds =
+      action === "pause" && currentDisplay
+        ? Math.ceil(currentDisplay.remainingMs / 1000)
+        : undefined;
+    if (action === "start") {
+      timerDurationRef.current = committedDurationSeconds;
+      timerRef.current = committedDurationSeconds;
+      setTimerDuration(committedDurationSeconds);
+      setTimer(committedDurationSeconds);
+    }
     applyOptimisticTrainingState(action);
     try {
-      if (
-        currentTimer?.id &&
-        currentTimer.status === "running" &&
-        currentDisplay?.running
-      ) {
+      if (action === "pause" && currentTimer?.id) {
         const response = await request<unknown>(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/pause`, {
           method: "POST",
           body: JSON.stringify({ expected_version: currentTimer.version }),
         });
-        applyTrainingState(response, requestStartedAtMonotonicMs);
-      } else if (
-        currentTimer?.id &&
-        currentTimer.remaining_ms > 0 &&
-        (currentTimer.status === "paused" ||
-          (currentTimer.status === "running" && !currentDisplay?.running))
-      ) {
+        applyReconciledTrainingState(
+          response,
+          "pause",
+          requestStartedAtMonotonicMs,
+          frozenRemainingSeconds,
+        );
+      } else if (action === "resume" && currentTimer?.id) {
         const response = await request<unknown>(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/resume`, {
           method: "POST",
           body: JSON.stringify({ expected_version: currentTimer.version }),
         });
-        applyTrainingState(response, requestStartedAtMonotonicMs);
+        applyReconciledTrainingState(response, "resume", requestStartedAtMonotonicMs);
       } else {
         if (
           currentTimer?.id &&
-          (currentTimer.remaining_ms <= 0 || currentDisplay?.remainingMs === 0)
+          (startsNewDuration ||
+            currentTimer.remaining_ms <= 0 ||
+            currentDisplay?.remainingMs === 0)
         ) {
           await request(
             `/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/reset`,
@@ -2137,12 +2265,13 @@ export function CattiApp() {
         const response = await request<unknown>("/api/v1/training/sessions", {
           method: "POST",
           body: JSON.stringify({
-            duration_seconds: timerDurationRef.current,
+            duration_seconds: committedDurationSeconds,
             client_session_id: trainingClientSessionIdRef.current,
             ...(currentTimer ? { expected_version: currentTimer.version } : {}),
           }),
         });
-        applyTrainingState(response, requestStartedAtMonotonicMs);
+        applyReconciledTrainingState(response, "start", requestStartedAtMonotonicMs);
+        timerDurationDirtyRef.current = false;
       }
     } catch (error) {
       trainingMutationGateRef.current.finish(mutationGeneration);
@@ -2191,7 +2320,7 @@ export function CattiApp() {
         },
       );
       rotateTrainingClientSession();
-      applyTrainingState(response, requestStartedAtMonotonicMs);
+      applyReconciledTrainingState(response, "reset", requestStartedAtMonotonicMs);
     } catch (error) {
       trainingMutationGateRef.current.finish(mutationGeneration);
       try {
@@ -2205,46 +2334,6 @@ export function CattiApp() {
     setTimerActionPending(false);
   };
 
-  const updateGlobalTimerMinutes = async (minutes: number) => {
-    if (!auth?.authenticated || !trainingStateReady || timing || timerActionPending)
-      return;
-    const duration = Math.min(240, Math.max(1, Math.round(minutes || 1))) * 60;
-    const currentTimer = trainingStateRef.current?.timer;
-    setTimerActionPending(true);
-    try {
-      if (
-        currentTimer?.id &&
-        (currentTimer.status === "paused" ||
-          currentTimer.status === "expired" ||
-          currentTimer.status === "running")
-      ) {
-        await request(
-          `/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/reset`,
-          {
-            method: "POST",
-            body: JSON.stringify({ expected_version: currentTimer.version }),
-          },
-        );
-        rotateTrainingClientSession();
-      }
-      const preferences = await request<{ timer_default_seconds?: number }>(
-        "/api/v1/me/training-preferences",
-        {
-          method: "PATCH",
-          body: JSON.stringify({ timer_default_seconds: duration }),
-        },
-      );
-      timerDefaultSecondsRef.current = Math.max(
-        60,
-        Number(preferences?.timer_default_seconds) || duration,
-      );
-      await syncTrainingState(true);
-    } catch (error) {
-      await recoverTrainingTimer(error);
-    } finally {
-      setTimerActionPending(false);
-    }
-  };
   const issuePanelId = (issue: Issue) =>
     `issue-${issue.segment_id ?? "full"}-${issue.category}-${issue.source_quote}-${issue.target_quote}`;
   const openIssue = (issue: Issue, anchor?: DOMRect) => {
@@ -4308,15 +4397,28 @@ export function CattiApp() {
                   type="number"
                   min="1"
                   max="240"
-                  value={Math.round(timerDuration / 60)}
+                  value={timerMinutesDraft}
                   disabled={
                     timing ||
-                    !trainingStateReady ||
-                    timerActionPending
+                    !trainingStateReady
                   }
-                  onChange={(event) =>
-                    updateGlobalTimerMinutes(Number(event.target.value))
-                  }
+                  onFocus={() => {
+                    timerMinutesEditingRef.current = true;
+                  }}
+                  onChange={(event) => {
+                    timerMinutesDraftRef.current = event.target.value;
+                    setTimerMinutesDraft(event.target.value);
+                  }}
+                  onBlur={() => {
+                    timerMinutesEditingRef.current = false;
+                    commitGlobalTimerMinutes();
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      commitGlobalTimerMinutes();
+                      event.currentTarget.blur();
+                    }
+                  }}
                   aria-label="计时分钟数"
                 />
                 分钟

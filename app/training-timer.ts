@@ -21,6 +21,7 @@ export type TrainingStateSnapshot = {
   local_date: string;
   today_training_seconds: number;
   lease_seconds: number;
+  default_duration_seconds: number;
   timer: TrainingTimerSnapshot | null;
 };
 
@@ -41,6 +42,11 @@ export type TrainingTimerMutationGate = {
   canApplySync: (generation: number) => boolean;
 };
 
+export type TrainingPreferenceSaveCoordinator = {
+  enqueue: (durationSeconds: number) => void;
+  isPending: () => boolean;
+};
+
 const DEFAULT_DURATION_SECONDS = 60 * 60;
 const DEFAULT_LEASE_SECONDS = 90;
 
@@ -57,6 +63,36 @@ function timestamp(value: string | null | undefined): number | null {
 
 function bounded(value: number, minimum: number, maximum: number): number {
   return Math.max(minimum, Math.min(maximum, value));
+}
+
+export function parseTrainingMinutesDraft(value: string): number | null {
+  if (!value.trim()) return null;
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes)) return null;
+  return Math.min(240, Math.max(1, Math.round(minutes)));
+}
+
+export function commitTrainingMinutesDraft(
+  value: string,
+  fallbackDurationSeconds: number,
+): { draftMinutes: string; durationSeconds: number; valid: boolean } {
+  const minutes = parseTrainingMinutesDraft(value);
+  if (minutes === null) {
+    const fallbackMinutes = Math.min(
+      240,
+      Math.max(1, Math.round(fallbackDurationSeconds / 60)),
+    );
+    return {
+      draftMinutes: String(fallbackMinutes),
+      durationSeconds: fallbackMinutes * 60,
+      valid: false,
+    };
+  }
+  return {
+    draftMinutes: String(minutes),
+    durationSeconds: minutes * 60,
+    valid: true,
+  };
 }
 
 function localDateAt(value: number, timezone: string): string | null {
@@ -138,6 +174,15 @@ export function normalizeTrainingState(value: unknown): TrainingStateSnapshot {
     lease_seconds: Math.max(
       1,
       Math.floor(finiteNumber(raw.lease_seconds, DEFAULT_LEASE_SECONDS)),
+    ),
+    default_duration_seconds: Math.min(
+      14_400,
+      Math.max(
+        60,
+        Math.round(
+          finiteNumber(raw.default_duration_seconds, durationSeconds),
+        ),
+      ),
     ),
     timer: rawTimer
       ? {
@@ -347,6 +392,159 @@ export function createOptimisticTrainingState(
       lease_expires_at: null,
       version: 0,
     },
+  };
+}
+
+/**
+ * Absorb authoritative metadata without allowing normal HTTP latency to make
+ * the visible countdown move backwards after a successful mutation.
+ */
+export function reconcileTrainingMutationResponse(
+  payload: unknown,
+  optimisticState: TrainingStateSnapshot,
+  optimisticBaselineMonotonicMs: number,
+  action: TrainingTimerMutation,
+  {
+    requestStartedAtMonotonicMs,
+    receivedAtMonotonicMs,
+    receivedAtWallClockMs,
+    frozenRemainingSeconds,
+    committedDurationSeconds,
+  }: {
+    requestStartedAtMonotonicMs: number;
+    receivedAtMonotonicMs: number;
+    receivedAtWallClockMs: number;
+    frozenRemainingSeconds?: number;
+    committedDurationSeconds?: number;
+  },
+): { state: TrainingStateSnapshot; baselineMonotonicMs: number } {
+  const authoritative = normalizeTrainingState(payload);
+  const authoritativeBaseline = trainingSnapshotBaselineMonotonicMs(
+    authoritative,
+    receivedAtMonotonicMs,
+    receivedAtWallClockMs,
+    requestStartedAtMonotonicMs,
+  );
+  const optimisticDisplay = trainingTimerDisplay(
+    optimisticState,
+    optimisticBaselineMonotonicMs,
+    receivedAtMonotonicMs,
+  );
+  const authoritativeDisplay = trainingTimerDisplay(
+    authoritative,
+    authoritativeBaseline,
+    receivedAtMonotonicMs,
+  );
+  const timer = authoritative.timer;
+
+  if ((action === "start" || action === "resume") && timer) {
+    const remainingMs = Math.min(
+      optimisticDisplay.remainingMs,
+      authoritativeDisplay.remainingMs,
+    );
+    const defaultDurationSeconds =
+      action === "start" && committedDurationSeconds !== undefined
+        ? bounded(Math.round(committedDurationSeconds), 60, 14_400)
+        : authoritative.default_duration_seconds;
+    return {
+      state: {
+        ...authoritative,
+        default_duration_seconds: defaultDurationSeconds,
+        today_training_seconds: Math.max(
+          authoritative.today_training_seconds,
+          optimisticDisplay.todayTrainingSeconds,
+        ),
+        timer: {
+          ...timer,
+          elapsed_ms: Math.max(0, timer.duration_seconds * 1_000 - remainingMs),
+          remaining_ms: remainingMs,
+        },
+      },
+      baselineMonotonicMs: receivedAtMonotonicMs,
+    };
+  }
+
+  if (action === "pause" && timer && frozenRemainingSeconds !== undefined) {
+    const remainingMs = bounded(
+      Math.round(frozenRemainingSeconds) * 1_000,
+      0,
+      timer.duration_seconds * 1_000,
+    );
+    return {
+      state: {
+        ...authoritative,
+        timer: {
+          ...timer,
+          elapsed_ms: Math.max(0, timer.duration_seconds * 1_000 - remainingMs),
+          remaining_ms: remainingMs,
+        },
+      },
+      baselineMonotonicMs: receivedAtMonotonicMs,
+    };
+  }
+
+  if (action === "reset" && timer && committedDurationSeconds !== undefined) {
+    const durationSeconds = Math.min(
+      14_400,
+      Math.max(60, Math.round(committedDurationSeconds)),
+    );
+    return {
+      state: {
+        ...authoritative,
+        timer: {
+          ...timer,
+          duration_seconds: durationSeconds,
+          elapsed_ms: 0,
+          remaining_ms: durationSeconds * 1_000,
+        },
+      },
+      baselineMonotonicMs: receivedAtMonotonicMs,
+    };
+  }
+
+  return { state: authoritative, baselineMonotonicMs: authoritativeBaseline };
+}
+
+/** Serialize writes and coalesce queued edits so the newest duration wins. */
+export function createTrainingPreferenceSaveCoordinator({
+  save,
+  onSaved,
+  onError,
+}: {
+  save: (durationSeconds: number) => Promise<void>;
+  onSaved?: (durationSeconds: number) => void;
+  onError?: (error: unknown, durationSeconds: number) => void;
+}): TrainingPreferenceSaveCoordinator {
+  let pending = false;
+  let queued: number | null = null;
+  let latestRequested: number | null = null;
+
+  const drain = async () => {
+    if (pending) return;
+    pending = true;
+    while (queued !== null) {
+      const durationSeconds = queued;
+      queued = null;
+      try {
+        await save(durationSeconds);
+        if (durationSeconds === latestRequested) onSaved?.(durationSeconds);
+      } catch (error) {
+        if (durationSeconds === latestRequested)
+          onError?.(error, durationSeconds);
+      }
+    }
+    pending = false;
+  };
+
+  return {
+    enqueue: (durationSeconds) => {
+      if (durationSeconds === latestRequested && (pending || queued !== null))
+        return;
+      latestRequested = durationSeconds;
+      queued = durationSeconds;
+      void drain();
+    },
+    isPending: () => pending || queued !== null,
   };
 }
 

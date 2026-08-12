@@ -1911,8 +1911,8 @@ class TrainingSessionStartInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     client_session_id: str = Field(min_length=1, max_length=180)
-    # The browser may send the currently displayed duration when starting, but
-    # the persisted account preference remains the source of truth.
+    # This configures the new round only. Elapsed time and summaries remain
+    # exclusively server-derived.
     duration_seconds: int | None = Field(
         default=None,
         ge=60,
@@ -3586,7 +3586,12 @@ def start_training_session(
                 training_owner_id(),
                 payload.client_session_id,
                 session_timezone,
-                training_default_seconds_for_user(user) * 1_000,
+                (
+                    payload.duration_seconds
+                    if payload.duration_seconds is not None
+                    else training_default_seconds_for_user(user)
+                )
+                * 1_000,
                 timestamp,
                 timestamp,
                 training_utc_text(

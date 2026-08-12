@@ -37,18 +37,54 @@ def make_training_client(tmp_path, monkeypatch):
     return client, app_module, response.json()["user"]["id"]
 
 
-def start_timer(client, client_session_id="browser-session"):
+def start_timer(client, client_session_id="browser-session", duration_seconds=3600):
     response = client.post(
         "/api/v1/training/sessions",
         json={
             "client_session_id": client_session_id,
-            # The value is accepted for browser compatibility, but the server
-            # uses the persisted account preference instead.
-            "duration_seconds": 3600,
+            "duration_seconds": duration_seconds,
         },
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def test_training_start_uses_payload_duration_and_falls_back_to_preference(
+    tmp_path, monkeypatch
+):
+    client, app_module, _owner_id = make_training_client(tmp_path, monkeypatch)
+    clock = Clock(datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(app_module, "training_now", clock.now)
+    preference = client.patch(
+        "/api/v1/me/training-preferences",
+        json={"timer_default_seconds": 1_500},
+    )
+    assert preference.status_code == 200
+
+    direct = start_timer(client, "direct-duration", 1_980)
+    assert direct["timer"]["duration_seconds"] == 1_980
+    reset = client.post(
+        f"/api/v1/training/sessions/{direct['timer']['id']}/reset",
+        json={"expected_version": direct["timer"]["version"]},
+    )
+    assert reset.status_code == 200
+
+    fallback = client.post(
+        "/api/v1/training/sessions",
+        json={"client_session_id": "preference-fallback"},
+    )
+    assert fallback.status_code == 200
+    assert fallback.json()["timer"]["duration_seconds"] == 1_500
+
+    rejected = client.post(
+        "/api/v1/training/sessions",
+        json={
+            "client_session_id": "untrusted-accounting",
+            "duration_seconds": 1_980,
+            "elapsed_ms": 999_999,
+        },
+    )
+    assert rejected.status_code == 422
 
 
 def test_training_daily_summary_upsert_qualifies_postgres_target_column(
