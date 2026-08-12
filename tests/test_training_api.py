@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 import importlib
 
 from fastapi.testclient import TestClient
@@ -116,6 +117,99 @@ def test_training_state_and_lightweight_heartbeat_are_server_authoritative(
         json={"client_session_id": "browser-session", "elapsed_ms": 9_999_999},
     )
     assert rejected.status_code == 422
+
+
+def test_training_mutations_capture_entry_effective_time_before_db_work(
+    tmp_path, monkeypatch
+):
+    client, app_module, _owner_id = make_training_client(tmp_path, monkeypatch)
+    clock = Clock(datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(app_module, "training_now", clock.now)
+
+    original_lock = app_module.lock_training_owner
+
+    def delayed_owner_lock(connection):
+        user = original_lock(connection)
+        clock.advance(seconds=3)
+        return user
+
+    monkeypatch.setattr(app_module, "lock_training_owner", delayed_owner_lock)
+    started = start_timer(client, "entry-effective-time")
+
+    assert started["effective_at_utc"] == "2026-01-01T08:00:00+00:00"
+    assert started["server_now"] == "2026-01-01T08:00:00+00:00"
+    assert started["timer"]["elapsed_ms"] == 0
+    assert started["timer"]["last_heartbeat_at"] == "2026-01-01T08:00:00+00:00"
+
+    session_id = started["timer"]["id"]
+    pause_version = started["timer"]["version"]
+    paused = client.post(
+        f"/api/v1/training/sessions/{session_id}/pause",
+        json={"expected_version": pause_version},
+    )
+
+    assert paused.status_code == 200
+    assert paused.json()["effective_at_utc"] == "2026-01-01T08:00:03+00:00"
+    # Only the three seconds before the pause route began are settled. The
+    # simulated owner-lock delay after entry does not become training time.
+    assert paused.json()["timer"]["elapsed_ms"] == 3_000
+
+
+def test_training_mutation_responses_include_effective_time(
+    tmp_path, monkeypatch
+):
+    client, app_module, _owner_id = make_training_client(tmp_path, monkeypatch)
+    clock = Clock(datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(app_module, "training_now", clock.now)
+
+    started = start_timer(client)
+    assert started["effective_at_utc"] == started["server_now"]
+    session_id = started["timer"]["id"]
+
+    clock.advance(seconds=10)
+    paused = client.post(
+        f"/api/v1/training/sessions/{session_id}/pause",
+        json={"expected_version": started["timer"]["version"]},
+    )
+    assert paused.status_code == 200
+    assert paused.json()["effective_at_utc"] == paused.json()["server_now"]
+
+    resumed = client.post(
+        f"/api/v1/training/sessions/{session_id}/resume",
+        json={"expected_version": paused.json()["timer"]["version"]},
+    )
+    assert resumed.status_code == 200
+    assert resumed.json()["effective_at_utc"] == resumed.json()["server_now"]
+
+    reset = client.post(
+        f"/api/v1/training/sessions/{session_id}/reset",
+        json={"expected_version": resumed.json()["timer"]["version"]},
+    )
+    assert reset.status_code == 200
+    assert reset.json()["effective_at_utc"] == reset.json()["server_now"]
+
+
+def test_training_response_delay_hook_is_off_unless_explicit_local_test_mode(
+    monkeypatch,
+):
+    app_module = importlib.import_module("backend.app")
+    monkeypatch.setenv("CATTI_ALLOW_TEST_DELAYS", "1")
+    monkeypatch.setenv("CATTI_TEST_TRAINING_MUTATION_DELAY_SECONDS", "3")
+
+    class LocalRequest:
+        client = type("Client", (), {"host": "127.0.0.1"})()
+
+    assert app_module.training_test_delay_seconds(LocalRequest()) == 3
+
+    monkeypatch.setattr(
+        app_module,
+        "SETTINGS",
+        replace(
+            app_module.SETTINGS,
+            database_url="postgresql://production.example.test/db",
+        ),
+    )
+    assert app_module.training_test_delay_seconds(LocalRequest()) == 0
 
 
 def test_training_lease_caps_elapsed_time_and_pauses(tmp_path, monkeypatch):

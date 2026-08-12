@@ -20,6 +20,7 @@ export type TrainingStateSnapshot = {
   timezone: string;
   local_date: string;
   today_training_seconds: number;
+  lease_seconds: number;
   timer: TrainingTimerSnapshot | null;
 };
 
@@ -30,7 +31,18 @@ export type TrainingTimerDisplay = {
   running: boolean;
 };
 
+export type TrainingTimerMutation = "start" | "resume" | "pause" | "reset";
+
+export type TrainingTimerMutationGate = {
+  begin: () => number | null;
+  finish: (generation: number) => boolean;
+  isPending: () => boolean;
+  generation: () => number;
+  canApplySync: (generation: number) => boolean;
+};
+
 const DEFAULT_DURATION_SECONDS = 60 * 60;
+const DEFAULT_LEASE_SECONDS = 90;
 
 function finiteNumber(value: unknown, fallback = 0): number {
   const numberValue = Number(value);
@@ -41,6 +53,10 @@ function timestamp(value: string | null | undefined): number | null {
   if (!value) return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function bounded(value: number, minimum: number, maximum: number): number {
+  return Math.max(minimum, Math.min(maximum, value));
 }
 
 function localDateAt(value: number, timezone: string): string | null {
@@ -119,6 +135,10 @@ export function normalizeTrainingState(value: unknown): TrainingStateSnapshot {
       0,
       Math.floor(finiteNumber(raw.today_training_seconds)),
     ),
+    lease_seconds: Math.max(
+      1,
+      Math.floor(finiteNumber(raw.lease_seconds, DEFAULT_LEASE_SECONDS)),
+    ),
     timer: rawTimer
       ? {
           id: typeof rawTimer.id === "string" && rawTimer.id ? rawTimer.id : null,
@@ -138,8 +158,8 @@ export function normalizeTrainingState(value: unknown): TrainingStateSnapshot {
 
 export function trainingTimerDisplay(
   state: TrainingStateSnapshot,
-  receivedAtMs: number,
-  nowMs: number,
+  baselineMonotonicMs: number,
+  nowMonotonicMs: number,
 ): TrainingTimerDisplay {
   const timer = state.timer;
   if (!timer) {
@@ -155,7 +175,7 @@ export function trainingTimerDisplay(
   let runningMs = 0;
   let leaseRemainingMs: number | null = null;
   if (timer.status === "running" && timer.remaining_ms > 0) {
-    runningMs = Math.max(0, nowMs - receivedAtMs);
+    runningMs = Math.max(0, nowMonotonicMs - baselineMonotonicMs);
     runningMs = Math.min(runningMs, timer.remaining_ms);
     const serverNowMs = timestamp(state.server_now);
     const leaseExpiresAtMs = timestamp(timer.lease_expires_at);
@@ -187,6 +207,172 @@ export function trainingTimerDisplay(
     remainingMs,
     todayTrainingSeconds,
     running,
+  };
+}
+
+/**
+ * Returns a clock suitable for measuring an interval in this browser session.
+ * It deliberately never compares this value to server timestamps.
+ */
+export function trainingMonotonicNow(): number {
+  if (
+    typeof performance !== "undefined" &&
+    typeof performance.now === "function"
+  )
+    return performance.now();
+  return Date.now();
+}
+
+/**
+ * Align a server snapshot to the local monotonic clock. The server timestamp
+ * is only used to account for time between its effective timestamp and receipt;
+ * the result is clamped to the request's local lifetime so clock skew cannot
+ * make the browser invent elapsed training time.
+ */
+export function trainingSnapshotBaselineMonotonicMs(
+  state: TrainingStateSnapshot,
+  receivedAtMonotonicMs: number,
+  receivedAtWallClockMs: number,
+  requestStartedAtMonotonicMs = receivedAtMonotonicMs,
+): number {
+  const serverNowMs = timestamp(state.server_now);
+  if (serverNowMs === null) return receivedAtMonotonicMs;
+  const elapsedSinceServerMs = Math.max(
+    0,
+    receivedAtWallClockMs - serverNowMs,
+  );
+  const candidate = receivedAtMonotonicMs - elapsedSinceServerMs;
+  const requestFloor = Math.min(
+    requestStartedAtMonotonicMs,
+    receivedAtMonotonicMs,
+  );
+  return bounded(candidate, requestFloor, receivedAtMonotonicMs);
+}
+
+/**
+ * Build a temporary visual projection for one explicit user action. It never
+ * creates accounting data: a mutation response or a follow-up sync always
+ * replaces this snapshot with the server's state.
+ */
+export function createOptimisticTrainingState(
+  state: TrainingStateSnapshot,
+  action: TrainingTimerMutation,
+  {
+    baselineMonotonicMs,
+    nowMonotonicMs,
+    nowWallClockMs,
+    durationSeconds,
+  }: {
+    baselineMonotonicMs: number;
+    nowMonotonicMs: number;
+    nowWallClockMs: number;
+    durationSeconds?: number;
+  },
+): TrainingStateSnapshot {
+  const currentTimer = state.timer;
+  const currentDisplay = trainingTimerDisplay(
+    state,
+    baselineMonotonicMs,
+    nowMonotonicMs,
+  );
+  const resolvedDurationSeconds = Math.max(
+    60,
+    Math.round(
+      finiteNumber(
+        durationSeconds ?? currentTimer?.duration_seconds,
+        DEFAULT_DURATION_SECONDS,
+      ),
+    ),
+  );
+  const durationMs = resolvedDurationSeconds * 1_000;
+  const localDateNow =
+    localDateAt(nowWallClockMs, state.timezone) || state.local_date;
+  const todayTrainingSeconds =
+    currentDisplay.running || localDateNow === state.local_date
+      ? currentDisplay.todayTrainingSeconds
+      : 0;
+  const remainingMs = bounded(currentDisplay.remainingMs, 0, durationMs);
+  const elapsedMs = Math.max(0, durationMs - remainingMs);
+  const base = {
+    ...state,
+    server_now: new Date(nowWallClockMs).toISOString(),
+    local_date: localDateNow,
+    today_training_seconds: todayTrainingSeconds,
+  };
+  const timer = {
+    id: currentTimer?.id ?? null,
+    duration_seconds: resolvedDurationSeconds,
+    elapsed_ms: elapsedMs,
+    remaining_ms: remainingMs,
+    lease_expires_at: null,
+    version: currentTimer?.version ?? 0,
+  };
+  const optimisticLeaseExpiresAt = new Date(
+    nowWallClockMs + state.lease_seconds * 1_000,
+  ).toISOString();
+
+  if (action === "start") {
+    return {
+      ...base,
+      timer: {
+        ...timer,
+        status: "running",
+        elapsed_ms: 0,
+        remaining_ms: durationMs,
+        lease_expires_at: optimisticLeaseExpiresAt,
+      },
+    };
+  }
+  if (action === "resume") {
+    return {
+      ...base,
+      timer: {
+        ...timer,
+        status: "running",
+        lease_expires_at: optimisticLeaseExpiresAt,
+      },
+    };
+  }
+  if (action === "pause") {
+    return { ...base, timer: { ...timer, status: "paused" } };
+  }
+  return {
+    ...base,
+    timer: {
+      id: null,
+      status: "idle",
+      duration_seconds: resolvedDurationSeconds,
+      elapsed_ms: 0,
+      remaining_ms: durationMs,
+      lease_expires_at: null,
+      version: 0,
+    },
+  };
+}
+
+/**
+ * A synchronous mutation gate keeps two rapid clicks from issuing two timer
+ * mutations before React has had a chance to render disabled controls.
+ */
+export function createTrainingMutationGate(): TrainingTimerMutationGate {
+  let pending = false;
+  let currentGeneration = 0;
+  return {
+    begin: () => {
+      if (pending) return null;
+      pending = true;
+      currentGeneration += 1;
+      return currentGeneration;
+    },
+    finish: (generation) => {
+      if (!pending || generation !== currentGeneration) return false;
+      pending = false;
+      return true;
+    },
+    isPending: () => pending,
+    generation: () => currentGeneration,
+    canApplySync: (generation) =>
+      !pending && generation === currentGeneration,
   };
 }
 

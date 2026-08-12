@@ -3108,6 +3108,33 @@ TRAINING_LEASE_SECONDS = 90
 TRAINING_OPEN_STATUSES = ("running", "paused")
 
 
+def training_test_delay_seconds(request: Request) -> float:
+    """An opt-in local test hook; production never enables it by default."""
+
+    client_host = str(request.client.host if request.client else "")
+    if (
+        os.getenv("CATTI_ALLOW_TEST_DELAYS", "").strip() != "1"
+        or SETTINGS.auth_mode != "local"
+        or (
+            SETTINGS.database_url
+            and not SETTINGS.database_url.startswith("sqlite")
+        )
+        or client_host not in {"127.0.0.1", "::1", "localhost"}
+    ):
+        return 0.0
+    try:
+        value = float(os.getenv("CATTI_TEST_TRAINING_MUTATION_DELAY_SECONDS", "0"))
+    except (TypeError, ValueError):
+        return 0.0
+    return min(5.0, max(0.0, value))
+
+
+def delay_training_mutation_response_for_test(request: Request) -> None:
+    delay_seconds = training_test_delay_seconds(request)
+    if delay_seconds:
+        time.sleep(delay_seconds)
+
+
 def training_now() -> datetime:
     """The only clock used to accrue training time; tests may replace it."""
 
@@ -3458,6 +3485,19 @@ def training_state_payload(
     }
 
 
+def training_mutation_payload(
+    operation: str, state: dict[str, Any], effective_at: datetime, **extra: Any
+) -> dict[str, Any]:
+    """Attach the server's operation boundary to a mutation response."""
+
+    return {
+        "operation": operation,
+        "effective_at_utc": training_utc_text(effective_at),
+        **extra,
+        **state,
+    }
+
+
 def locked_training_state() -> dict[str, Any]:
     connection = connect()
     try:
@@ -3482,11 +3522,16 @@ def get_training_state() -> dict[str, Any]:
 
 
 @app.post("/api/v1/training/sessions")
-def start_training_session(payload: TrainingSessionStartInput) -> dict[str, Any]:
+def start_training_session(
+    payload: TrainingSessionStartInput, request: Request
+) -> dict[str, Any]:
+    # Capture this before connection acquisition/owner locking, so a slow
+    # request cannot silently credit time that elapsed only while waiting.
+    effective_at = training_now()
     connection = connect()
     try:
         user = lock_training_owner(connection)
-        current = training_now()
+        current = effective_at
         existing = row(
             connection,
             """SELECT * FROM training_sessions
@@ -3501,12 +3546,15 @@ def start_training_session(payload: TrainingSessionStartInput) -> dict[str, Any]
                 )
             state = training_state_payload(connection, user, open_session, current)
             connection.commit()
-            return {
-                "created": False,
-                "idempotent": True,
-                "idempotent_session_id": existing["id"],
-                **state,
-            }
+            delay_training_mutation_response_for_test(request)
+            return training_mutation_payload(
+                "started",
+                state,
+                effective_at,
+                created=False,
+                idempotent=True,
+                idempotent_session_id=existing["id"],
+            )
         open_session = training_open_session(connection)
         if open_session and open_session.get("status") == "running":
             open_session = pause_training_at_boundary(
@@ -3515,12 +3563,15 @@ def start_training_session(payload: TrainingSessionStartInput) -> dict[str, Any]
         if open_session:
             state = training_state_payload(connection, user, open_session, current)
             connection.commit()
-            return {
-                "created": False,
-                "idempotent": False,
-                "reused_open_session": True,
-                **state,
-            }
+            delay_training_mutation_response_for_test(request)
+            return training_mutation_payload(
+                "started",
+                state,
+                effective_at,
+                created=False,
+                idempotent=False,
+                reused_open_session=True,
+            )
         session_id = identifier("training")
         timestamp = training_utc_text(current)
         session_timezone = training_timezone_name(user)
@@ -3548,7 +3599,10 @@ def start_training_session(payload: TrainingSessionStartInput) -> dict[str, Any]
         session = training_session_for_owner(connection, session_id)
         state = training_state_payload(connection, user, session, current)
         connection.commit()
-        return {"created": True, "idempotent": False, **state}
+        delay_training_mutation_response_for_test(request)
+        return training_mutation_payload(
+            "started", state, effective_at, created=True, idempotent=False
+        )
     except Exception:
         connection.rollback()
         raise
@@ -3558,13 +3612,14 @@ def start_training_session(payload: TrainingSessionStartInput) -> dict[str, Any]
 
 @app.post("/api/v1/training/sessions/{session_id}/pause")
 def pause_training_session(
-    session_id: str, payload: TrainingExpectedVersionInput
+    session_id: str, payload: TrainingExpectedVersionInput, request: Request
 ) -> dict[str, Any]:
+    effective_at = training_now()
     connection = connect()
     try:
         user = lock_training_owner(connection)
         session = require_open_training_session(connection, session_id)
-        current = training_now()
+        current = effective_at
         assert_training_version(session, payload.expected_version)
         if session and session.get("status") == "running":
             session = pause_training_at_boundary(connection, user, session, current)
@@ -3596,7 +3651,8 @@ def pause_training_session(
             session = require_open_training_session(connection, session_id)
         state = training_state_payload(connection, user, session, current)
         connection.commit()
-        return {"operation": "paused", **state}
+        delay_training_mutation_response_for_test(request)
+        return training_mutation_payload("paused", state, effective_at)
     except Exception:
         connection.rollback()
         raise
@@ -3606,13 +3662,14 @@ def pause_training_session(
 
 @app.post("/api/v1/training/sessions/{session_id}/resume")
 def resume_training_session(
-    session_id: str, payload: TrainingExpectedVersionInput
+    session_id: str, payload: TrainingExpectedVersionInput, request: Request
 ) -> dict[str, Any]:
+    effective_at = training_now()
     connection = connect()
     try:
         user = lock_training_owner(connection)
         session = require_open_training_session(connection, session_id)
-        current = training_now()
+        current = effective_at
         assert_training_version(session, payload.expected_version)
         if session.get("status") == "running":
             session = pause_training_at_boundary(connection, user, session, current)
@@ -3641,7 +3698,8 @@ def resume_training_session(
             session = require_open_training_session(connection, session_id)
         state = training_state_payload(connection, user, session, current)
         connection.commit()
-        return {"operation": "resumed", **state}
+        delay_training_mutation_response_for_test(request)
+        return training_mutation_payload("resumed", state, effective_at)
     except Exception:
         connection.rollback()
         raise
@@ -3651,15 +3709,16 @@ def resume_training_session(
 
 @app.post("/api/v1/training/sessions/{session_id}/reset")
 def reset_training_session(
-    session_id: str, payload: TrainingExpectedVersionInput
+    session_id: str, payload: TrainingExpectedVersionInput, request: Request
 ) -> dict[str, Any]:
     """End one timer after accounting time; a later start uses the new default."""
 
+    effective_at = training_now()
     connection = connect()
     try:
         user = lock_training_owner(connection)
         session = require_open_training_session(connection, session_id)
-        current = training_now()
+        current = effective_at
         assert_training_version(session, payload.expected_version)
         if session.get("status") == "running":
             session = pause_training_at_boundary(connection, user, session, current)
@@ -3690,7 +3749,8 @@ def reset_training_session(
             raise_training_conflict()
         state = training_state_payload(connection, user, None, current)
         connection.commit()
-        return {"operation": "reset", **state}
+        delay_training_mutation_response_for_test(request)
+        return training_mutation_payload("reset", state, effective_at)
     except Exception:
         connection.rollback()
         raise

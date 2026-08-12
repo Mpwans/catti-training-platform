@@ -60,8 +60,12 @@ import {
 } from "./local-draft-store";
 import {
   browserTrainingTimezone,
+  createOptimisticTrainingState,
   createTrainingClientSessionId,
+  createTrainingMutationGate,
   normalizeTrainingState,
+  trainingMonotonicNow,
+  trainingSnapshotBaselineMonotonicMs,
   trainingTimerDisplay,
   type TrainingStateSnapshot,
 } from "./training-timer";
@@ -840,7 +844,8 @@ export function CattiApp() {
   const timerDurationRef = useRef(timerDuration);
   const timerDefaultSecondsRef = useRef(60 * 60);
   const trainingStateRef = useRef<TrainingStateSnapshot | null>(null);
-  const trainingStateReceivedAtRef = useRef(0);
+  const trainingStateBaselineMonotonicRef = useRef(0);
+  const trainingMutationGateRef = useRef(createTrainingMutationGate());
   const trainingSyncPromiseRef = useRef<Promise<void> | null>(null);
   const trainingSyncSequenceRef = useRef(0);
   const trainingHydratedOwnerRef = useRef("");
@@ -957,7 +962,8 @@ export function CattiApp() {
     setTimerActionPending(false);
     timerDefaultSecondsRef.current = 60 * 60;
     trainingStateRef.current = null;
-    trainingStateReceivedAtRef.current = 0;
+    trainingStateBaselineMonotonicRef.current = 0;
+    trainingMutationGateRef.current = createTrainingMutationGate();
     trainingSyncPromiseRef.current = null;
     trainingSyncSequenceRef.current = 0;
     trainingHydratedOwnerRef.current = "";
@@ -1943,31 +1949,85 @@ export function CattiApp() {
     trainingClientSessionIdRef.current = createTrainingClientSessionId();
   };
 
-  const applyTrainingState = useCallback((payload: unknown) => {
-    const state = normalizeTrainingState(payload);
-    const receivedAtMs = Date.now();
-    const display = trainingTimerDisplay(state, receivedAtMs, receivedAtMs);
-    const durationSeconds = state.timer?.duration_seconds ?? timerDefaultSecondsRef.current;
-    const remainingSeconds = Math.ceil(display.remainingMs / 1000);
+  const applyTrainingState = useCallback(
+    (payload: unknown, requestStartedAtMonotonicMs?: number) => {
+      const state = normalizeTrainingState(payload);
+      const receivedAtMonotonicMs = trainingMonotonicNow();
+      const baselineMonotonicMs = trainingSnapshotBaselineMonotonicMs(
+        state,
+        receivedAtMonotonicMs,
+        Date.now(),
+        requestStartedAtMonotonicMs,
+      );
+      const display = trainingTimerDisplay(
+        state,
+        baselineMonotonicMs,
+        receivedAtMonotonicMs,
+      );
+      const durationSeconds =
+        state.timer?.duration_seconds ?? timerDefaultSecondsRef.current;
+      const remainingSeconds = Math.ceil(display.remainingMs / 1000);
 
-    trainingStateRef.current = state;
-    trainingStateReceivedAtRef.current = receivedAtMs;
-    timerDurationRef.current = durationSeconds;
-    timerRef.current = remainingSeconds;
-    setTimerDuration(durationSeconds);
-    setTimer(remainingSeconds);
-    setTodayTrainingSeconds(display.todayTrainingSeconds);
-    setTimerRunning(display.running);
-    setTrainingStateReady(true);
-    return state;
-  }, []);
+      trainingStateRef.current = state;
+      trainingStateBaselineMonotonicRef.current = baselineMonotonicMs;
+      timerDurationRef.current = durationSeconds;
+      timerRef.current = remainingSeconds;
+      setTimerDuration(durationSeconds);
+      setTimer(remainingSeconds);
+      setTodayTrainingSeconds(display.todayTrainingSeconds);
+      setTimerRunning(display.running);
+      setTrainingStateReady(true);
+      return state;
+    },
+    [],
+  );
+
+  const applyOptimisticTrainingState = useCallback(
+    (action: "start" | "resume" | "pause" | "reset") => {
+      const current =
+        trainingStateRef.current ??
+        normalizeTrainingState({
+          timezone: browserTrainingTimezone(),
+          today_training_seconds: 0,
+          timer: null,
+        });
+      const nowMonotonicMs = trainingMonotonicNow();
+      const optimistic = createOptimisticTrainingState(current, action, {
+        baselineMonotonicMs: trainingStateBaselineMonotonicRef.current || nowMonotonicMs,
+        nowMonotonicMs,
+        nowWallClockMs: Date.now(),
+        durationSeconds: timerDurationRef.current,
+      });
+      const display = trainingTimerDisplay(
+        optimistic,
+        nowMonotonicMs,
+        nowMonotonicMs,
+      );
+      const durationSeconds =
+        optimistic.timer?.duration_seconds ?? timerDefaultSecondsRef.current;
+      const remainingSeconds = Math.ceil(display.remainingMs / 1000);
+
+      trainingStateRef.current = optimistic;
+      trainingStateBaselineMonotonicRef.current = nowMonotonicMs;
+      timerDurationRef.current = durationSeconds;
+      timerRef.current = remainingSeconds;
+      setTimerDuration(durationSeconds);
+      setTimer(remainingSeconds);
+      setTodayTrainingSeconds(display.todayTrainingSeconds);
+      setTimerRunning(display.running);
+    },
+    [],
+  );
 
   const syncTrainingState = useCallback(async (force = false): Promise<void> => {
     if (!auth?.authenticated || !timerOwnerKey) return;
+    if (!force && trainingMutationGateRef.current.isPending()) return;
     if (!force && trainingSyncPromiseRef.current)
       return trainingSyncPromiseRef.current;
     const ownerKey = timerOwnerKey;
     const requestSequence = ++trainingSyncSequenceRef.current;
+    const mutationGeneration = trainingMutationGateRef.current.generation();
+    const requestStartedAtMonotonicMs = trainingMonotonicNow();
 
     const pending = request<unknown>("/api/v1/training/state/sync", {
       method: "POST",
@@ -1978,9 +2038,10 @@ export function CattiApp() {
       .then((state) => {
         if (
           trainingHydratedOwnerRef.current === ownerKey &&
-          trainingSyncSequenceRef.current === requestSequence
+          trainingSyncSequenceRef.current === requestSequence &&
+          trainingMutationGateRef.current.canApplySync(mutationGeneration)
         )
-          applyTrainingState(state);
+          applyTrainingState(state, requestStartedAtMonotonicMs);
       })
       .finally(() => {
         if (trainingSyncPromiseRef.current === pending)
@@ -2007,36 +2068,58 @@ export function CattiApp() {
   );
 
   const toggleGlobalTimer = async () => {
-    if (!auth?.authenticated || !trainingStateReady || timerActionPending) return;
+    if (
+      !auth?.authenticated ||
+      !trainingStateReady ||
+      (timerActionPending && !trainingMutationGateRef.current.isPending())
+    )
+      return;
+    const mutationGeneration = trainingMutationGateRef.current.begin();
+    if (mutationGeneration === null) return;
+    setTimerActionPending(true);
     const currentTimer = trainingStateRef.current?.timer;
     const currentDisplay = trainingStateRef.current
       ? trainingTimerDisplay(
           trainingStateRef.current,
-          trainingStateReceivedAtRef.current,
-          Date.now(),
+          trainingStateBaselineMonotonicRef.current,
+          trainingMonotonicNow(),
         )
       : null;
-    setTimerActionPending(true);
+    const action =
+      currentTimer?.id &&
+      currentTimer.status === "running" &&
+      currentDisplay?.running
+        ? "pause"
+        : currentTimer?.id &&
+            currentTimer.remaining_ms > 0 &&
+            (currentTimer.status === "paused" ||
+              (currentTimer.status === "running" && !currentDisplay?.running))
+          ? "resume"
+          : "start";
+    const requestStartedAtMonotonicMs = trainingMonotonicNow();
+    applyOptimisticTrainingState(action);
     try {
       if (
         currentTimer?.id &&
         currentTimer.status === "running" &&
         currentDisplay?.running
       ) {
-        await request(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/pause`, {
+        const response = await request<unknown>(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/pause`, {
           method: "POST",
           body: JSON.stringify({ expected_version: currentTimer.version }),
         });
+        applyTrainingState(response, requestStartedAtMonotonicMs);
       } else if (
         currentTimer?.id &&
         currentTimer.remaining_ms > 0 &&
         (currentTimer.status === "paused" ||
           (currentTimer.status === "running" && !currentDisplay?.running))
       ) {
-        await request(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/resume`, {
+        const response = await request<unknown>(`/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/resume`, {
           method: "POST",
           body: JSON.stringify({ expected_version: currentTimer.version }),
         });
+        applyTrainingState(response, requestStartedAtMonotonicMs);
       } else {
         if (
           currentTimer?.id &&
@@ -2051,7 +2134,7 @@ export function CattiApp() {
           );
           rotateTrainingClientSession();
         }
-        await request("/api/v1/training/sessions", {
+        const response = await request<unknown>("/api/v1/training/sessions", {
           method: "POST",
           body: JSON.stringify({
             duration_seconds: timerDurationRef.current,
@@ -2059,30 +2142,48 @@ export function CattiApp() {
             ...(currentTimer ? { expected_version: currentTimer.version } : {}),
           }),
         });
+        applyTrainingState(response, requestStartedAtMonotonicMs);
       }
-      await syncTrainingState(true);
     } catch (error) {
-      await recoverTrainingTimer(error);
-    } finally {
-      setTimerActionPending(false);
-    }
-  };
-
-  const resetGlobalTimer = async () => {
-    if (!auth?.authenticated || !trainingStateReady || timerActionPending) return;
-    const currentTimer = trainingStateRef.current?.timer;
-    if (!currentTimer?.id) {
-      rotateTrainingClientSession();
+      trainingMutationGateRef.current.finish(mutationGeneration);
       try {
-        await syncTrainingState(true);
-      } catch (error) {
         await recoverTrainingTimer(error);
+      } finally {
+        setTimerActionPending(false);
       }
       return;
     }
+    trainingMutationGateRef.current.finish(mutationGeneration);
+    setTimerActionPending(false);
+  };
+
+  const resetGlobalTimer = async () => {
+    if (
+      !auth?.authenticated ||
+      !trainingStateReady ||
+      (timerActionPending && !trainingMutationGateRef.current.isPending())
+    )
+      return;
+    const mutationGeneration = trainingMutationGateRef.current.begin();
+    if (mutationGeneration === null) return;
     setTimerActionPending(true);
+    const currentTimer = trainingStateRef.current?.timer;
+    const requestStartedAtMonotonicMs = trainingMonotonicNow();
+    applyOptimisticTrainingState("reset");
+    if (!currentTimer?.id) {
+      rotateTrainingClientSession();
+      try {
+        trainingMutationGateRef.current.finish(mutationGeneration);
+        await syncTrainingState(true);
+      } catch (error) {
+        await recoverTrainingTimer(error);
+      } finally {
+        setTimerActionPending(false);
+      }
+      return;
+    }
     try {
-      await request(
+      const response = await request<unknown>(
         `/api/v1/training/sessions/${encodeURIComponent(currentTimer.id)}/reset`,
         {
           method: "POST",
@@ -2090,12 +2191,18 @@ export function CattiApp() {
         },
       );
       rotateTrainingClientSession();
-      await syncTrainingState(true);
+      applyTrainingState(response, requestStartedAtMonotonicMs);
     } catch (error) {
-      await recoverTrainingTimer(error);
-    } finally {
-      setTimerActionPending(false);
+      trainingMutationGateRef.current.finish(mutationGeneration);
+      try {
+        await recoverTrainingTimer(error);
+      } finally {
+        setTimerActionPending(false);
+      }
+      return;
     }
+    trainingMutationGateRef.current.finish(mutationGeneration);
+    setTimerActionPending(false);
   };
 
   const updateGlobalTimerMinutes = async (minutes: number) => {
@@ -2542,8 +2649,8 @@ export function CattiApp() {
       if (!state) return;
       const display = trainingTimerDisplay(
         state,
-        trainingStateReceivedAtRef.current,
-        Date.now(),
+        trainingStateBaselineMonotonicRef.current,
+        trainingMonotonicNow(),
       );
       const remainingSeconds = Math.ceil(display.remainingMs / 1000);
       timerRef.current = remainingSeconds;
@@ -4202,7 +4309,11 @@ export function CattiApp() {
                   min="1"
                   max="240"
                   value={Math.round(timerDuration / 60)}
-                  disabled={timing || !trainingStateReady || timerActionPending}
+                  disabled={
+                    timing ||
+                    !trainingStateReady ||
+                    timerActionPending
+                  }
                   onChange={(event) =>
                     updateGlobalTimerMinutes(Number(event.target.value))
                   }
@@ -4214,14 +4325,20 @@ export function CattiApp() {
                 className="timer-primary"
                 type="button"
                 onClick={toggleGlobalTimer}
-                disabled={!trainingStateReady || timerActionPending}
+                disabled={
+                  !trainingStateReady ||
+                  timerActionPending
+                }
               >
                 {timing ? "暂停" : "开始"}
               </button>
               <button
                 type="button"
                 onClick={resetGlobalTimer}
-                disabled={!trainingStateReady || timerActionPending}
+                disabled={
+                  !trainingStateReady ||
+                  timerActionPending
+                }
               >
                 重置
               </button>
